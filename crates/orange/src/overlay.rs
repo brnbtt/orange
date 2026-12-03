@@ -21,6 +21,7 @@
 //! full-frame pixmap, so the cost does not grow with the stream resolution.
 
 use gstreamer_video as gst_video;
+use orange_signal::{decode_watch_avatar, WatchRoster, MAX_CO_VIEWERS, WATCH_AVATAR_SIDE};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -31,16 +32,18 @@ use crate::connection::ConnectionStage;
 mod gst;
 mod raster;
 
-pub(crate) use gst::attach;
+pub(crate) use gst::{attach, OverlayRefresh};
 
 #[cfg(test)]
 thread_local! {
     static LABEL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How long the controls stay up after the last mouse movement.
-const HIDE_AFTER: Duration = Duration::from_millis(1_000);
-const FADE: Duration = Duration::from_millis(200);
+/// Keep the same idle delay before the controls start to leave.
+const HIDE_AFTER: Duration = Duration::from_millis(800);
+const ROSTER_HIDE_AFTER: Duration = Duration::from_secs(6);
+const FADE_IN: Duration = Duration::from_millis(450);
+const FADE_OUT: Duration = Duration::from_millis(750);
 /// One breath of the live dot. The client's status dot uses the same period, so
 /// a host with both windows open sees one rhythm rather than two.
 const BREATH: Duration = Duration::from_millis(1_600);
@@ -54,6 +57,14 @@ pub enum Control {
     Fullscreen,
     Close,
     Stats,
+    WatchRoster,
+    ShareViewerProfile,
+}
+
+impl Control {
+    fn is_roster(self) -> bool {
+        matches!(self, Self::WatchRoster | Self::ShareViewerProfile)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,19 +102,26 @@ pub struct OverlayState {
     pub fullscreen: bool,
     pub always_on_top: bool,
     pub viewers: Option<usize>,
+    watch_roster: Option<WatchRoster>,
+    watch_avatars: Vec<Option<tiny_skia::Pixmap>>,
+    watch_roster_open: bool,
+    share_viewer_profile_requested: Option<bool>,
     pub host: Option<String>,
     pub fps: Option<f64>,
     pub bitrate_kbps: Option<u32>,
     connection: Arc<crate::connection::ConnectionTracker>,
     profile: crate::window::PlaybackProfile,
     shown_at: Instant,
+    fade_in_at: Instant,
+    fade_in_from: f32,
+    pub(crate) animations_enabled: bool,
     /// Fixed for the life of the overlay, so the live dot's breath is
     /// continuous rather than restarting whenever the controls wake.
     born: Instant,
     hot: Option<Control>,
     hits: Vec<Hit>,
     /// Cached rasterisation, invalidated when anything visible changes.
-    cache: Option<(u64, gst_video::VideoOverlayComposition)>,
+    cache: Option<((u64, u32), gst_video::VideoOverlayComposition)>,
     pub close_requested: bool,
     pub fullscreen_requested: bool,
     pub pin_requested: Option<bool>,
@@ -137,6 +155,10 @@ impl OverlayState {
             fullscreen: false,
             always_on_top: profile.always_on_top(),
             viewers: None,
+            watch_roster: None,
+            watch_avatars: Vec::new(),
+            watch_roster_open: false,
+            share_viewer_profile_requested: None,
             host: None,
             fps: None,
             bitrate_kbps: None,
@@ -145,6 +167,9 @@ impl OverlayState {
             // Start hidden; pointer activity or the first known source size
             // briefly reveals the controls.
             shown_at: Instant::now() - HIDE_AFTER * 2,
+            fade_in_at: Instant::now(),
+            fade_in_from: 0.0,
+            animations_enabled: true,
             born: Instant::now(),
             hot: None,
             hits: Vec::new(),
@@ -157,25 +182,46 @@ impl OverlayState {
     }
 
     pub fn visible(&self) -> bool {
-        self.pinned || self.volume_dragging || self.shown_at.elapsed() < HIDE_AFTER
+        self.pinned || self.volume_dragging || self.shown_at.elapsed() < self.hide_when_idle()
+    }
+
+    fn hide_after(&self) -> Duration {
+        if self.watch_roster_open {
+            ROSTER_HIDE_AFTER
+        } else {
+            HIDE_AFTER
+        }
+    }
+
+    fn hide_when_idle(&self) -> Duration {
+        self.hide_after()
+            + if self.animations_enabled {
+                FADE_OUT
+            } else {
+                Duration::ZERO
+            }
     }
 
     /// Fade factor, so the controls dissolve rather than vanishing.
     fn opacity(&self) -> f32 {
+        self.opacity_at(Instant::now())
+    }
+
+    fn opacity_at(&self, now: Instant) -> f32 {
         if self.pinned || self.volume_dragging {
             return 1.0;
         }
-        let elapsed = self.shown_at.elapsed();
-        if elapsed >= HIDE_AFTER {
-            return 0.0;
+        if !self.animations_enabled {
+            return f32::from(now.saturating_duration_since(self.shown_at) < self.hide_after());
         }
-        let fade_start = HIDE_AFTER.saturating_sub(FADE);
-        if elapsed < fade_start {
-            1.0
-        } else {
-            let t = (elapsed - fade_start).as_secs_f32() / FADE.as_secs_f32();
-            (1.0 - t).clamp(0.0, 1.0)
-        }
+        let progress = |elapsed: Duration, duration: Duration| {
+            (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        let enter = progress(now.saturating_duration_since(self.fade_in_at), FADE_IN);
+        let opacity = 1.0 - (1.0 - self.fade_in_from) * (1.0 - enter).powi(3);
+        let idle = now.saturating_duration_since(self.shown_at);
+        let leave = progress(idle.saturating_sub(self.hide_after()), FADE_OUT);
+        opacity * (1.0 - leave * leave * (3.0 - 2.0 * leave)).max(0.0)
     }
 
     /// One breath of the live dot, as an alpha multiplier.
@@ -187,6 +233,9 @@ impl OverlayState {
     /// Driven from a fixed birth instant rather than `shown_at`, which resets
     /// on every mouse move and would restart the breath mid-swell.
     pub(super) fn live_pulse(&self) -> f32 {
+        if !self.animations_enabled {
+            return 1.0;
+        }
         let phase = self.born.elapsed().as_secs_f32() / BREATH.as_secs_f32();
         let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
         0.45 + 0.55 * wave
@@ -226,7 +275,65 @@ impl OverlayState {
     }
 
     pub fn wake(&mut self) {
-        self.shown_at = Instant::now();
+        self.wake_at(Instant::now());
+    }
+
+    fn wake_at(&mut self, now: Instant) {
+        let idle = now.saturating_duration_since(self.shown_at);
+        if idle >= self.hide_after() {
+            let opacity = self.opacity_at(now);
+            if idle >= self.hide_when_idle() {
+                self.watch_roster_open = false;
+            }
+            self.fade_in_at = now;
+            // A small first step makes the affordance respond on the first frame.
+            self.fade_in_from = if opacity == 0.0 { 0.12 } else { opacity };
+        }
+        self.shown_at = now;
+    }
+
+    pub(crate) fn set_watch_roster(&mut self, mut roster: Option<WatchRoster>) {
+        if let Some(roster) = &mut roster {
+            roster.others.truncate(MAX_CO_VIEWERS);
+        }
+        if self.watch_roster == roster {
+            return;
+        }
+        self.watch_avatars = roster.as_ref().map_or_else(Vec::new, |roster| {
+            roster
+                .others
+                .iter()
+                .map(|viewer| circular_avatar(viewer.as_ref()?.avatar.as_deref()?))
+                .collect()
+        });
+        self.watch_roster = roster;
+        if self.displayed_watch_roster().is_none() {
+            self.watch_roster_open = false;
+            self.share_viewer_profile_requested = None;
+            self.hits.retain(|hit| !hit.control.is_roster());
+            if self.hot.is_some_and(Control::is_roster) {
+                self.hot = None;
+            }
+        }
+        self.cache = None;
+    }
+
+    fn displayed_watch_roster(&self) -> Option<&WatchRoster> {
+        self.watch_roster
+            .as_ref()
+            .filter(|roster| !roster.others.is_empty() || roster.can_share_profile)
+    }
+
+    pub(crate) fn toggle_watch_roster(&mut self) {
+        if self.displayed_watch_roster().is_some() && self.connection_stage().is_none() {
+            self.wake();
+            self.watch_roster_open = !self.watch_roster_open;
+            self.cache = None;
+        }
+    }
+
+    pub(crate) fn take_share_viewer_profile_request(&mut self) -> Option<bool> {
+        self.share_viewer_profile_requested.take()
     }
 
     /// Whether the cursor is over something clickable, which decides if a
@@ -242,12 +349,13 @@ impl OverlayState {
     /// Feed a mouse position in display coordinates. Returns true if a redraw is
     /// warranted.
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
+        let visible = self.visible();
         self.wake();
         let previous = self.hot;
         let next = self
             .hits
             .iter()
-            .find(|h| h.contains(x, y))
+            .find(|h| h.contains(x, y) && (visible || !h.control.is_roster()))
             .map(|h| h.control);
         // The closed audio control carries a latent corridor where its slider
         // will appear. It only activates while leaving an audio control, so
@@ -266,8 +374,14 @@ impl OverlayState {
 
     /// Handle a click in display coordinates.
     pub fn on_click(&mut self, x: f32, y: f32) {
+        let visible = self.visible();
         self.wake();
-        let Some(hit) = self.hits.iter().find(|h| h.contains(x, y)).copied() else {
+        let Some(hit) = self
+            .hits
+            .iter()
+            .find(|h| h.contains(x, y) && (visible || !h.control.is_roster()))
+            .copied()
+        else {
             return;
         };
         match hit.control {
@@ -276,6 +390,15 @@ impl OverlayState {
             Control::Pin => self.pin_requested = Some(!self.always_on_top),
             Control::Fullscreen => self.fullscreen_requested = true,
             Control::Stats | Control::AudioGap => {}
+            Control::WatchRoster => self.toggle_watch_roster(),
+            Control::ShareViewerProfile => {
+                if let Some(roster) = self
+                    .displayed_watch_roster()
+                    .filter(|roster| self.watch_roster_open && roster.can_share_profile)
+                {
+                    self.share_viewer_profile_requested = Some(!roster.sharing_profile);
+                }
+            }
             Control::VolumeTrack => {
                 let t = ((x - hit.x) / hit.w).clamp(0.0, 1.0);
                 self.volume = t as f64;
@@ -384,14 +507,20 @@ impl OverlayState {
     }
 
     /// Identifies a cache entry. Any change here forces a redraw.
+    #[cfg(test)]
     fn signature(&self, connection: Option<ConnectionStage>) -> u64 {
+        self.render_key(connection, self.opacity())
+    }
+
+    fn render_key(&self, connection: Option<ConnectionStage>, alpha: f32) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.video.hash(&mut hasher);
         self.display_size().hash(&mut hasher);
         self.client.hash(&mut hasher);
         self.dpi.to_bits().hash(&mut hasher);
-        self.visible().hash(&mut hasher);
-        ((self.opacity() * 24.0) as u32).hash(&mut hasher);
+        self.animations_enabled.hash(&mut hasher);
+        (alpha > 0.0).hash(&mut hasher);
+        ((alpha * 64.0) as u32).hash(&mut hasher);
         ((self.volume * 100.0) as u32).hash(&mut hasher);
         self.muted.hash(&mut hasher);
         self.volume_dragging.hash(&mut hasher);
@@ -418,17 +547,34 @@ impl OverlayState {
             self.host.as_deref().hash(&mut hasher);
             self.viewers.hash(&mut hasher);
         }
-        // Only while the dot is actually on screen. Hashing the breath
-        // unconditionally would re-rasterise the whole overlay a dozen times a
-        // second behind a hidden control set, which is what the cache is for.
-        if self.visible() || self.profile.persistent_live_status() {
-            ((self.live_pulse() * 20.0) as u32).hash(&mut hasher);
-        }
         hasher.finish()
+    }
+
+    fn needs_idle_redraw(&self) -> bool {
+        self.cache.as_ref().is_none_or(|((key, _), _)| {
+            *key != self.render_key(self.connection_stage(), self.opacity())
+        })
     }
 }
 
 pub type SharedOverlay = Arc<Mutex<OverlayState>>;
+
+fn circular_avatar(encoded: &str) -> Option<tiny_skia::Pixmap> {
+    let mut pixels = decode_watch_avatar(encoded)?.to_vec();
+    let radius = WATCH_AVATAR_SIDE as f32 / 2.0;
+    for (index, rgba) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = (index % WATCH_AVATAR_SIDE) as f32 + 0.5 - radius;
+        let y = (index / WATCH_AVATAR_SIDE) as f32 + 0.5 - radius;
+        let coverage = (radius + 0.5 - x.hypot(y)).clamp(0.0, 1.0);
+        let alpha = (f32::from(rgba[3]) * coverage).round() as u16;
+        for color in &mut rgba[..3] {
+            *color = ((u16::from(*color) * alpha + 127) / 255) as u8;
+        }
+        rgba[3] = alpha as u8;
+    }
+    let side = WATCH_AVATAR_SIDE as u32;
+    tiny_skia::Pixmap::from_vec(pixels, tiny_skia::IntSize::from_wh(side, side)?)
+}
 
 #[cfg(test)]
 mod tests {
@@ -566,11 +712,36 @@ mod tests {
         // cache hit holds fully opaque controls until their timeout.
         let mut state = state();
         state.born = Instant::now();
-        state.wake();
+        state.wake_at(Instant::now() - FADE_IN);
         let opaque = state.signature(None);
-        state.shown_at = Instant::now() - (HIDE_AFTER - FADE / 2);
+        state.shown_at = Instant::now() - (HIDE_AFTER + FADE_OUT / 2);
         state.born = Instant::now();
         assert!(state.visible());
         assert_ne!(state.signature(None), opaque);
+    }
+
+    #[test]
+    fn easing_reveals_immediately_and_reverses_without_resetting_on_pointer_motion() {
+        let mut state = state();
+        let start = Instant::now();
+        state.wake_at(start);
+        let initial = state.opacity_at(start);
+        let intermediate = state.opacity_at(start + FADE_IN / 4);
+        assert!(initial > 0.0 && initial < 0.2);
+        assert!(intermediate > 0.5 && intermediate < 1.0);
+        state.wake_at(start + FADE_IN / 4);
+        assert_eq!(state.opacity_at(start + FADE_IN / 4), intermediate);
+        let leave = start + FADE_IN / 4 + HIDE_AFTER;
+        assert_eq!(state.opacity_at(leave), 1.0);
+        assert_eq!(state.opacity_at(leave + FADE_OUT), 0.0);
+        let turn = leave + FADE_OUT / 2;
+        let before = state.opacity_at(turn);
+        state.wake_at(turn);
+        assert!((state.opacity_at(turn) - before).abs() < f32::EPSILON);
+        assert!(state.opacity_at(turn + FADE_IN / 2) > before);
+
+        state.animations_enabled = false;
+        assert_eq!(state.opacity_at(turn), 1.0);
+        assert_eq!(state.opacity_at(turn + HIDE_AFTER), 0.0);
     }
 }

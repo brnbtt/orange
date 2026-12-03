@@ -447,6 +447,17 @@ fn run(cli: Cli) -> Result<()> {
                 state.host = Some(String::from("brnbtt"));
                 state.bitrate_kbps = Some(29_000);
                 state.viewers = Some(3);
+                let profile = |name: &str| {
+                    Some(orange_signal::WatchProfile {
+                        name: name.into(),
+                        avatar: None,
+                    })
+                };
+                state.set_watch_roster(Some(orange_signal::WatchRoster {
+                    others: vec![profile("Maya"), None, profile("João"), profile("Sam")],
+                    can_share_profile: true,
+                    sharing_profile: false,
+                }));
             }
 
             println!("Preview: {vw}x{vh} at {fps} fps in a {ww}x{wh} window.");

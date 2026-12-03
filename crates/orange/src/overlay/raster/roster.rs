@@ -1,0 +1,364 @@
+use super::*;
+
+const CHIP_HEIGHT: f32 = 34.0;
+const AVATAR: f32 = 22.0;
+const OVERLAP: f32 = 6.0;
+const CHIP_PAD: f32 = 8.0;
+const BADGE: f32 = 27.0;
+const MAX_ICONS: usize = 3;
+const LIST_WIDTH: f32 = 224.0;
+const LIST_HEADER: f32 = 30.0;
+const LIST_ROW: f32 = 25.0;
+const NAME_ACTION: f32 = 52.0;
+const GAP: f32 = 8.0;
+const CHIP_TOP: f32 = MARGIN + BUTTON + GAP;
+
+pub(super) fn render(
+    state: &OverlayState,
+    panels: &mut Vec<Panel>,
+    hits: &mut Vec<Hit>,
+    (fw, fh): (f32, f32),
+    (render_scale, raster_scale): (f32, f32),
+    alpha: f32,
+) {
+    let Some(roster) = state.displayed_watch_roster() else {
+        return;
+    };
+    let width = fw / render_scale - MARGIN * 2.0;
+    let height = fh / render_scale - CHIP_TOP - (MARGIN + BUTTON + GAP);
+    if width < CHIP_HEIGHT || height < CHIP_HEIGHT {
+        return;
+    }
+
+    let n = roster.others.len();
+    let has_text = text::available();
+    let icon_space = |icons: usize| AVATAR + icons.saturating_sub(1) as f32 * (AVATAR - OVERLAP);
+    let icons = (1..=n.clamp(1, MAX_ICONS))
+        .rev()
+        .find(|&icons| {
+            CHIP_PAD * 2.0 + icon_space(icons) + if has_text && n > icons { BADGE } else { 0.0 }
+                <= width
+        })
+        .unwrap_or(0);
+    let badge = has_text && n > icons;
+    let chip_width = if icons == 0 {
+        CHIP_HEIGHT
+    } else {
+        CHIP_PAD * 2.0 + icon_space(icons) + if badge { BADGE } else { 0.0 }
+    };
+    let x = fw - (MARGIN + chip_width) * render_scale;
+    let y = CHIP_TOP * render_scale;
+    let panel_width = width.min(LIST_WIDTH);
+    let panel_height = height - CHIP_HEIGHT - GAP;
+    // Keep the entire sharing prompt visible before allowing the action.
+    let show_share = roster.can_share_profile
+        && panel_width >= 186.0
+        && panel_height >= LIST_HEADER + LIST_ROW + NAME_ACTION;
+    let share_height = if show_share { NAME_ACTION } else { 0.0 };
+    let rows = ((panel_height - LIST_HEADER - share_height) / LIST_ROW).max(0.0) as usize;
+    let can_open = has_text && panel_width >= 124.0 && rows > 0;
+    let hover = can_open && state.hot == Some(Control::WatchRoster);
+    if let Some(chip) = cluster(
+        x,
+        y,
+        chip_width * render_scale,
+        CHIP_HEIGHT * render_scale,
+        chip_width * raster_scale,
+        CHIP_HEIGHT * raster_scale,
+        |pixmap| {
+            let w = chip_width * raster_scale;
+            let h = CHIP_HEIGHT * raster_scale;
+            panel(pixmap, 0.0, 0.0, w, h, h / 2.0, alpha);
+            if hover || (can_open && state.watch_roster_open) {
+                fill_round(pixmap, 0.0, 0.0, w, h, h / 2.0, rgba(CREAM, alpha * 0.10));
+            }
+            let radius = AVATAR * raster_scale / 2.0;
+            // Paint the leftmost avatar last so later avatars tuck behind it.
+            for idx in (0..icons).rev() {
+                let cx = (CHIP_PAD + AVATAR / 2.0 + idx as f32 * (AVATAR - OVERLAP)) * raster_scale;
+                let name = roster
+                    .others
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .map(|viewer| viewer.name.as_str());
+                let photo = state.watch_avatars.get(idx).and_then(Option::as_ref);
+                avatar(pixmap, cx, h / 2.0, radius, name, photo, alpha);
+            }
+            if badge {
+                let label = if icons == 0 {
+                    n.to_string()
+                } else {
+                    format!("+{}", n - icons)
+                };
+                let size = LABEL * raster_scale;
+                let cx = if icons == 0 {
+                    w / 2.0
+                } else {
+                    w - (CHIP_PAD + BADGE / 2.0) * raster_scale
+                };
+                let tx = cx - text::width(&label, size, Weight::Semibold) / 2.0;
+                text::draw(
+                    pixmap,
+                    tx,
+                    h / 2.0 + text::cap_height(size) / 2.0,
+                    &label,
+                    size,
+                    Weight::Semibold,
+                    rgba(CREAM, alpha),
+                );
+            } else if icons == 0 {
+                avatar(pixmap, w / 2.0, h / 2.0, radius, None, None, alpha);
+            }
+        },
+    ) {
+        panels.push(chip);
+        if can_open {
+            hits.push(Hit {
+                control: Control::WatchRoster,
+                x,
+                y,
+                w: chip_width * render_scale,
+                h: CHIP_HEIGHT * render_scale,
+            });
+        }
+    }
+
+    if !can_open || !state.watch_roster_open {
+        return;
+    }
+    let display_rows = n.max(1).min(rows);
+    let rows_height = LIST_HEADER + display_rows as f32 * LIST_ROW;
+    let h = rows_height + share_height;
+    let x = fw - (MARGIN + panel_width) * render_scale;
+    let y = (CHIP_TOP + CHIP_HEIGHT + GAP) * render_scale;
+    if let Some(list) = cluster(
+        x,
+        y,
+        panel_width * render_scale,
+        h * render_scale,
+        panel_width * raster_scale,
+        h * raster_scale,
+        |pixmap| {
+            panel(
+                pixmap,
+                0.0,
+                0.0,
+                panel_width * raster_scale,
+                h * raster_scale,
+                CONTROL_RADIUS * raster_scale,
+                alpha,
+            );
+            let draw_label = |pixmap: &mut Pixmap, x: f32, y: f32, label: &str, weight, tint| {
+                text::draw(
+                    pixmap,
+                    x * raster_scale,
+                    y * raster_scale,
+                    label,
+                    LABEL * raster_scale,
+                    weight,
+                    rgba(tint, alpha),
+                );
+            };
+            draw_label(
+                pixmap,
+                12.0,
+                20.0,
+                "Watching with you",
+                Weight::Semibold,
+                CREAM,
+            );
+            for row in 0..display_rows {
+                let cy = LIST_HEADER + (row as f32 + 0.5) * LIST_ROW - 3.0;
+                let baseline = cy + text::cap_height(LABEL) / 2.0;
+                if n == 0 {
+                    draw_label(pixmap, 12.0, baseline, "Just you", Weight::Regular, CREAM);
+                } else if row == display_rows - 1 && n > display_rows {
+                    let more = format!("+{} more", n - row);
+                    draw_label(pixmap, 12.0, baseline, &more, Weight::Regular, CREAM);
+                } else {
+                    let name = roster.others[row]
+                        .as_ref()
+                        .map(|viewer| viewer.name.as_str());
+                    avatar(
+                        pixmap,
+                        23.0 * raster_scale,
+                        cy * raster_scale,
+                        9.0 * raster_scale,
+                        name,
+                        state.watch_avatars[row].as_ref(),
+                        alpha,
+                    );
+                    let label = ellipsize(
+                        name.unwrap_or("Guest"),
+                        (panel_width - 49.0) * raster_scale,
+                        LABEL * raster_scale,
+                    );
+                    draw_label(pixmap, 37.0, baseline, &label, Weight::Regular, CREAM);
+                }
+            }
+            if show_share {
+                fill_round(
+                    pixmap,
+                    8.0 * raster_scale,
+                    rows_height * raster_scale,
+                    (panel_width - 16.0) * raster_scale,
+                    44.0 * raster_scale,
+                    8.0 * raster_scale,
+                    rgba(
+                        ORANGE,
+                        alpha
+                            * if state.hot == Some(Control::ShareViewerProfile) {
+                                0.22
+                            } else {
+                                0.10
+                            },
+                    ),
+                );
+                let (action, visibility) = if roster.sharing_profile {
+                    ("Hide my profile", "Visible to anyone in this stream")
+                } else {
+                    ("Share my profile", "With anyone in this stream")
+                };
+                draw_label(
+                    pixmap,
+                    16.0,
+                    rows_height + 17.0,
+                    action,
+                    Weight::Semibold,
+                    CREAM,
+                );
+                text::draw(
+                    pixmap,
+                    16.0 * raster_scale,
+                    (rows_height + 34.0) * raster_scale,
+                    visibility,
+                    11.0 * raster_scale,
+                    Weight::Regular,
+                    rgba(CREAM, alpha * 0.76),
+                );
+            }
+        },
+    ) {
+        panels.push(list);
+        if show_share {
+            hits.push(Hit {
+                control: Control::ShareViewerProfile,
+                x: x + 8.0 * render_scale,
+                y: y + rows_height * render_scale,
+                w: (panel_width - 16.0) * render_scale,
+                h: 44.0 * render_scale,
+            });
+        }
+    }
+}
+
+fn avatar(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    r: f32,
+    name: Option<&str>,
+    photo: Option<&Pixmap>,
+    alpha: f32,
+) {
+    circle(pixmap, x, y, r, rgba(SURFACE, alpha));
+    if let Some(photo) = photo {
+        let radius = r * 0.88;
+        let scale = radius * 2.0 / photo.width() as f32;
+        pixmap.draw_pixmap(
+            0,
+            0,
+            photo.as_ref(),
+            &PixmapPaint {
+                opacity: alpha,
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            },
+            Transform::from_row(scale, 0.0, 0.0, scale, x - radius, y - radius),
+            None,
+        );
+        return;
+    }
+    const PALETTE: [(f32, f32, f32); 4] = [
+        (0.48, 0.24, 0.17),
+        (0.33, 0.25, 0.44),
+        (0.14, 0.36, 0.38),
+        (0.39, 0.32, 0.16),
+    ];
+    let initial = name
+        .and_then(|name| name.chars().find(|ch| ch.is_alphanumeric()))
+        .and_then(|ch| ch.to_uppercase().next());
+    let appearance = initial.map_or((0.27, 0.27, 0.30), |ch| {
+        PALETTE[ch as usize % PALETTE.len()]
+    });
+    circle(pixmap, x, y, r * 0.88, rgba(appearance, alpha));
+    let ink = rgba(CREAM, alpha);
+    if let Some(initial) = initial.filter(|_| text::available()) {
+        let mut encoded = [0; 4];
+        let label = initial.encode_utf8(&mut encoded);
+        let size = r * 1.15;
+        let tx = x - text::width(label, size, Weight::Semibold) / 2.0;
+        text::draw(
+            pixmap,
+            tx,
+            y + text::cap_height(size) / 2.0,
+            label,
+            size,
+            Weight::Semibold,
+            ink,
+        );
+    } else {
+        circle(pixmap, x, y - r * 0.25, r * 0.21, ink);
+        fill_round(
+            pixmap,
+            x - r * 0.38,
+            y + r * 0.06,
+            r * 0.76,
+            r * 0.43,
+            r * 0.21,
+            ink,
+        );
+    }
+}
+
+fn ellipsize(name: &str, max_width: f32, size: f32) -> String {
+    if text::width(name, size, Weight::Regular) <= max_width {
+        return name.to_owned();
+    }
+    let mut fitted = String::new();
+    let budget = max_width - text::width("…", size, Weight::Regular);
+    for ch in name.chars() {
+        fitted.push(ch);
+        if text::width(&fitted, size, Weight::Regular) > budget {
+            fitted.pop();
+            break;
+        }
+    }
+    fitted.push('…');
+    fitted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_portraits_paint_in_a_circle_and_respect_overlay_opacity() {
+        let photo = crate::overlay::circular_avatar(&"/".repeat(3072)).unwrap();
+        assert_eq!(photo.pixel(0, 0).unwrap().alpha(), 0);
+        assert_eq!(photo.pixel(12, 12).unwrap().alpha(), 255);
+        let mut raster = Pixmap::new(42, 42).unwrap();
+        avatar(
+            &mut raster,
+            21.0,
+            21.0,
+            19.0,
+            Some("Ana"),
+            Some(&photo),
+            0.5,
+        );
+        let center = raster.pixel(21, 21).unwrap();
+        assert!(center.red() > 120 && center.alpha() < 255);
+        assert_eq!(raster.pixel(3, 3).unwrap().alpha(), 0);
+    }
+}

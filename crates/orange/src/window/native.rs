@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use std::io::Write;
 use std::sync::{atomic::Ordering, mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, SetLastError, COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
     RECT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
@@ -47,6 +47,21 @@ const WINDOW_WAIT_MS: u32 = 100;
 const MESSAGE_BATCH_LIMIT: usize = 64;
 const DESTROY_ATTEMPTS: usize = 3;
 const WAIT_FOR_MESSAGES: u32 = WAIT_OBJECT_0.0 + 1;
+
+pub(super) fn animations_enabled() -> bool {
+    let mut enabled = BOOL(0);
+    // This SPI action writes one BOOL to the supplied pointer.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && enabled.as_bool()
+}
 
 struct CompletionAck {
     completed: Option<mpsc::SyncSender<CleanupResult>>,
@@ -1220,6 +1235,23 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_KEYDOWN if wparam.0 == VK_F11.0 as usize => {
                 toggle_fullscreen(hwnd);
                 LRESULT(0)
+            }
+            WM_KEYDOWN if wparam.0 == b'W' as usize && lparam.0 & (1 << 30) == 0 => {
+                if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+                    if let Ok(mut overlay) = overlay.lock() {
+                        overlay.toggle_watch_roster();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                let enabled = animations_enabled();
+                if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+                    if let Ok(mut overlay) = overlay.lock() {
+                        overlay.animations_enabled = enabled;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             // Escape leaves fullscreen if we are in it, and only closes the
             // viewer otherwise. Quitting outright would be a nasty surprise.

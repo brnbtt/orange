@@ -4104,6 +4104,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "httpdate",
+ "image",
  "rand 0.8.8",
  "reqwest",
  "rustls",

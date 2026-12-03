@@ -7,6 +7,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use super::raster::{render, transparent_composition};
 use super::SharedOverlay;
 
+mod refresh;
+pub(crate) use refresh::OverlayRefresh;
+
 fn display_size(video: (u32, u32), par: gst::Fraction) -> Option<(u32, u32)> {
     let (w, h) = video;
     if w == 0 || h == 0 || par.numer() <= 0 || par.denom() <= 0 {
@@ -105,6 +108,10 @@ pub fn attach(
         let composition = draw_composition(&state, &fallback);
         Some(composition.to_value())
     });
+    match OverlayRefresh::spawn(composition, playback.overlay()) {
+        Ok(refresh) => playback.keep_overlay_refresh(refresh),
+        Err(error) => eprintln!("[window] idle overlay redraw unavailable: {error:#}"),
+    }
     Ok(())
 }
 
@@ -176,6 +183,119 @@ mod tests {
             assert!((w as f32 * fit - 40.0).abs() <= 1.0);
             assert!((h as f32 * fit - 40.0).abs() <= 1.0);
             assert_eq!(state.quality_label(None), "1080p60");
+        }
+    }
+
+    #[test]
+    fn last_picture_recomposes_the_fade_when_live_input_stops() {
+        check_idle_fade(false);
+    }
+
+    #[test]
+    #[ignore = "requires a visible Windows desktop and D3D11 hardware"]
+    fn d3d11_presents_idle_overlay_fades_without_another_source_frame() {
+        check_idle_fade(true);
+    }
+
+    fn check_idle_fade(hardware: bool) {
+        use gst::prelude::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        gst::init().unwrap();
+        let owner =
+            crate::window::PlaybackWindow::spawn_preview("idle overlay test", 640, 360).unwrap();
+        let playback = owner.handle();
+        playback.overlay().lock().unwrap().animations_enabled = true;
+        let (upload, sink) = if hardware {
+            (
+                "d3d11upload !",
+                "d3d11videosink name=screen sync=true async=false emit-present=true",
+            )
+        } else {
+            ("", "fakesink name=screen sync=false")
+        };
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=input is-live=true format=time caps=\"video/x-raw,format=BGRA,width=640,height=360,framerate=60/1\" \
+             ! {upload} overlaycomposition name=controls ! {sink}",
+        )).unwrap().downcast::<gst::Pipeline>().unwrap();
+        struct Stop(gst::Pipeline);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.set_state(gst::State::Null);
+            }
+        }
+        let _stop = Stop(pipeline.clone());
+        attach(&pipeline.by_name("controls").unwrap(), &playback).unwrap();
+        let overlay = playback.overlay().clone();
+        let (output, received) = mpsc::channel();
+        let sink = pipeline.by_name("screen").unwrap();
+        let presented = Arc::new(AtomicUsize::new(0));
+        if hardware {
+            use gst_video::prelude::*;
+
+            // SAFETY: the owner outlives the pipeline's Null-state guard.
+            unsafe {
+                sink.dynamic_cast_ref::<gst_video::VideoOverlay>()
+                    .unwrap()
+                    .set_window_handle(playback.hwnd().unwrap() as usize);
+            }
+            let presented = presented.clone();
+            sink.connect("present", false, move |_| {
+                presented.fetch_add(1, Ordering::Relaxed);
+                None
+            });
+            playback.reveal();
+        }
+        sink.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, probe| {
+                if let Some(gst::PadProbeData::Buffer(frame)) = &probe.data {
+                    let state = overlay.lock().unwrap();
+                    let rectangles = state.cache.as_ref().unwrap().1.n_rectangles();
+                    let _ = output.send((frame.pts(), state.opacity(), rectangles));
+                }
+                gst::PadProbeReturn::Ok
+            })
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut frame = gst::Buffer::with_size(640 * 360 * 4).unwrap();
+        frame.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        let source = pipeline.by_name("input").unwrap();
+        assert_eq!(
+            source.emit_by_name::<gst::FlowReturn>("push-buffer", &[&frame]),
+            gst::FlowReturn::Ok
+        );
+        let real_frame = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(real_frame.0, Some(gst::ClockTime::ZERO));
+        assert!(real_frame.2 > 1);
+
+        // The source is still playing but never sends a second frame. Both
+        // halves of the fade must reach the sink on untimed local redraws.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut increasing = false;
+        let mut decreasing = false;
+        let mut previous = real_frame.1;
+        loop {
+            let (pts, opacity, rectangles) = received
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            assert_eq!(pts, None);
+            if rectangles == 1 {
+                break;
+            }
+            increasing |= opacity > previous + 0.02;
+            decreasing |= opacity < previous - 0.02;
+            previous = opacity;
+        }
+        assert!(increasing && decreasing);
+        assert!(matches!(
+            received.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        if hardware {
+            assert!(presented.load(Ordering::Relaxed) >= 5);
         }
     }
 

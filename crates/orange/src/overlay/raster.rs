@@ -5,6 +5,8 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke
 use super::{Control, Hit, OverlayState};
 use crate::text::{self, Weight};
 
+mod roster;
+
 // Design tokens, in logical pixels: what they measure on screen at 100%
 // display scaling, whatever the stream resolution.
 const MARGIN: f32 = 18.0;
@@ -377,7 +379,16 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     // One tracker read keeps the cache key, title and detail on the same
     // connection stage even if progress advances while we are painting.
     let connection = state.connection_stage();
-    let signature = state.signature(connection);
+    let alpha = state.opacity();
+    let persistent_live = state.profile.persistent_live_status();
+    let pulse = if alpha > 0.0 || persistent_live {
+        state.live_pulse()
+    } else {
+        0.0
+    };
+    // Let decorative breathing ride on incoming frames without keeping a
+    // stalled source's presentation active forever.
+    let signature = (state.render_key(connection, alpha), (pulse * 20.0) as u32);
     if let Some((cached, composition)) = &state.cache {
         if *cached == signature {
             return Some(composition.clone());
@@ -387,14 +398,12 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     // The element's `draw` signal requires a composition return value. `None`
     // aborts inside GLib once the controls time out, so hidden means one fully
     // transparent pixel rather than no object at all.
-    let persistent_live = state.profile.persistent_live_status();
-    if !state.visible() && !persistent_live {
+    if alpha == 0.0 && !persistent_live {
         let composition = transparent_composition()?;
         state.cache = Some((signature, composition.clone()));
         return Some(composition);
     }
 
-    let alpha = state.opacity();
     let status_alpha = if persistent_live { 1.0 } else { alpha };
     // Placement is in sink display coordinates; painting is at the output's physical
     // DPI. If both use video scale, tiny-skia's antialiasing is filtered again
@@ -421,7 +430,6 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     // A compact stream mark at rest; hovering expands into real receive data.
     {
         let expanded = status_expanded(state.hot == Some(Control::Stats));
-        let pulse = state.live_pulse();
         let has_text = (expanded || persistent_live) && text::available();
         let received = if expanded && has_text {
             state.quality_label(connection)
@@ -610,6 +618,17 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                 h,
             });
         }
+    }
+
+    if connection.is_none() && alpha > 0.0 {
+        roster::render(
+            state,
+            &mut panels,
+            &mut hits,
+            (fw, fh),
+            (render_scale, raster_scale),
+            alpha,
+        );
     }
 
     // --- audio, bottom-left -------------------------------------------------
@@ -845,13 +864,13 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
         }
     }
 
-    if !state.visible() && persistent_live {
+    if alpha == 0.0 && persistent_live {
         hits.extend(
             state
                 .hits
                 .iter()
                 .copied()
-                .filter(|hit| hit.control != Control::Stats),
+                .filter(|hit| hit.control != Control::Stats && !hit.control.is_roster()),
         );
     }
     state.hits = hits;
@@ -957,6 +976,63 @@ mod tests {
         }
         assert_eq!(super::super::LABEL_BUILDS.get() - labels, 0);
         assert_eq!(SVG_RASTERS.get() - rasters, 0);
+    }
+
+    #[test]
+    fn co_viewer_chip_and_profile_action_stay_inside_dpi_scaled_picture() {
+        use orange_signal::{WatchProfile, WatchRoster};
+
+        gst::init().unwrap();
+        let mut state = populated_state();
+        state.pinned = true;
+        state.set_watch_roster(Some(WatchRoster {
+            others: vec![
+                Some(WatchProfile {
+                    name: "Ana".into(),
+                    avatar: Some("/".repeat(3072).into()),
+                }),
+                None,
+                Some(WatchProfile {
+                    name: "João".into(),
+                    avatar: None,
+                }),
+                None,
+            ],
+            can_share_profile: true,
+            sharing_profile: false,
+        }));
+        assert!(state.watch_avatars[0].is_some());
+        for dpi in [1.0, 1.5, 2.0] {
+            state.dpi = dpi;
+            let collapsed = render(&mut state).unwrap();
+            let hit = |control: Control, state: &OverlayState| {
+                *state
+                    .hits
+                    .iter()
+                    .find(|hit| hit.control == control)
+                    .unwrap()
+            };
+            let close = hit(Control::Close, &state);
+            let chip = hit(Control::WatchRoster, &state);
+            assert!(chip.y > close.y + close.h);
+            assert!((chip.x + chip.w - close.x - close.w).abs() < 0.1);
+            assert!((chip.h / state.scale() - 34.0).abs() < 0.1);
+            state.on_click(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0);
+            let expanded = render(&mut state).unwrap();
+            assert_eq!(expanded.n_rectangles(), collapsed.n_rectangles() + 1);
+            let consent = hit(Control::ShareViewerProfile, &state);
+            let fullscreen = hit(Control::Fullscreen, &state);
+            assert!(consent.y + consent.h < fullscreen.y);
+            state.on_click(consent.x + 1.0, consent.y + 1.0);
+            assert_eq!(state.take_share_viewer_profile_request(), Some(true));
+            state.on_click(chip.x + 1.0, chip.y + 1.0);
+        }
+
+        state.client = (260, 145);
+        state.dpi = 2.0;
+        state.toggle_watch_roster();
+        render(&mut state).unwrap();
+        assert!(state.hits.iter().all(|hit| !hit.control.is_roster()));
     }
 
     #[test]

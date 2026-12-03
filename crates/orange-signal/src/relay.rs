@@ -2,7 +2,7 @@
 use crate::server;
 use crate::{
     auth::{self, Identity},
-    protocol::Signal,
+    protocol::{Signal, WatchRoster, MAX_CO_VIEWERS},
     usage::{Change, Meter},
 };
 use anyhow::{bail, Result};
@@ -15,7 +15,11 @@ use tokio::sync::{mpsc, Mutex};
 
 const INBOUND_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const INBOUND_MESSAGE_LIMIT: usize = 256;
-const ROOM_VIEWER_CAPACITY: usize = 16;
+const ROOM_VIEWER_CAPACITY: usize = MAX_CO_VIEWERS + 1;
+
+mod avatar;
+mod roster;
+use roster::RosterSubscriber;
 
 /// Human-friendly room code. Avoids characters that are easy to misread aloud
 /// (0/O, 1/I), because these get shared over voice chat.
@@ -117,6 +121,19 @@ struct Viewer {
     tx: Tx,
     /// Authenticated Discord id at the time this socket joined the room.
     id: Option<String>,
+    joined_at: Instant,
+    roster: Option<RosterSubscriber>,
+}
+
+impl Viewer {
+    fn new(tx: Tx, id: Option<String>) -> Self {
+        Self {
+            tx,
+            id,
+            joined_at: Instant::now(),
+            roster: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -314,7 +331,7 @@ mod presence_tests {
             host_id: Some(host_id.to_string()),
             visible_to: visible_to.iter().map(|id| id.to_string()).collect(),
             viewers: (0..viewers)
-                .map(|n| (format!("viewer{n}"), Viewer { tx: tx(), id: None }))
+                .map(|n| (format!("viewer{n}"), Viewer::new(tx(), None)))
                 .collect(),
             ..Room::default()
         }
@@ -470,13 +487,9 @@ mod presence_tests {
         // own stream discoverable even when it has no free viewer slots.
         let mut watched = room("anonymous", &[], 0);
         watched.host_id = None;
-        watched.viewers.insert(
-            "viewer".into(),
-            Viewer {
-                tx: tx(),
-                id: Some("friend".into()),
-            },
-        );
+        watched
+            .viewers
+            .insert("viewer".into(), Viewer::new(tx(), Some("friend".into())));
         let rooms = rooms(vec![
             ("AAA-111", watched),
             ("BBB-222", room("friend", &[], ROOM_VIEWER_CAPACITY)),
@@ -541,6 +554,7 @@ pub(crate) async fn handle_peer(
     let (mut sink, mut source) = socket.split();
     let (messages, mut rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAPACITY);
     let (disconnect, mut disconnect_rx) = tokio::sync::watch::channel(false);
+    let (roster_tx, mut roster_rx) = tokio::sync::watch::channel(None::<WatchRoster>);
     let tx = Tx {
         messages,
         disconnect,
@@ -548,7 +562,20 @@ pub(crate) async fn handle_peer(
 
     let writer_disconnect = tx.disconnect.clone();
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                // StreamInfo and media signaling must not queue behind roster churn.
+                biased;
+                msg = rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    msg
+                }
+                Ok(()) = roster_rx.changed() => {
+                    let roster = roster_rx.borrow_and_update().clone();
+                    let Some(roster) = roster else { continue };
+                    Message::Text(Signal::WatchRoster { roster }.to_json())
+                }
+            };
             if sink.send(msg).await.is_err() {
                 writer_disconnect.send_replace(true);
                 break;
@@ -558,6 +585,7 @@ pub(crate) async fn handle_peer(
 
     let mut joined: Option<(String, Role)> = None;
     let mut identity: Option<Identity> = None;
+    let mut avatar_fetch = None;
     let mut inbound_budget = FixedWindow {
         started: Instant::now(),
         count: 0,
@@ -566,6 +594,7 @@ pub(crate) async fn handle_peer(
     let session_result: Result<()> = async {
         loop {
             let msg = tokio::select! {
+                biased;
                 changed = disconnect_rx.changed() => {
                     if changed.is_err() || *disconnect_rx.borrow() {
                         break;
@@ -575,6 +604,20 @@ pub(crate) async fn handle_peer(
                 msg = source.next() => {
                     let Some(msg) = msg else { break };
                     msg
+                }
+                photo = async {
+                    match avatar_fetch.as_mut() {
+                        Some(fetch) => fetch.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    avatar_fetch = None;
+                    if let (Some(photo), Some((code, Role::Viewer(peer)))) = (photo, &joined) {
+                        if let Some(room) = rooms.lock().await.get_mut(code) {
+                            room.set_viewer_avatar(peer, &roster_tx, photo);
+                        }
+                    }
+                    continue;
                 }
             };
             let Message::Text(text) = msg? else { continue };
@@ -649,7 +692,7 @@ pub(crate) async fn handle_peer(
                         .to_json(),
                     ))?;
                 }
-                Signal::Join { code } => {
+                Signal::Join { code, watch_roster } => {
                     if joined.is_some() {
                         bail!("peer attempted to change signalling role");
                     }
@@ -687,8 +730,14 @@ pub(crate) async fn handle_peer(
                             // Keep the room lock through insertion so the host
                             // cannot route its first reply before we attach.
                             let first = room.viewers.is_empty();
-                            room.viewers
-                                .insert(peer.clone(), Viewer { tx: tx.clone(), id });
+                            let mut viewer = Viewer::new(tx.clone(), id);
+                            if watch_roster {
+                                viewer.roster = Some(RosterSubscriber::new(
+                                    roster_tx.clone(),
+                                    identity.as_ref(),
+                                ));
+                            }
+                            room.viewers.insert(peer.clone(), viewer);
                             if let Some(usage) = &usage {
                                 usage.record(Change::ViewerJoined { first });
                             }
@@ -702,6 +751,7 @@ pub(crate) async fn handle_peer(
                                 }
                                 .to_json(),
                             ))?;
+                            room.update_watch_rosters();
                         }
                         Some(room) if room.host.is_some() => {
                             tx.try_send(Message::Text(
@@ -721,6 +771,23 @@ pub(crate) async fn handle_peer(
                         }
                     }
                 }
+                Signal::ShareViewerProfile { enabled } => {
+                    let Some((code, Role::Viewer(peer))) = &joined else {
+                        continue;
+                    };
+                    let url = rooms
+                        .lock()
+                        .await
+                        .get_mut(code)
+                        .and_then(|room| room.set_viewer_profile_sharing(peer, enabled));
+                    if !enabled {
+                        avatar_fetch = None;
+                    } else if let Some(url) = url {
+                        avatar_fetch = Some(Box::pin(avatar::fetch(url)));
+                    }
+                }
+                // Roster snapshots originate here and never enter peer routing.
+                Signal::WatchRoster { .. } => {}
                 other => {
                     let Some((code, role)) = &joined else {
                         bail!("message before joining a room");
@@ -752,6 +819,7 @@ pub(crate) async fn handle_peer(
         Ok(())
     }
     .await;
+    drop(avatar_fetch);
 
     match joined {
         Some((code, Role::Host)) => {
@@ -779,9 +847,11 @@ pub(crate) async fn handle_peer(
         }
         Some((code, Role::Viewer(peer))) => {
             let mut rooms = rooms.lock().await;
-            if let Some(room) = rooms.get_mut(&code) {
-                let removed = room.viewers.remove(&peer);
-                if let (Some(usage), Some(_)) = (&usage, removed) {
+            if let Some(room) = rooms.get_mut(&code).and_then(|room| {
+                room.viewers.remove(&peer)?;
+                Some(room)
+            }) {
+                if let Some(usage) = &usage {
                     usage.record(Change::ViewerLeft {
                         last: room.viewers.is_empty(),
                     });
@@ -790,6 +860,7 @@ pub(crate) async fn handle_peer(
                     let _ =
                         host.try_send_to_host(Message::Text(Signal::ViewerLeft { peer }.to_json()));
                 }
+                room.update_watch_rosters();
             }
         }
         None => {}

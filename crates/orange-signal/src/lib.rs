@@ -20,5 +20,7 @@ mod store;
 mod usage;
 
 pub use client::{connect, SignalClient};
-pub use protocol::Signal;
+pub use protocol::{
+    decode_watch_avatar, Signal, WatchProfile, WatchRoster, MAX_CO_VIEWERS, WATCH_AVATAR_SIDE,
+};
 pub use server::serve;

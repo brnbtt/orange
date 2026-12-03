@@ -1,4 +1,36 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub const MAX_CO_VIEWERS: usize = 15;
+pub const WATCH_AVATAR_SIDE: usize = 24;
+pub(crate) const WATCH_AVATAR_BYTES: usize = WATCH_AVATAR_SIDE * WATCH_AVATAR_SIDE * 4;
+
+/// A room-only view of other viewers. Null entries are guests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchRoster {
+    pub others: Vec<Option<WatchProfile>>,
+    pub can_share_profile: bool,
+    pub sharing_profile: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchProfile {
+    pub name: String,
+    /// Base64-encoded straight RGBA pixels, exactly 24 × 24. No URL or image metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<Arc<str>>,
+}
+
+pub fn decode_watch_avatar(encoded: &str) -> Option<[u8; WATCH_AVATAR_BYTES]> {
+    // The byte count is a multiple of three, so the fixed encoding has no padding.
+    if encoded.len() != WATCH_AVATAR_BYTES / 3 * 4 {
+        return None;
+    }
+    let mut pixels = [0; WATCH_AVATAR_BYTES];
+    let written = STANDARD.decode_slice(encoded, &mut pixels).ok()?;
+    (written == pixels.len()).then_some(pixels)
+}
 
 /// Messages exchanged between peers and the relay.
 ///
@@ -31,7 +63,11 @@ pub enum Signal {
         diagnostic_session: Option<String>,
     },
     /// Viewer -> server: join a room.
-    Join { code: String },
+    Join {
+        code: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        watch_roster: bool,
+    },
     /// Server -> viewer: whose stream this is.
     StreamInfo {
         #[serde(default)]
@@ -45,6 +81,10 @@ pub enum Signal {
         #[serde(default)]
         diagnostic_session: Option<String>,
     },
+    /// Server -> opted-in viewer: replace its room roster after admission or a change.
+    WatchRoster { roster: WatchRoster },
+    /// Joined viewer -> server: show or hide its authenticated profile in this room.
+    ShareViewerProfile { enabled: bool },
     /// Server -> host: a viewer arrived, start negotiating with it.
     ViewerJoined {
         peer: String,
@@ -76,6 +116,10 @@ pub enum Signal {
     },
     /// Server -> peer: something went wrong.
     Error { message: String },
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Signal {
@@ -113,6 +157,60 @@ impl Signal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_room_portraits_fit_within_the_existing_websocket_message_limit() {
+        let avatar = STANDARD.encode([1; WATCH_AVATAR_BYTES]);
+        assert!(decode_watch_avatar(&avatar).is_some());
+        assert!(decode_watch_avatar(&format!("{avatar}a")).is_none());
+        assert!(decode_watch_avatar(&"%".repeat(avatar.len())).is_none());
+
+        let message = Signal::WatchRoster {
+            roster: WatchRoster {
+                others: vec![
+                    Some(WatchProfile {
+                        name: "🌕".repeat(32),
+                        avatar: Some(avatar.into())
+                    });
+                    MAX_CO_VIEWERS
+                ],
+                can_share_profile: true,
+                sharing_profile: true,
+            },
+        }
+        .to_json();
+        assert!(message.len() < 64 * 1024);
+        assert!(matches!(
+            serde_json::from_str::<Signal>(&message).unwrap(),
+            Signal::WatchRoster { .. }
+        ));
+    }
+
+    #[test]
+    fn legacy_join_keeps_its_wire_shape_and_accepts_roster_opt_in() {
+        const LEGACY: &str = r#"{"type":"join","code":"ABC-234"}"#;
+        let join: Signal = serde_json::from_str(LEGACY).unwrap();
+        assert!(matches!(
+            join,
+            Signal::Join {
+                watch_roster: false,
+                ..
+            }
+        ));
+        assert_eq!(join.to_json(), LEGACY);
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum LegacySignal {
+            Join { code: String },
+        }
+        let modern = Signal::Join {
+            code: "ABC-234".into(),
+            watch_roster: true,
+        };
+        let LegacySignal::Join { code } = serde_json::from_str(&modern.to_json()).unwrap();
+        assert_eq!(code, "ABC-234");
+    }
 
     #[test]
     fn legacy_session_messages_deserialize_without_diagnostic_session() {

@@ -171,6 +171,7 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
         .outgoing
         .send(Signal::Join {
             code: code.to_string(),
+            watch_roster: viewer_playback.is_some(),
         })
         .inspect_err(|_| {
             connection_failed(viewer_playback.as_ref(), ConnectionFailure::Signaling);
@@ -360,6 +361,12 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
         // tell us is that the host is gone.
         let mut joined = false;
         loop {
+            if let Some(enabled) = viewer_overlay
+                .as_ref()
+                .and_then(|overlay| overlay.lock().ok()?.take_share_viewer_profile_request())
+            {
+                let _ = client.outgoing.send(Signal::ShareViewerProfile { enabled });
+            }
             let signal = if let Some(playback) = &viewer_playback {
                 tokio::select! {
                     Some(error) = bus_errors.recv() => {
@@ -469,6 +476,13 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
                     }
                 }
 
+                Signal::WatchRoster { roster } if joined => {
+                    if let Some(overlay) = &viewer_overlay {
+                        if let Ok(mut state) = overlay.lock() {
+                            state.set_watch_roster(Some(roster));
+                        }
+                    }
+                }
                 Signal::Authenticated { name } => println!("[watch] signed in as {name}"),
 
                 Signal::Error { message } => {
@@ -489,6 +503,11 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
         Ok(())
     }
     .await;
+    if let Some(overlay) = &viewer_overlay {
+        if let Ok(mut state) = overlay.lock() {
+            state.set_watch_roster(None);
+        }
+    }
     if session_result.is_err() {
         connection_failed(viewer_playback.as_ref(), ConnectionFailure::Signaling);
     }

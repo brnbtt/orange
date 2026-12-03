@@ -317,7 +317,11 @@ async fn viewer_rate_limit_counts_only_text_and_cleans_up_its_role() {
     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     viewer
         .send(tokio_tungstenite::tungstenite::Message::Text(
-            Signal::Join { code: code.clone() }.to_json(),
+            Signal::Join {
+                code: code.clone(),
+                watch_roster: false,
+            }
+            .to_json(),
         ))
         .await
         .expect("failed to send viewer join");
@@ -401,15 +405,7 @@ async fn viewer_can_retry_after_a_full_room_on_the_same_socket() {
                 host: Some(dummy.clone()),
                 diagnostic_session: "full-session".into(),
                 viewers: (0..16)
-                    .map(|peer| {
-                        (
-                            peer.to_string(),
-                            Viewer {
-                                tx: dummy.clone(),
-                                id: None,
-                            },
-                        )
-                    })
+                    .map(|peer| (peer.to_string(), Viewer::new(dummy.clone(), None)))
                     .collect(),
                 ..Room::default()
             },
@@ -461,6 +457,7 @@ async fn viewer_can_retry_after_a_full_room_on_the_same_socket() {
         .send(tokio_tungstenite::tungstenite::Message::Text(
             Signal::Join {
                 code: "FULL".into(),
+                watch_roster: false,
             }
             .to_json(),
         ))
@@ -484,6 +481,7 @@ async fn viewer_can_retry_after_a_full_room_on_the_same_socket() {
         .send(tokio_tungstenite::tungstenite::Message::Text(
             Signal::Join {
                 code: "OPEN".into(),
+                watch_roster: false,
             }
             .to_json(),
         ))
@@ -812,7 +810,11 @@ async fn abrupt_viewer_disconnect_notifies_host() {
     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     viewer
         .send(tokio_tungstenite::tungstenite::Message::Text(
-            Signal::Join { code }.to_json(),
+            Signal::Join {
+                code,
+                watch_roster: false,
+            }
+            .to_json(),
         ))
         .await
         .unwrap();
@@ -909,7 +911,11 @@ async fn host_and_viewer_receive_same_opaque_diagnostic_session() {
     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     viewer
         .send(tokio_tungstenite::tungstenite::Message::Text(
-            Signal::Join { code: code.clone() }.to_json(),
+            Signal::Join {
+                code: code.clone(),
+                watch_roster: false,
+            }
+            .to_json(),
         ))
         .await
         .unwrap();
@@ -957,7 +963,11 @@ async fn abrupt_host_disconnect_notifies_existing_viewers() {
     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     viewer
         .send(tokio_tungstenite::tungstenite::Message::Text(
-            Signal::Join { code }.to_json(),
+            Signal::Join {
+                code,
+                watch_roster: false,
+            }
+            .to_json(),
         ))
         .await
         .unwrap();
@@ -982,6 +992,181 @@ async fn receive_client_signal(client: &mut crate::SignalClient) -> Signal {
         .expect("relay closed unexpectedly")
 }
 
+#[tokio::test]
+async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent() {
+    let auth = auth::Auth::new(None);
+    auth.insert_session_for_test(
+        "viewer-token",
+        Identity {
+            id: "private-account-id".into(),
+            name: "Ana\u{202e}".into(),
+            avatar_url: Some(
+                "https://cdn.discordapp.com/avatars/private-account-id/avatar.png".into(),
+            ),
+        },
+    )
+    .await;
+    let app = server::router(server::AppState {
+        rooms: Rooms::default(),
+        auth,
+        social: crate::social::Social::new(None),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut host = crate::connect(&url).await.unwrap();
+    host.outgoing
+        .send(Signal::Host { visible_to: vec![] })
+        .unwrap();
+    let Signal::Hosting { code, .. } = receive_client_signal(&mut host).await else {
+        panic!("expected a room")
+    };
+
+    async fn join(
+        url: &str,
+        code: &str,
+        token: Option<&str>,
+        watch_roster: bool,
+    ) -> crate::SignalClient {
+        let mut client = crate::connect(url).await.unwrap();
+        if let Some(token) = token {
+            client
+                .outgoing
+                .send(Signal::Authenticate {
+                    session: token.into(),
+                })
+                .unwrap();
+            assert!(matches!(
+                receive_client_signal(&mut client).await,
+                Signal::Authenticated { .. }
+            ));
+        }
+        client
+            .outgoing
+            .send(Signal::Join {
+                code: code.into(),
+                watch_roster,
+            })
+            .unwrap();
+        assert!(matches!(
+            receive_client_signal(&mut client).await,
+            Signal::StreamInfo { .. }
+        ));
+        client
+    }
+    async fn roster(client: &mut crate::SignalClient) -> WatchRoster {
+        let Signal::WatchRoster { roster } = receive_client_signal(client).await else {
+            panic!("expected a roster")
+        };
+        roster
+    }
+
+    let mut guest = join(&url, &code, None, true).await;
+    assert_eq!(
+        roster(&mut guest).await,
+        WatchRoster {
+            others: vec![],
+            can_share_profile: false,
+            sharing_profile: false
+        }
+    );
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerJoined { .. }
+    ));
+    let mut named = join(&url, &code, Some("viewer-token"), true).await;
+    assert_eq!(
+        roster(&mut named).await,
+        WatchRoster {
+            others: vec![None],
+            can_share_profile: true,
+            sharing_profile: false
+        }
+    );
+    assert_eq!(roster(&mut guest).await.others, vec![None]);
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerJoined { .. }
+    ));
+
+    let mut legacy = join(&url, &code, Some("viewer-token"), false).await;
+    assert_eq!(roster(&mut guest).await.others, vec![None, None]);
+    let Signal::ViewerJoined { peer, .. } = receive_client_signal(&mut host).await else {
+        panic!("expected legacy viewer to join")
+    };
+    host.outgoing
+        .send(Signal::Sdp {
+            peer,
+            kind: "offer".into(),
+            sdp: "fixture".into(),
+        })
+        .unwrap();
+    // The old viewer gets only existing wire messages. Its sibling using the
+    // same account won't count it as another person in its own roster.
+    assert!(matches!(
+        receive_client_signal(&mut legacy).await,
+        Signal::Sdp { .. }
+    ));
+
+    named
+        .outgoing
+        .send(Signal::ShareViewerProfile { enabled: true })
+        .unwrap();
+    assert_eq!(
+        roster(&mut named).await,
+        WatchRoster {
+            others: vec![None],
+            can_share_profile: true,
+            sharing_profile: true
+        }
+    );
+    let signal = receive_client_signal(&mut guest).await;
+    assert_eq!(
+        serde_json::to_value(signal).unwrap(),
+        serde_json::json!({
+            "type": "watchroster", "roster": { "others": [{"name": "Ana"}, null], "can_share_profile": false, "sharing_profile": false }
+        })
+    );
+
+    // A client cannot publish a roster or give itself a name. The host still
+    // receives the following normal routed message in order.
+    for signal in [
+        Signal::ShareViewerProfile { enabled: true },
+        Signal::WatchRoster {
+            roster: WatchRoster {
+                others: vec![Some(crate::WatchProfile {
+                    name: "Forged".into(),
+                    avatar: None,
+                })],
+                can_share_profile: true,
+                sharing_profile: true,
+            },
+        },
+        Signal::Ice {
+            peer: String::new(),
+            mline: 0,
+            candidate: "fixture".into(),
+        },
+    ] {
+        guest.outgoing.send(signal).unwrap();
+    }
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::Ice { .. }
+    ));
+
+    named
+        .outgoing
+        .send(Signal::ShareViewerProfile { enabled: false })
+        .unwrap();
+    assert_eq!(roster(&mut guest).await.others, vec![None, None]);
+    named.close().await;
+    assert_eq!(roster(&mut guest).await.others, vec![None]);
+    drop(legacy);
+    assert!(roster(&mut guest).await.others.is_empty());
+    relay.abort();
+}
+
 async fn join_private_stream(
     url: &str,
     host: &mut crate::SignalClient,
@@ -997,7 +1182,10 @@ async fn join_private_stream(
         .unwrap();
     viewer
         .outgoing
-        .send(Signal::Join { code: code.into() })
+        .send(Signal::Join {
+            code: code.into(),
+            watch_roster: false,
+        })
         .unwrap();
     assert!(matches!(
         receive_client_signal(&mut viewer).await,

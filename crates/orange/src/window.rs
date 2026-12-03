@@ -157,6 +157,7 @@ pub struct PlaybackWindowHandle {
     native: Arc<NativeWindowState>,
     overlay: crate::overlay::SharedOverlay,
     connection: Arc<ConnectionTracker>,
+    overlay_refresh: Arc<Mutex<Option<crate::overlay::OverlayRefresh>>>,
 }
 
 struct NativeWindowState {
@@ -324,9 +325,9 @@ impl PlaybackWindow {
         envelope: (i32, i32),
     ) -> Result<Self> {
         let connection = Arc::new(ConnectionTracker::default());
-        let overlay = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::overlay::OverlayState::with_connection(profile, connection.clone()),
-        ));
+        let mut state = crate::overlay::OverlayState::with_connection(profile, connection.clone());
+        state.animations_enabled = native::animations_enabled();
+        let overlay = Arc::new(Mutex::new(state));
         let native = Arc::new(NativeWindowState::new());
         let window = native::spawn_window(
             title,
@@ -341,6 +342,7 @@ impl PlaybackWindow {
                 native,
                 overlay,
                 connection,
+                overlay_refresh: Arc::new(Mutex::new(None)),
             },
             shutdown: window.shutdown,
             completed: window.completed,
@@ -385,6 +387,15 @@ impl PlaybackWindow {
 
 impl Drop for PlaybackWindow {
     fn drop(&mut self) {
+        // All receive pipelines reach Null before their playback owner drops.
+        // Reap the idle compositor worker before destroying the HWND.
+        let refresh = self
+            .handle
+            .overlay_refresh
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        drop(refresh);
         let finish = self.try_shutdown_worker(WORKER_COMPLETION_TIMEOUT);
         if shutdown_policy(&finish) == ShutdownPolicy::Abort {
             fail_fast_native_cleanup("shutdown", finish);
@@ -410,6 +421,13 @@ impl PlaybackWindowHandle {
 
     pub fn overlay(&self) -> &crate::overlay::SharedOverlay {
         &self.overlay
+    }
+
+    pub(crate) fn keep_overlay_refresh(&self, refresh: crate::overlay::OverlayRefresh) {
+        self.overlay_refresh
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(refresh);
     }
 
     pub fn is_alive(&self) -> bool {
