@@ -61,6 +61,12 @@ app confirms when the report has been sent. If sending is unavailable, use
 For a command-line report, run `orange troubleshoot --server <WebSocket URL>`.
 The report omits raw addresses, room codes, account identities and tokens.
 
+If RivaTuner Statistics Server (RTSS) shows its FPS or hardware counters over
+the Orange player, add `%LOCALAPPDATA%\Programs\orange\orange.exe` in RTSS and
+set **Application detection level** to **None** for that profile. Reopen the
+stream so RTSS applies the change to the new player window. Use the same
+setting for `orange-tray.exe` if the counters also appear in the Orange app.
+
 ## Identity And Access
 
 Discord identity is optional in the signalling protocol and CLI. It adds names
