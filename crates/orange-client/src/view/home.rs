@@ -813,8 +813,8 @@ impl Orange {
                     .child(div().absolute().left(px(0.0)).child(crosshair(9.0, FRAME)))
                     .child(div().absolute().right(px(0.0)).child(crosshair(9.0, FRAME)))
                     .children(
-                        (self.pending_friend().is_none() && self.friend_sync.error.is_none()).then(
-                            || {
+                        (self.next_pending_friend().is_none() && self.friend_sync.error.is_none())
+                            .then(|| {
                                 logo(
                                     48.0,
                                     if hosting {
@@ -825,8 +825,7 @@ impl Orange {
                                     self.logo_epoch,
                                     self.animate,
                                 )
-                            },
-                        ),
+                            }),
                     )
                     .child(
                         div()

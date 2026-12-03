@@ -28,6 +28,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use supervisor::{LoginAttempt, Quality, Supervisor, WindowTarget, QUALITIES};
@@ -172,13 +173,13 @@ fn collect_met_friends(
 }
 
 fn next_friend_offer<'a>(
-    offers: &'a [session::Friend],
+    offers: impl IntoIterator<Item = &'a session::Friend>,
     friends: &[session::Friend],
     own_id: Option<&str>,
 ) -> Option<&'a session::Friend> {
     let own_id = own_id?;
     offers
-        .iter()
+        .into_iter()
         .find(|offer| offer.id != own_id && !friends.iter().any(|friend| friend.id == offer.id))
 }
 
@@ -339,7 +340,12 @@ struct Digest {
     /// Presence is polled on a timer, so the tick that learns a friend went
     /// live has to be the one that repaints the row. Without this the friends
     /// list would only refresh when something unrelated moved.
-    presence: Vec<(String, Option<presence::Presence>)>,
+    ///
+    /// This and `friend_sync` are fingerprints rather than copies: both grow
+    /// with the roster, and copying them twice per tick allocated every
+    /// friend's strings forever. A 64-bit collision could at worst defer one
+    /// repaint to the next change.
+    presence: u64,
     presence_error: Option<presence::PresenceError>,
     /// Friend pictures arrive one at a time from a background worker. Without
     /// this the rows would keep their initials until something else moved.
@@ -347,16 +353,17 @@ struct Digest {
     /// The "keep this person?" offer appears when a child reports who it met,
     /// which is a background event with no click behind it.
     pending_friend: Option<String>,
-    friend_sync: (
-        friends::Snapshot,
-        Option<presence::PresenceError>,
-        bool,
-        bool,
-    ),
+    friend_sync: u64,
     friend_menu: Option<String>,
     troubleshoot_running: bool,
     troubleshoot_generation: u64,
     locale: i18n::Locale,
+}
+
+fn fingerprint(write: impl FnOnce(&mut std::collections::hash_map::DefaultHasher)) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    write(&mut hasher);
+    hasher.finish()
 }
 
 impl Orange {
@@ -670,7 +677,7 @@ impl Orange {
             has_avatar: self.avatar.is_some(),
             hosting: self.host.is_some(),
             code: self.code(),
-            viewers: self.viewers().len(),
+            viewers: self.viewer_count(),
             watches: self.watches.len(),
             windows: self.windows.len(),
             thumbnails: self.thumbnails.len(),
@@ -679,20 +686,23 @@ impl Orange {
             has_preview: self.active_preview.is_some(),
             recently_copied: self.copied_at.is_some_and(|at| at.elapsed() < COPIED_FOR),
             update_status: self.updates.settings_detail(self.copy()),
-            presence: self
-                .friends
-                .iter()
-                .map(|friend| (friend.id.clone(), self.presence.get(&friend.id).cloned()))
-                .collect(),
+            presence: fingerprint(|hasher| {
+                for friend in &self.friends {
+                    (&friend.id, self.presence.get(&friend.id)).hash(hasher);
+                }
+            }),
             presence_error: self.presence_error.clone(),
             friend_avatars: self.friend_avatars.len(),
-            pending_friend: self.pending_friend().map(|friend| friend.id),
-            friend_sync: (
-                self.friend_sync.snapshot.clone(),
-                self.friend_sync.error.clone(),
-                self.friend_sync.synced,
-                self.friend_sync.busy(),
-            ),
+            pending_friend: self.next_pending_friend().map(|friend| friend.id.clone()),
+            friend_sync: fingerprint(|hasher| {
+                (
+                    &self.friend_sync.snapshot,
+                    &self.friend_sync.error,
+                    self.friend_sync.synced,
+                    self.friend_sync.busy(),
+                )
+                    .hash(hasher);
+            }),
             friend_menu: self.friend_menu_target().map(|friend| friend.id.clone()),
             troubleshoot_running: self.troubleshoot.is_running(),
             troubleshoot_generation: self.troubleshoot.generation(),
@@ -1089,7 +1099,7 @@ impl Orange {
         // host is alive, or a stream ending would fire a departure cue for
         // everyone who was still watching.
         if self.host.is_some() {
-            let viewers = self.viewers().len();
+            let viewers = self.viewer_count();
             match viewers.cmp(&self.viewers_seen) {
                 std::cmp::Ordering::Greater => sound::play(sound::Cue::Joined),
                 std::cmp::Ordering::Less => sound::play(sound::Cue::Left),
@@ -1229,26 +1239,26 @@ impl Orange {
     /// Offers belong to the UI, not to a playback process that may already
     /// have exited by the time the user comes back to Home.
     fn pending_friend(&self) -> Option<session::Friend> {
-        let offers: Vec<_> = self
-            .friend_offers
-            .iter()
-            .filter(|offer| {
-                !self
-                    .friend_sync
-                    .snapshot
-                    .incoming
-                    .iter()
-                    .chain(&self.friend_sync.snapshot.outgoing)
-                    .any(|contact| contact.profile.id == offer.id)
-            })
-            .cloned()
-            .collect();
+        self.next_pending_friend().cloned()
+    }
+
+    /// Borrowing form of `pending_friend`. Home asks twice per render and the
+    /// digest twice per tick; cloning the whole offer backlog to pick one
+    /// entry made each of those calls allocate up to 100 profiles.
+    fn next_pending_friend(&self) -> Option<&session::Friend> {
+        let snapshot = &self.friend_sync.snapshot;
+        let offers = self.friend_offers.iter().filter(|offer| {
+            !snapshot
+                .incoming
+                .iter()
+                .chain(&snapshot.outgoing)
+                .any(|contact| contact.profile.id == offer.id)
+        });
         next_friend_offer(
-            &offers,
+            offers,
             &self.friends,
             self.session.as_ref().map(|s| s.id.as_str()),
         )
-        .cloned()
     }
 
     fn collect_friend_offers(&mut self) {
@@ -1691,6 +1701,13 @@ impl Orange {
             .map(|st| st.viewers.clone())
             .unwrap_or_default()
     }
+
+    fn viewer_count(&self) -> usize {
+        self.host
+            .as_ref()
+            .and_then(|s| s.status.lock().ok())
+            .map_or(0, |st| st.viewers.len())
+    }
 }
 
 impl Drop for Orange {
@@ -1976,6 +1993,33 @@ mod tests {
             troubleshoot: troubleshoot::TroubleshootState::default(),
             locale: i18n::Locale::En,
         }
+    }
+
+    #[test]
+    fn the_tick_digest_notices_presence_and_request_changes_without_copying_them() {
+        // The digest stopped copying the roster and request inbox every tick.
+        // Their fingerprints must still change when a row would repaint.
+        let mut app = friend_test_app();
+        app.friends = vec![friend("42")];
+        app.presence
+            .insert("42".into(), presence::Presence::Offline);
+        let before = app.digest();
+        assert!(app.digest() == before, "an idle tick must not repaint");
+
+        app.presence.insert(
+            "42".into(),
+            presence::Presence::Live {
+                code: "ABC-234".into(),
+            },
+        );
+        let live = app.digest();
+        assert!(live != before, "a friend going live must repaint");
+
+        app.friend_sync.snapshot.incoming = vec![friends::Contact {
+            profile: friend("77"),
+            revision: "r1".into(),
+        }];
+        assert!(app.digest() != live, "a new request must repaint");
     }
 
     #[test]

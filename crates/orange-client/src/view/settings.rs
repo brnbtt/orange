@@ -467,7 +467,9 @@ impl Orange {
             .py_3()
             // Findings being replaced by a run in progress stay in place,
             // dimmed, rather than vanishing and collapsing the list.
-            .when(running, |content| content.opacity(0.45))
+            .when(self.troubleshoot.showing_previous_run(), |content| {
+                content.opacity(0.45)
+            })
             .child(section(copy.settings.last_run))
             .child(
                 label(

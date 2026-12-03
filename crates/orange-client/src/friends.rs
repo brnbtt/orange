@@ -8,14 +8,14 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, Deserialize)]
 pub(crate) struct Contact {
     #[serde(flatten)]
     pub profile: Friend,
     pub revision: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Hash, Deserialize)]
 pub(crate) struct Snapshot {
     pub friends: Vec<Contact>,
     pub incoming: Vec<Contact>,

@@ -27,7 +27,7 @@ pub struct Session {
 ///
 /// Cached profile for rendering while offline. Accepted friendships and
 /// pending requests are owned by the relay; this copy never grants access.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Friend {
     pub id: String,
     pub name: String,

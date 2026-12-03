@@ -10,12 +10,14 @@
 //! cooperate with GPUI's renderer.
 
 use gpui::RenderImage;
-use image::{Frame, RgbaImage};
+use image::imageops::FilterType;
+use image::{Frame, ImageBuffer, Rgba, RgbaImage};
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -58,101 +60,22 @@ pub fn thumbnail(hwnd: isize, max_w: u32, max_h: u32) -> Option<Thumbnail> {
         return None;
     }
 
-    let pixels = unsafe { capture_bgra(hwnd, width, height) }?;
-
-    // The buffer is BGRA, which is the order GPUI's renderer expects, so it is
-    // deliberately *not* converted to RGBA here.
-    let image = RgbaImage::from_raw(width, height, pixels)?;
-
-    let scale = (max_w as f32 / width as f32)
-        .min(max_h as f32 / height as f32)
-        .min(1.0);
-    let (tw, th) = (
-        ((width as f32 * scale) as u32).max(1),
-        ((height as f32 * scale) as u32).max(1),
-    );
-    let scaled = image::imageops::resize(&image, tw, th, image::imageops::FilterType::Triangle);
-
-    Some((tw, th, scaled.into_raw()))
+    unsafe {
+        capture_scaled(width, height, max_w, max_h, |dc, _| {
+            PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT).as_bool()
+        })
+    }
 }
 
 /// Capture the whole primary screen, for the "Entire screen" option.
 pub fn screen_thumbnail(max_w: u32, max_h: u32) -> Option<Thumbnail> {
+    let (width, height) = screen_size()?;
     unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN).max(0) as u32;
-        let height = GetSystemMetrics(SM_CYSCREEN).max(0) as u32;
-        if width == 0 || height == 0 {
-            return None;
-        }
-
-        let screen_dc = GetDC(None);
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let bitmap = match CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-        {
-            Ok(bitmap) => bitmap,
-            Err(_) => {
-                let _ = DeleteDC(mem_dc);
-                ReleaseDC(None, screen_dc);
-                return None;
-            }
-        };
-        let previous = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-
-        // BitBlt from the screen rather than PrintWindow: there is no single
-        // window to ask, and this composites whatever is actually on display.
-        let ok = BitBlt(
-            mem_dc,
-            0,
-            0,
-            width as i32,
-            height as i32,
-            Some(screen_dc),
-            0,
-            0,
-            SRCCOPY,
-        )
-        .is_ok();
-
-        let result = if ok && !bits.is_null() {
-            let len = (width * height * 4) as usize;
-            let mut buffer = vec![0u8; len];
-            std::ptr::copy_nonoverlapping(bits as *const u8, buffer.as_mut_ptr(), len);
-            for chunk in buffer.as_chunks_mut::<4>().0 {
-                chunk[3] = 255;
-            }
-            Some(buffer)
-        } else {
-            None
-        };
-
-        SelectObject(mem_dc, previous);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(None, screen_dc);
-
-        let image = RgbaImage::from_raw(width, height, result?)?;
-        let scale = (max_w as f32 / width as f32)
-            .min(max_h as f32 / height as f32)
-            .min(1.0);
-        let (tw, th) = (
-            ((width as f32 * scale) as u32).max(1),
-            ((height as f32 * scale) as u32).max(1),
-        );
-        let scaled = image::imageops::resize(&image, tw, th, image::imageops::FilterType::Triangle);
-        Some((tw, th, scaled.into_raw()))
+        capture_scaled(width as u32, height as u32, max_w, max_h, |dc, screen| {
+            // BitBlt from the screen rather than PrintWindow: there is no single
+            // window to ask, and this composites whatever is actually on display.
+            BitBlt(dc, 0, 0, width, height, Some(screen), 0, 0, SRCCOPY).is_ok()
+        })
     }
 }
 
@@ -163,8 +86,19 @@ pub fn to_image(thumb: Thumbnail) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
-/// Draw the window into a top-down 32-bit DIB and return its pixels.
-unsafe fn capture_bgra(hwnd: HWND, width: u32, height: u32) -> Option<Vec<u8>> {
+/// Let `draw` fill a top-down 32-bit DIB, then scale the result to fit within
+/// `max_w` x `max_h`. `draw` receives the DIB's memory DC and the screen DC.
+///
+/// The scaler reads the DIB section in place. Both capture paths used to copy
+/// it into a `Vec` first: one extra full-resolution allocation per window,
+/// 8 MB at 1080p and 33 MB at 4K, to produce a 320x180 card.
+unsafe fn capture_scaled(
+    width: u32,
+    height: u32,
+    max_w: u32,
+    max_h: u32,
+    draw: impl FnOnce(HDC, HDC) -> bool,
+) -> Option<Thumbnail> {
     let screen_dc = GetDC(None);
     let mem_dc = CreateCompatibleDC(Some(screen_dc));
 
@@ -194,18 +128,34 @@ unsafe fn capture_bgra(hwnd: HWND, width: u32, height: u32) -> Option<Vec<u8>> {
         };
 
     let previous = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-    let drawn = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
+    let drawn = draw(mem_dc, screen_dc);
+    // GDI may batch the drawing call. A DIB section's bits are only
+    // guaranteed complete once the batch is flushed.
+    let _ = GdiFlush();
 
     let result = if drawn && !bits.is_null() {
-        let len = (width * height * 4) as usize;
-        let mut buffer = vec![0u8; len];
-        std::ptr::copy_nonoverlapping(bits as *const u8, buffer.as_mut_ptr(), len);
+        // SAFETY: the DIB section owns width * height 32-bit pixels at `bits`
+        // until DeleteObject below, and nothing else writes to it meanwhile.
+        let pixels =
+            std::slice::from_raw_parts_mut(bits.cast::<u8>(), width as usize * height as usize * 4);
         // Many windows draw with a zero alpha channel, which would render the
         // thumbnail invisible. Opaque is the only sensible interpretation.
-        for chunk in buffer.as_chunks_mut::<4>().0 {
-            chunk[3] = 255;
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
         }
-        Some(buffer)
+        // The buffer is BGRA, which is the order GPUI's renderer expects, so
+        // it is deliberately *not* converted to RGBA here.
+        ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(width, height, &*pixels).map(|image| {
+            let scale = (max_w as f32 / width as f32)
+                .min(max_h as f32 / height as f32)
+                .min(1.0);
+            let (tw, th) = (
+                ((width as f32 * scale) as u32).max(1),
+                ((height as f32 * scale) as u32).max(1),
+            );
+            let scaled = image::imageops::resize(&image, tw, th, FilterType::Triangle);
+            (tw, th, scaled.into_raw())
+        })
     } else {
         None
     };
@@ -215,4 +165,45 @@ unsafe fn capture_bgra(hwnd: HWND, width: u32, height: u32) -> Option<Vec<u8>> {
     let _ = DeleteDC(mem_dc);
     ReleaseDC(None, screen_dc);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect};
+
+    #[test]
+    fn a_capture_is_scaled_from_the_dib_as_opaque_bgra() {
+        // Scaling now reads the DIB section in place rather than a copy.
+        // GDI fills leave alpha at zero, which must still come out opaque, and
+        // the drawn colour must arrive in GPUI's BGRA byte order.
+        let thumbnail = unsafe {
+            capture_scaled(640, 360, 320, 180, |dc, _| {
+                let brush = CreateSolidBrush(COLORREF(0x0000_00FF)); // red, as 0x00BBGGRR
+                let area = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 640,
+                    bottom: 360,
+                };
+                let filled = FillRect(dc, &area, brush) != 0;
+                let _ = DeleteObject(brush.into());
+                filled
+            })
+        };
+        let (width, height, pixels) = thumbnail.expect("a memory DC capture");
+        assert_eq!((width, height), (320, 180));
+        assert_eq!(pixels.len(), 320 * 180 * 4);
+        assert!(pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn a_window_that_refuses_to_draw_has_no_thumbnail() {
+        assert!(unsafe { capture_scaled(64, 64, 32, 32, |_, _| false) }.is_none());
+    }
 }

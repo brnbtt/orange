@@ -432,12 +432,12 @@ impl TroubleshootState {
         if self.job.is_some() || self.upload_job.is_some() {
             return false;
         }
-        self.completed = None;
-        self.upload_state = UploadUiState::Hidden;
-        self.receipt_id = None;
-        self.repair_message = None;
-        self.repair_note = None;
-        self.report_revision = self.report_revision.wrapping_add(1);
+        // The previous run, its receipt and any repair message stay as they
+        // are until this run completes and replaces them. Clearing them here
+        // made the whole results block in Settings vanish for the length of
+        // the run and the list jump twice. `showing_previous_run` lets the
+        // view mark them as stale, and `send_report` refuses while a job runs,
+        // so a receipt can only ever describe the results it was sent with.
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let (sender, receiver) = mpsc::channel();
@@ -725,6 +725,14 @@ impl TroubleshootState {
 
     pub(super) fn has_result(&self) -> bool {
         self.completed.is_some()
+    }
+
+    /// True while a check or repair job runs and the results on hand (summary,
+    /// checks, last connection, report text, upload state) are the previous
+    /// completed run's, kept so the results block does not disappear. False
+    /// when idle or when there is no earlier run to show.
+    pub(super) fn showing_previous_run(&self) -> bool {
+        self.job.is_some() && self.completed.is_some()
     }
 
     #[cfg(test)]
@@ -1377,6 +1385,75 @@ mod tests {
     }
 
     #[test]
+    fn running_checks_again_keeps_the_previous_results_until_the_new_run_replaces_them() {
+        // Starting a run used to drop the completed one, so the summary, the
+        // nine check rows and the send/copy buttons vanished from Settings for
+        // the whole run and the list jumped twice. They must stay, marked as
+        // the previous run, without letting its receipt leak into a new one.
+        let checks = parse_checks(valid_report_json().as_bytes()).unwrap();
+        let history = history::Summary {
+            lines: Vec::new(),
+            latest: None,
+        };
+        let mut state = state_with_completed_and_sent_receipt(checks, history);
+        let copy = crate::i18n::Locale::En.catalog();
+        let summary = state.summary_for(copy);
+        let rows = state.friendly_checks_for(copy).len();
+        let report = state.report_text("1.0.0", "build").unwrap();
+        assert!(!state.showing_previous_run());
+
+        let directory = tempfile::tempdir().unwrap();
+        let ready = directory.path().join("ready");
+        let mut command = fixture_command("wait");
+        command.env("ORANGE_TEST_TROUBLESHOOT_READY", &ready);
+        assert!(state.start_with_command(command, None));
+        assert!(state.showing_previous_run());
+        assert!(state.has_result());
+        assert_eq!(state.summary_for(copy), summary);
+        assert_eq!(state.friendly_checks_for(copy).len(), rows);
+        assert_eq!(state.upload_state(), UploadUiState::Sent);
+        assert_eq!(state.report_text("1.0.0", "build").unwrap(), report);
+        assert!(!state.send_report("ws://127.0.0.1:9/ws", Some("token"), None, "1", "b"));
+
+        // Stopping the run leaves the previous results current again.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "child never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        state.cancel();
+        while state.is_running() {
+            state.poll();
+            assert!(Instant::now() < deadline, "cancelled run was not reaped");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!state.showing_previous_run());
+        assert_eq!(state.summary_for(copy), summary);
+        assert_eq!(state.report_text("1.0.0", "build").unwrap(), report);
+
+        // A run that finishes replaces them, and its report has no receipt.
+        assert!(state.start_with_command(fixture_command("malformed"), None));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.is_running() {
+            state.poll();
+            assert!(Instant::now() < deadline, "checks did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!state.showing_previous_run());
+        assert_ne!(state.summary_for(copy), summary);
+        assert_eq!(state.upload_state(), UploadUiState::Idle);
+        assert!(!state
+            .report_text("1.0.0", "build")
+            .unwrap()
+            .contains("Support reference:"));
+
+        // Signout still clears everything.
+        state.clear();
+        assert!(!state.has_result());
+        assert!(!state.showing_previous_run());
+    }
+
+    #[test]
     fn clear_is_non_blocking_and_poll_reaps_the_cancelled_worker() {
         // `clear` runs on the UI thread during signout/account changes. It must
         // not wait for a slow child; poll performs the eventual join/reap.
@@ -1923,7 +2000,7 @@ mod tests {
 
         assert!(state.start_with_command(fixture_command("ok"), None));
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !state.has_result() {
+        while state.is_running() {
             state.poll();
             assert!(Instant::now() < deadline, "second checks did not finish");
             std::thread::sleep(Duration::from_millis(2));
