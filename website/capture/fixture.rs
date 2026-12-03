@@ -136,6 +136,7 @@ fn state() -> Orange {
         friend_menu: None,
         muted_stream_alert_friend_ids: Default::default(),
         friends_panel_collapsed: false,
+        friend_code_help: false,
         presence: [
             (
                 "demo-fragbyte".into(),

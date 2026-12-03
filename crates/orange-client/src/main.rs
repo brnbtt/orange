@@ -252,6 +252,7 @@ struct Orange {
     friend_menu: Option<FriendMenu>,
     muted_stream_alert_friend_ids: std::collections::HashSet<String>,
     friends_panel_collapsed: bool,
+    friend_code_help: bool,
     /// Last answer from the relay, keyed by Discord id. Absent means "not
     /// asked yet or the poll failed", which the view renders differently from
     /// a friend who is genuinely offline.
@@ -557,6 +558,7 @@ impl Orange {
 
     fn toggle_friends_panel_collapsed(&mut self) {
         self.friends_panel_collapsed = !self.friends_panel_collapsed;
+        self.friend_code_help = false;
         self.save_preferences();
     }
 
@@ -950,6 +952,7 @@ impl Orange {
                 .into_iter()
                 .collect(),
             friends_panel_collapsed: preferences.friends_panel_collapsed,
+            friend_code_help: false,
             presence: std::collections::HashMap::new(),
             presence_job: None,
             retiring_presence_job: None,
@@ -1002,6 +1005,7 @@ impl Orange {
                     // queued. Do not offer a previous account's encounters.
                     self.collect_friend_offers();
                     self.friend_offers.clear();
+                    self.friend_code_help = false;
                     self.friend_sync.reset();
                     self.load_friend_account(&session.id);
                     self.avatar = None;
@@ -1233,12 +1237,15 @@ impl Orange {
 
     fn offer_friend_code(&mut self, code: &str) {
         let copy = self.copy();
+        self.friend_code_help = false;
         let Some(session) = self.session.as_ref() else {
-            self.show_error(copy.notice.sign_in_add_friends);
+            self.show_notice(NoticeKind::Ordinary, copy.notice.sign_in_add_friends);
             return;
         };
         match session::Friend::from_code(code) {
-            Ok(friend) if friend.id == session.id => self.show_error(copy.notice.own_friend_code),
+            Ok(friend) if friend.id == session.id => {
+                self.show_notice(NoticeKind::Ordinary, copy.notice.own_friend_code);
+            }
             Ok(friend) if self.is_friend(&friend.id) => {
                 self.show_notice(
                     NoticeKind::Ordinary,
@@ -1264,7 +1271,9 @@ impl Orange {
                 self.friend_offers.truncate(100);
                 self.clear_error();
             }
-            Err(error) => self.show_error(i18n::fill(copy.notice.add_friend_failed, error)),
+            // Opening Add friend with arbitrary clipboard contents is common.
+            // Explain the next step beside the button instead of sounding an alert.
+            Err(_) => self.friend_code_help = true,
         }
     }
 
@@ -1343,6 +1352,7 @@ impl Orange {
         self.friend_avatars.clear();
         self.requests_open = false;
         self.friend_offers.clear();
+        self.friend_code_help = false;
         self.avatar = None;
         self.avatar_job.request(None);
         self.thumbnail_job.cancel();
@@ -1876,6 +1886,7 @@ mod tests {
             friend_menu: None,
             muted_stream_alert_friend_ids: Default::default(),
             friends_panel_collapsed: false,
+            friend_code_help: false,
             presence: Default::default(),
             presence_job: None,
             retiring_presence_job: None,
@@ -1915,6 +1926,21 @@ mod tests {
             app.notice.as_ref().map(|notice| notice.text.as_str()),
             Some(i18n::Locale::En.catalog().notice.invalid_room_code)
         );
+    }
+
+    #[test]
+    fn add_friend_without_a_code_shows_inline_help_instead_of_an_alert() {
+        let mut app = friend_test_app();
+        for clipboard in ["", "someone's Discord username"] {
+            app.offer_friend_code(clipboard);
+            assert!(app.friend_code_help);
+            assert!(app.notice.is_none());
+            assert!(app.pending_friend().is_none());
+        }
+
+        app.offer_friend_code("orange-friend:1:42:Friend");
+        assert!(!app.friend_code_help);
+        assert_eq!(app.pending_friend().unwrap().id, "42");
     }
 
     #[test]

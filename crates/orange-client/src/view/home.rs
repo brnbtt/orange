@@ -652,6 +652,11 @@ impl Orange {
                                     })),
                             ),
                     )
+                    .children(self.friend_code_help.then(|| {
+                        label(copy.home.friend_code_clipboard, TEXT)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                    }))
                     .child(label(copy.home.copy_their_code, MUTED).text_xs())
             }))
     }
