@@ -39,8 +39,11 @@ is idempotent and cheap; just run it.
 
 For the native UI capture scripts, bare `python` currently resolves to the
 Microsoft Store alias. The interpreter at
-`%LOCALAPPDATA%\Temp\opencode\vtracer-env\Scripts\python.exe` has Pillow and
-runs `website/capture/prepare.py`; the nearby `cd-venv` interpreter lacks Pillow.
+`%LOCALAPPDATA%\Temp\opencode\orange-preview-tools\python\python.exe` has Pillow
+(no numpy) and runs `website/capture/prepare.py` and `capture.py`; the
+`vtracer-env` interpreter earlier notes pointed to no longer exists. Build the
+prepared fixture with its own `CARGO_TARGET_DIR` so the patched entry point
+never lands in your worktree's normal build.
 
 Do not run `git add -A` in the root checkout. `.agents/` and `skills-lock.json`
 are untracked and **not** ignored, so a blanket add sweeps the whole local skill

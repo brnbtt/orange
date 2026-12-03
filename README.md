@@ -201,17 +201,20 @@ pipeline can end the session.
 
 Streaming happens while you are looking at the game, so a viewer arriving, or
 the stream you are watching ending, is invisible unless the client is in front of
-you. Five cues cover that, synthesised in `crates/orange-client/src/sound.rs`
-rather than shipped as audio files.
+you. Six stream cues cover that, synthesised in `crates/orange-client/src/sound.rs`
+rather than shipped as audio files: soft mallet notes in D major through a small
+room.
 
-How many times a cue speaks is the part of the vocabulary that carries: your own
-session starting or ending runs the whole D minor chord, somebody else arriving
-or leaving is a single step, and a failure is a minor ninth sounded as a chord,
-which is the one sound in the set that does not belong to the family. Cues fire
-only for things that complete on their own or happen while you are elsewhere,
-never for something you just clicked and are already watching happen.
+How many notes a cue plays is the part of the vocabulary that carries: your own
+session starting or ending runs the whole triad, somebody else arriving or
+leaving is a single step, a friend going live is a wider leap, and a failure is
+two muted wooden knocks - a different timbre rather than an alarm tone.
 
-There is no mute control, which is what all of the above is in service of.
+The window itself is mostly quiet. Changing screens plays one short wooden
+knock (up to arrive, down to leave), and the few actions whose result is
+otherwise invisible, such as copying a code or sending a friend request, add a
+small bell on top. Hovering and ordinary buttons make no sound. Settings ->
+Interface sounds turns those knocks off; stream cues always play.
 
 ### Historical diagnostic measurement
 

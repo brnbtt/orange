@@ -97,13 +97,14 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/view/home.rs` | Signed-out screen, home screen, friend rows and contextual actions |
 | `crates/orange-client/src/view/pick.rs` | Share picker: quality choice, whole-display row, window cards |
 | `crates/orange-client/src/view/stream.rs` | Streaming and watching screens |
-| `crates/orange-client/src/view/settings.rs` | Settings sections and the cards inside them |
+| `crates/orange-client/src/view/settings.rs` | Settings: labelled groups of rows, segmented choices, the interface-sounds switch, updates, diagnostics and troubleshooting |
 | `crates/orange-client/src/ui.rs` | Design-layer facade: what each `ui/` file owns and the rule that keeps them apart |
 | `crates/orange-client/src/ui/theme.rs` | Design tokens: colour, type, metrics, motion. No elements |
-| `crates/orange-client/src/ui/controls.rs` | Reusable GPUI controls: buttons, pills, cards, rows, titlebar |
+| `crates/orange-client/src/ui/controls.rs` | Reusable GPUI controls: buttons, segmented controls, switches, grouped rows, width-stable labels, cards, titlebar |
+| `crates/orange-client/src/ui/focus_ring.rs` | Keyboard-only focus rings: input-modality tracking and `focus_ring()`, since GPUI 0.2 has no focus-visible |
 | `crates/orange-client/src/ui/mark.rs` | The logo, its states, and the glow behind it |
-| `crates/orange-client/src/ui/decor.rs`, `ui/decor/field.rs` | Ambient layer: pointer-reactive orange ASCII field, controller motifs, viewfinder brackets, registration marks |
-| `crates/orange-client/src/sound.rs`, `sound/interaction.rs` | Stream and alert cues, per-control hover, press and navigation sounds, and shared playback priority |
+| `crates/orange-client/src/ui/decor.rs`, `ui/decor/field.rs` | Ambient layer: pointer-reactive orange ASCII field that winds down and up with window focus, controller motifs, viewfinder brackets, registration marks |
+| `crates/orange-client/src/sound.rs`, `sound/synth.rs` | Stream and alert cues, the few interface knocks (screen changes, confirmations), their synthesis and shared playback priority. No hover sounds |
 | `crates/orange-client/src/background.rs` | Owned discovery, thumbnail and avatar jobs; nonblocking cancellation, coalesced replacement, joined cleanup, bounded avatar download/decode and failed-avatar retry backoff |
 | `crates/orange-client/src/background_tests.rs` | Background-job ownership, cancellation, retry and HTTP reuse regression tests |
 | `crates/orange-client/src/presence.rs` | Bounded `/presence` long-polling off the UI thread with a reusable HTTP client, legacy polling fallback, signed-out versus unreachable, decoding friend state and profile |
