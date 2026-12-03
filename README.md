@@ -201,20 +201,20 @@ pipeline can end the session.
 
 Streaming happens while you are looking at the game, so a viewer arriving, or
 the stream you are watching ending, is invisible unless the client is in front of
-you. Six stream cues cover that, synthesised in `crates/orange-client/src/sound.rs`
-rather than shipped as audio files: soft mallet notes in D major through a small
-room.
+you. Every sound is the same deep wooden "thock", synthesised in
+`crates/orange-client/src/sound/synth.rs` rather than shipped as audio files,
+played at different pitches of D major pentatonic so any two cues agree.
 
-How many notes a cue plays is the part of the vocabulary that carries: your own
-session starting or ending runs the whole triad, somebody else arriving or
-leaving is a single step, a friend going live is a wider leap, and a failure is
-two muted wooden knocks - a different timbre rather than an alarm tone.
+Pitch direction and note count carry the meaning: rising means arriving or
+starting, falling means leaving or ending, and the more notes the more it
+matters. Your own stream starting and ending are the same three notes forward
+and backward; a viewer arriving is a single step; a friend going live is a
+wider leap; a friend request is a knock-knock; a failure is two low, slow knocks.
 
-The window itself is mostly quiet. Changing screens plays one short wooden
-knock (up to arrive, down to leave), and the few actions whose result is
-otherwise invisible, such as copying a code or sending a friend request, add a
-small bell on top. Hovering and ordinary buttons make no sound. Settings ->
-Interface sounds turns those knocks off; stream cues always play.
+The window is mostly quiet. Changing screens, choosing an option, opening a
+menu and confirming something invisible (copying a code, sending a request)
+each get one or two quieter knocks; hovering makes no sound. Settings ->
+Audio haptics turns those off; stream cues always play.
 
 ### Historical diagnostic measurement
 

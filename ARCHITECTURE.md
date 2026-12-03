@@ -102,9 +102,9 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/ui/theme.rs` | Design tokens: colour, type, metrics, motion. No elements |
 | `crates/orange-client/src/ui/controls.rs` | Reusable GPUI controls: buttons, segmented controls, switches, grouped rows, width-stable labels, cards, titlebar |
 | `crates/orange-client/src/ui/focus_ring.rs` | Keyboard-only focus rings: input-modality tracking and `focus_ring()`, since GPUI 0.2 has no focus-visible |
-| `crates/orange-client/src/ui/mark.rs` | The logo, its states, and the glow behind it |
+| `crates/orange-client/src/ui/mark.rs` | The neon-ring logo (`assets/logo.png`, matching `assets/icon.ico`), its states, and the ring-shaped glow behind it |
 | `crates/orange-client/src/ui/decor.rs`, `ui/decor/field.rs` | Ambient layer: pointer-reactive orange ASCII field that winds down and up with window focus, controller motifs, viewfinder brackets, registration marks |
-| `crates/orange-client/src/sound.rs`, `sound/synth.rs` | Stream and alert cues, the few interface knocks (screen changes, confirmations), their synthesis and shared playback priority. No hover sounds |
+| `crates/orange-client/src/sound.rs`, `sound/synth.rs` | Every cue (stream events and interface knocks) on one deep wooden voice in D major pentatonic, their synthesis and shared playback priority. No hover sounds |
 | `crates/orange-client/src/background.rs` | Owned discovery, thumbnail and avatar jobs; nonblocking cancellation, coalesced replacement, joined cleanup, bounded avatar download/decode and failed-avatar retry backoff |
 | `crates/orange-client/src/background_tests.rs` | Background-job ownership, cancellation, retry and HTTP reuse regression tests |
 | `crates/orange-client/src/presence.rs` | Bounded `/presence` long-polling off the UI thread with a reusable HTTP client, legacy polling fallback, signed-out versus unreachable, decoding friend state and profile |
