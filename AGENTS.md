@@ -30,7 +30,7 @@ if (-not $git) { $git = "$env:ProgramFiles\Git\cmd\git.exe" }
 
 | Tool | Where | Notes |
 | --- | --- | --- |
-| `git` | portable MinGit under `%LOCALAPPDATA%\Temp\opencode\mingit-*\git\cmd\git.exe`, or `%ProgramFiles%\Git\cmd\git.exe` | **Not on `PATH`.** The portable copy can be removed; use the discovery and fallback above. |
+| `git` | portable MinGit under `%LOCALAPPDATA%\Temp\opencode\mingit-*\git\cmd\git.exe`, or `%ProgramFiles%\Git\cmd\git.exe` | The portable copy can be removed. System Git was on `PATH` in one session but absent in another; use the discovery and fallback above. |
 | Inno Setup 6 | `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe` | Not on `PATH` and not under Program Files. `package.ps1` finds it itself, so never gate on `Get-Command iscc`. |
 | GStreamer | `%LOCALAPPDATA%\Programs\gstreamer\1.0\msvc_x86_64` | Dot-source `dev.ps1` first or every `cargo` command fails in `gobject-sys`. |
 | `az`, `gh` | on `PATH` | Both already authenticated. |
@@ -102,9 +102,9 @@ Five things that are not obvious:
    Untracked files are fine.
 3. **`ConfirmImpact` is `High`.** Non-interactive runs need `-Confirm:$false` or
    they hang on a prompt.
-4. **It calls a bare `git`, which is not on `PATH` here.** Without MinGit
-   prepended it dies immediately with `CommandNotFoundException` at
-   "Checking the working tree". Prepend it first:
+4. **It calls a bare `git`.** Some sessions lack Git on `PATH`; those die
+   immediately with `CommandNotFoundException` at "Checking the working tree".
+   Prepend the discovered executable's directory first:
    `$env:PATH = "$(Split-Path $git);$env:PATH"`.
 5. **Never pipe it through `2>&1 |`.** It sets `ErrorActionPreference = "Stop"`,
    and merging a native command's stderr into the pipeline turns cargo's
@@ -259,8 +259,8 @@ returning *nothing* is a failure, not a success, when you meant to keep some.
   deployment change: `packaging\windows\test-installer.ps1`,
   `test-package-provenance.ps1`, `test-beta-publish.ps1`,
   `deploy\test-azure-script.ps1`. `test-package-provenance.ps1` shells out to a
-  bare `git`, which is not on `PATH` here, so it fails with
-  `CommandNotFoundException` until you prepend MinGit:
+  bare `git`, so in sessions without Git on `PATH` it fails with
+  `CommandNotFoundException` until you prepend the discovered executable:
   `$env:PATH = "$(Split-Path $git);$env:PATH"`. That failure is the environment,
   not the change.
 - Run each PowerShell contract test in its own `powershell.exe -NoProfile
