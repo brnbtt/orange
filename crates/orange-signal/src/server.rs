@@ -5,7 +5,7 @@
 
 use crate::auth::{Auth, DiscordConfig, PollResult};
 use crate::diagnostics::{DiagnosticsUploadRequest, BODY_READ_TIMEOUT, MAX_BODY_BYTES};
-use crate::relay::{handle_peer, presence_for, Found, Rooms};
+use crate::relay::{self, handle_peer, PresenceGrants, Rooms};
 use anyhow::{Context, Result};
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -383,16 +383,10 @@ struct PresenceWaitBody {
     revision: String,
 }
 
-#[derive(Clone)]
-struct PresenceAuthz {
-    accepted: Vec<String>,
-    legacy: Vec<String>,
-}
-
 struct PresenceSnapshot {
     friends: Vec<PresenceEntry>,
     revision: String,
-    authz: PresenceAuthz,
+    grants: PresenceGrants,
 }
 
 /// Who among the caller's friends is streaming or watching right now.
@@ -485,7 +479,7 @@ async fn presence(
         tokio::time::sleep(sleep_for).await;
 
         let friends =
-            presence_entries(&app, &viewer_id, &ids, &snapshot.authz, params.watching).await;
+            presence_entries(&app, &viewer_id, &ids, &snapshot.grants, params.watching).await;
         let candidate = revision_for_presence(&friends);
         if candidate != since {
             let _permit = match app.social.admit_presence_refresh().await {
@@ -560,24 +554,27 @@ async fn snapshot_for_presence(
             (other.as_str(), r.state)
         })
         .collect();
-    let accepted: Vec<_> = ids
-        .iter()
-        .filter(|id| states.get(id.as_str()) == Some(&crate::social::RelationshipState::Accepted))
-        .cloned()
-        .collect();
-    let legacy: Vec<_> = ids
-        .iter()
-        .filter(|id| !states.contains_key(id.as_str()))
-        .cloned()
-        .collect();
+    let mut grants = PresenceGrants::default();
+    for id in ids {
+        match states.get(id.as_str()) {
+            Some(crate::social::RelationshipState::Accepted) => {
+                grants.accepted.insert(id.clone());
+            }
+            // Pending and closed rows, including removal tombstones, override
+            // the room's legacy `visible_to` list.
+            Some(_) => {}
+            None => {
+                grants.legacy.insert(id.clone());
+            }
+        }
+    }
 
-    let authz = PresenceAuthz { accepted, legacy };
-    let friends = presence_entries(app, &identity.id, ids, &authz, report_watching).await;
+    let friends = presence_entries(app, &identity.id, ids, &grants, report_watching).await;
     let revision = revision_for_presence(&friends);
     Ok(PresenceSnapshot {
         friends,
         revision,
-        authz,
+        grants,
     })
 }
 
@@ -585,44 +582,18 @@ async fn presence_entries(
     app: &AppState,
     viewer_id: &str,
     ids: &[String],
-    authz: &PresenceAuthz,
+    grants: &PresenceGrants,
     report_watching: bool,
 ) -> Vec<PresenceEntry> {
-    let mut found: HashMap<_, _> = presence_for(&app.rooms, viewer_id, &authz.legacy)
+    relay::presence(&app.rooms, viewer_id, ids, grants, report_watching)
         .await
         .into_iter()
-        .collect();
-    found.extend(
-        crate::relay::presence_for_friends(&app.rooms, &authz.accepted, report_watching).await,
-    );
-    materialize_presence_entries(ids, &mut found)
-}
-
-fn materialize_presence_entries(
-    ids: &[String],
-    found: &mut HashMap<String, Found>,
-) -> Vec<PresenceEntry> {
-    ids.iter()
-        .map(|id| {
-            let value = found.remove(id).unwrap_or(Found {
-                presence: crate::relay::Presence::Offline,
-                name: None,
-                avatar_url: None,
-            });
-            (id.clone(), value)
-        })
-        .map(|(id, found)| {
-            let Found {
-                presence,
-                name,
-                avatar_url,
-            } = found;
-            PresenceEntry {
-                id,
-                name,
-                avatar_url,
-                presence,
-            }
+        .zip(ids)
+        .map(|(found, id)| PresenceEntry {
+            id: id.clone(),
+            name: found.name,
+            avatar_url: found.avatar_url,
+            presence: found.presence,
         })
         .collect()
 }

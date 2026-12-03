@@ -161,6 +161,14 @@ pub(crate) struct Room {
 
 pub(crate) type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
+impl Room {
+    /// Whether a viewer joining now would be admitted rather than told the
+    /// stream is full. Presence reports the same answer the join path gives.
+    fn is_joinable(&self) -> bool {
+        self.viewers.len() < ROOM_VIEWER_CAPACITY
+    }
+}
+
 /// What one friend's stream activity looks like to someone allowed to see it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
@@ -192,53 +200,45 @@ pub(crate) struct Found {
     pub(crate) avatar_url: Option<String>,
 }
 
+/// How each id a presence caller asked about is authorized, decided from the
+/// caller's canonical relationship rows before the room table is consulted.
+#[derive(Debug, Default)]
+pub(crate) struct PresenceGrants {
+    /// Accepted friends: discoverable in any room, and may report watching.
+    pub(crate) accepted: HashSet<String>,
+    /// Ids with no relationship row at all. Only the room's own `visible_to`
+    /// list can reveal them, which is how pre-friends rooms were discovered.
+    pub(crate) legacy: HashSet<String>,
+}
+
 /// Resolve what `viewer` may know about each of `ids`, in the order asked.
 ///
-/// Scans the room table once rather than per id: the table is bounded by the
-/// connection semaphore, but a friend list is not, and the naive form is a
-/// product of the two.
-pub(crate) async fn presence_for(
+/// Scans the room table once under one lock rather than per id or per grant
+/// kind: the table is bounded by the connection semaphore, but a friend list
+/// is not, and every waiting `/presence` request repeats this while the room
+/// lock is shared with all signalling.
+pub(crate) async fn presence(
     rooms: &Rooms,
     viewer: &str,
     ids: &[String],
-) -> Vec<(String, Found)> {
-    find_presence(rooms, Some(viewer), ids, false).await
-}
-
-/// IDs have already been authorized against accepted canonical friendships.
-pub(crate) async fn presence_for_friends(
-    rooms: &Rooms,
-    ids: &[String],
+    grants: &PresenceGrants,
     report_watching: bool,
-) -> Vec<(String, Found)> {
-    find_presence(rooms, None, ids, report_watching).await
-}
-
-async fn find_presence(
-    rooms: &Rooms,
-    legacy_viewer: Option<&str>,
-    ids: &[String],
-    report_watching: bool,
-) -> Vec<(String, Found)> {
+) -> Vec<Found> {
     if ids.is_empty() {
         return Vec::new();
     }
-    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let rooms = rooms.lock().await;
-    let mut best: HashMap<&str, Found> = HashMap::new();
+    let mut best: HashMap<&str, ((bool, &str), &Room)> = HashMap::new();
     let mut watching = HashSet::new();
 
-    let mut ordered: Vec<_> = rooms.iter().collect();
-    ordered.sort_by_key(|(code, _)| *code);
-
-    for (code, room) in ordered {
+    for (code, room) in rooms.iter() {
         if room.host.is_none() {
             continue;
         }
         if report_watching {
             watching.extend(room.viewers.values().filter_map(|viewer| {
                 let id = viewer.id.as_deref()?;
-                (wanted.contains(id)
+                (grants.accepted.contains(id)
                     && Some(id) != room.host_id.as_deref()
                     && !*viewer.tx.disconnect.borrow())
                 .then_some(id)
@@ -247,37 +247,35 @@ async fn find_presence(
         let Some(host_id) = room.host_id.as_deref() else {
             continue;
         };
-        if !wanted.contains(host_id)
-            || legacy_viewer.is_some_and(|viewer| !room.visible_to.iter().any(|id| id == viewer))
-        {
+        let visible = grants.accepted.contains(host_id)
+            || (grants.legacy.contains(host_id) && room.visible_to.iter().any(|id| id == viewer));
+        if !visible {
             continue;
         }
-        let found = Found {
-            presence: if room.viewers.len() < ROOM_VIEWER_CAPACITY {
-                Presence::Live { code: code.clone() }
-            } else {
-                Presence::Full
-            },
-            name: room.host_name.clone(),
-            avatar_url: room.host_avatar.clone(),
-        };
-        // One host can hold two rooms open. Preserve deterministic ordering by
-        // scanning room codes in lexical order, then prefer joinable over full
-        // so a listed friend keeps the room that can still accept viewers.
-        if !matches!(
-            best.get(host_id),
-            Some(Found {
-                presence: Presence::Live { .. },
-                ..
-            })
-        ) {
-            best.insert(host_id, found);
+        // One host can hold two rooms open, and iteration order over the table
+        // is not stable. Prefer joinable over full so a listed friend keeps the
+        // room that can still accept viewers, then the lexically first code so
+        // the answer does not flap between polls. Lower ranks win.
+        let rank = (!room.is_joinable(), code.as_str());
+        if best.get(host_id).is_none_or(|(current, _)| rank < *current) {
+            best.insert(host_id, (rank, room));
         }
     }
 
     ids.iter()
-        .map(|id| {
-            let found = best.get(id.as_str()).cloned().unwrap_or(Found {
+        .map(|id| match best.get(id.as_str()) {
+            Some(&((full, code), room)) => Found {
+                presence: if full {
+                    Presence::Full
+                } else {
+                    Presence::Live {
+                        code: code.to_string(),
+                    }
+                },
+                name: room.host_name.clone(),
+                avatar_url: room.host_avatar.clone(),
+            },
+            None => Found {
                 presence: if watching.contains(id.as_str()) {
                     Presence::Watching
                 } else {
@@ -285,10 +283,39 @@ async fn find_presence(
                 },
                 name: None,
                 avatar_url: None,
-            });
-            (id.clone(), found)
+            },
         })
         .collect()
+}
+
+/// Legacy discovery only: every id is judged by the room's `visible_to`.
+#[cfg(test)]
+pub(crate) async fn presence_for(
+    rooms: &Rooms,
+    viewer: &str,
+    ids: &[String],
+) -> Vec<(String, Found)> {
+    let grants = PresenceGrants {
+        legacy: ids.iter().cloned().collect(),
+        ..PresenceGrants::default()
+    };
+    let found = presence(rooms, viewer, ids, &grants, false).await;
+    ids.iter().cloned().zip(found).collect()
+}
+
+/// Every id is an accepted friend.
+#[cfg(test)]
+pub(crate) async fn presence_for_friends(
+    rooms: &Rooms,
+    ids: &[String],
+    report_watching: bool,
+) -> Vec<(String, Found)> {
+    let grants = PresenceGrants {
+        accepted: ids.iter().cloned().collect(),
+        ..PresenceGrants::default()
+    };
+    let found = presence(rooms, "", ids, &grants, report_watching).await;
+    ids.iter().cloned().zip(found).collect()
 }
 
 fn insert_room_with_code(
@@ -520,6 +547,40 @@ mod presence_tests {
         );
     }
 
+    /// The server answers accepted friends and legacy `visible_to` ids in one
+    /// scan, so the two rules must not leak into each other: an accepted
+    /// friend is discoverable without being listed, a legacy id only when
+    /// listed, and a repeated id gets the same answer each time it is asked.
+    #[tokio::test]
+    async fn one_presence_scan_keeps_accepted_and_legacy_rules_apart() {
+        let rooms = rooms(vec![
+            ("AAA-111", room("friend", &[], 0)),
+            ("BBB-222", room("listed", &["me"], 0)),
+            ("CCC-333", room("unlisted", &["someone-else"], 0)),
+        ]);
+        let grants = PresenceGrants {
+            accepted: HashSet::from(["friend".to_string()]),
+            legacy: HashSet::from(["listed".to_string(), "unlisted".to_string()]),
+        };
+        let ids = ["friend", "listed", "unlisted", "friend"].map(String::from);
+
+        let found: Vec<_> = presence(&rooms, "me", &ids, &grants, false)
+            .await
+            .into_iter()
+            .map(|found| found.presence)
+            .collect();
+        let live = |code: &str| Presence::Live { code: code.into() };
+        assert_eq!(
+            found,
+            [
+                live("AAA-111"),
+                live("BBB-222"),
+                Presence::Offline,
+                live("AAA-111")
+            ]
+        );
+    }
+
     /// The client renders one row per friend and pairs the answers up by
     /// position. Dropping offline friends from the reply would silently shift
     /// every row after them onto the wrong person.
@@ -699,9 +760,7 @@ pub(crate) async fn handle_peer(
                     let code = code.trim().to_ascii_uppercase();
                     let mut rooms = rooms.lock().await;
                     match rooms.get_mut(&code) {
-                        Some(room)
-                            if room.host.is_some() && room.viewers.len() < ROOM_VIEWER_CAPACITY =>
-                        {
+                        Some(room) if room.host.is_some() && room.is_joinable() => {
                             let peer = loop {
                                 let peer = generate_peer_id();
                                 if !room.viewers.contains_key(&peer) {
