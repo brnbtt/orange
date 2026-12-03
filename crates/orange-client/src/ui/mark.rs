@@ -24,8 +24,9 @@
 //! frame, uploaded once, with a GPU-rendered glow breathing behind it. Same
 //! intent, two orders of magnitude cheaper.
 
-use super::theme::{motion, BG, MARK_BRAND, MARK_HERO, ORANGE, ORANGE_HOT};
+use super::theme::{motion, BG, MARK_BRAND, MARK_HERO, ORANGE};
 use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, SharedString};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// What the mark is doing.
@@ -222,41 +223,103 @@ pub(crate) fn logo(px_size: f32, state: LogoState, epoch: u64, moving: bool) -> 
         .child(image)
 }
 
-const TITLEBAR_RING_DIAMETER: f32 = 0.80;
-const TITLEBAR_RING_STROKE: f32 = 0.10;
-const TITLEBAR_HIGHLIGHT_DIAMETER: f32 = 0.48;
-const TITLEBAR_HIGHLIGHT_STROKE: f32 = 0.05;
+const TITLEBAR_ICON_SIZES: [u16; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 
-/// A purpose-drawn ring for the titlebar, where the full-resolution glow
-/// artwork is too detailed to survive reduction to a few pixels. The two
-/// simple strokes stay distinct at Windows display scales without an aura.
-pub(crate) fn titlebar_mark(size: f32) -> impl IntoElement {
-    let outer = size * TITLEBAR_RING_DIAMETER;
-    let tube = (size * TITLEBAR_RING_STROKE).max(1.5);
-    let highlight = size * TITLEBAR_HIGHLIGHT_DIAMETER;
+/// Pick an ICO frame at least as large as the titlebar's physical pixel size.
+/// Windows does the same for the taskbar and tray; using its artwork keeps the
+/// custom titlebar from becoming a different logo at each display scale.
+fn titlebar_icon_size(logical_size: f32, scale_factor: f32) -> u16 {
+    let physical_size = (logical_size * scale_factor).ceil() as u16;
+    TITLEBAR_ICON_SIZES
+        .iter()
+        .copied()
+        .find(|size| *size >= physical_size)
+        .unwrap_or(256)
+}
+
+/// Extract one exact frame from the multi-resolution icon resource. The image
+/// crate decodes a one-entry ICO, so the full-size window icon cannot be chosen
+/// and then blurred down for the titlebar.
+fn titlebar_icon_frame(size: u16) -> image::RgbaImage {
+    let source = include_bytes!("../../../../assets/icon.ico");
+    let count = u16::from_le_bytes([source[4], source[5]]) as usize;
+    for index in 0..count {
+        let start = 6 + index * 16;
+        let width = if source[start] == 0 {
+            256
+        } else {
+            u16::from(source[start])
+        };
+        let height = if source[start + 1] == 0 {
+            256
+        } else {
+            u16::from(source[start + 1])
+        };
+        if (width, height) != (size, size) {
+            continue;
+        }
+
+        let length = u32::from_le_bytes(
+            source[start + 8..start + 12]
+                .try_into()
+                .expect("ICO entry length"),
+        ) as usize;
+        let offset = u32::from_le_bytes(
+            source[start + 12..start + 16]
+                .try_into()
+                .expect("ICO entry offset"),
+        ) as usize;
+        let mut single = Vec::with_capacity(22 + length);
+        single.extend_from_slice(&source[..4]);
+        single.extend_from_slice(&1u16.to_le_bytes());
+        single.extend_from_slice(&source[start..start + 12]);
+        single.extend_from_slice(&22u32.to_le_bytes());
+        single.extend_from_slice(&source[offset..offset + length]);
+        return image::load_from_memory_with_format(&single, image::ImageFormat::Ico)
+            .expect("valid embedded icon frame")
+            .into_rgba8();
+    }
+    panic!("the embedded app icon has no {size}px frame")
+}
+
+fn titlebar_icons() -> &'static HashMap<u16, std::sync::Arc<gpui::RenderImage>> {
+    static ICONS: std::sync::OnceLock<HashMap<u16, std::sync::Arc<gpui::RenderImage>>> =
+        std::sync::OnceLock::new();
+    ICONS.get_or_init(|| {
+        TITLEBAR_ICON_SIZES
+            .into_iter()
+            .map(|size| {
+                let decoded = titlebar_icon_frame(size);
+                let (width, height) = decoded.dimensions();
+                let mut raw = decoded.into_raw();
+                // GPUI wants BGRA; the ICO decoder returns RGBA.
+                for pixel in raw.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                let image = image::RgbaImage::from_raw(width, height, raw)
+                    .expect("icon frame dimensions stay intact");
+                (
+                    size,
+                    std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image)])),
+                )
+            })
+            .collect()
+    })
+}
+
+/// Draw the same multi-resolution artwork Windows uses for the app icon.
+pub(crate) fn titlebar_mark(size: f32, scale_factor: f32) -> impl IntoElement {
+    let image = titlebar_icons()
+        .get(&titlebar_icon_size(size, scale_factor))
+        .expect("selected app icon frame is embedded")
+        .clone();
     div()
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
         .size(px(size))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(outer))
-                .rounded_full()
-                .border(px(tube))
-                .border_color(rgb(ORANGE))
-                .child(
-                    div()
-                        .size(px(highlight))
-                        .rounded_full()
-                        .border(px((size * TITLEBAR_HIGHLIGHT_STROKE).max(1.0)))
-                        .border_color(rgb(ORANGE_HOT)),
-                ),
-        )
+        .child(gpui::img(image).w(px(size)).h(px(size)))
 }
 
 #[cfg(test)]
@@ -311,14 +374,34 @@ mod tests {
     }
 
     #[test]
-    fn titlebar_highlight_fits_inside_the_vector_ring() {
-        // A downsampled glow blurred into the outer stroke, so the small mark
-        // needs a visible gap rather than a second ring that merges into it.
-        let outer_inner = TITLEBAR_RING_DIAMETER - 2.0 * TITLEBAR_RING_STROKE;
-        let highlight_outer = TITLEBAR_HIGHLIGHT_DIAMETER + 2.0 * TITLEBAR_HIGHLIGHT_STROKE;
-        assert!(
-            highlight_outer < outer_inner,
-            "the titlebar highlight must have clear space inside the ring"
-        );
+    fn titlebar_uses_the_matching_app_icon_frame_at_each_display_scale() {
+        // The titlebar used to draw a separate vector approximation, which
+        // changed its proportions beside the real icon and rasterized unevenly.
+        for (scale, expected) in [
+            (1.0, 24),
+            (1.25, 32),
+            (1.5, 40),
+            (1.75, 40),
+            (2.0, 48),
+            (2.5, 64),
+            (3.0, 96),
+        ] {
+            let selected = titlebar_icon_size(crate::ui::MARK_TITLEBAR, scale);
+            assert_eq!(selected, expected, "at {scale}x display scaling");
+            assert!(selected as f32 >= crate::ui::MARK_TITLEBAR * scale);
+
+            let image = titlebar_icon_frame(selected);
+            assert_eq!(
+                image.dimensions(),
+                (u32::from(selected), u32::from(selected))
+            );
+            assert_eq!(
+                titlebar_icons()
+                    .get(&selected)
+                    .expect("selected frame is cached")
+                    .frame_count(),
+                1
+            );
+        }
     }
 }

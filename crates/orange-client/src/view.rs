@@ -158,7 +158,7 @@ impl Render for Orange {
                 }
             }))
             .child(track_input_modality())
-            .child(self.render_titlebar(cx))
+            .child(self.render_titlebar(window.scale_factor(), cx))
             .child(
                 div()
                     // GPUI also uses prevent_default to cancel Windows'

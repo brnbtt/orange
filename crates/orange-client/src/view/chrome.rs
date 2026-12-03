@@ -13,7 +13,11 @@ impl Orange {
     /// a borderless window is moved by the OS through hit-testing, so the
     /// draggable regions have to be declared. The buttons are deliberately
     /// left out of those regions, or the hit test would swallow their clicks.
-    pub(super) fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_titlebar(
+        &mut self,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let breadcrumb = self.screen.breadcrumb(self.copy());
 
         div()
@@ -38,7 +42,7 @@ impl Orange {
                             .gap_1()
                             // The full-screen PNG carries glow detail that collapses
                             // into a fuzzy edge at titlebar size. Use a crisp vector ring here.
-                            .child(titlebar_mark(MARK_TITLEBAR))
+                            .child(titlebar_mark(MARK_TITLEBAR, scale_factor))
                             .child(
                                 label(WORDMARK, TEXT)
                                     .font_family("Bahnschrift")
