@@ -3,7 +3,7 @@
 use super::ActivateControl;
 use crate::{
     friends::{Action, Contact},
-    sound::{HoverStyle, UiCue},
+    sound::UiCue,
     ui::*,
     Orange,
 };
@@ -16,11 +16,11 @@ impl Orange {
         let copy = self.copy();
         let actions: Vec<_> = if incoming {
             vec![
-                (Action::Accept, copy.requests.accept, HoverStyle::Action),
-                (Action::Decline, copy.requests.decline, HoverStyle::Dismiss),
+                (Action::Accept, copy.requests.accept),
+                (Action::Decline, copy.requests.decline),
             ]
         } else {
-            vec![(Action::Cancel, copy.requests.cancel, HoverStyle::Dismiss)]
+            vec![(Action::Cancel, copy.requests.cancel)]
         };
         let busy = self.friend_sync.busy();
         card()
@@ -56,21 +56,18 @@ impl Orange {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .children(actions.into_iter().map(|(action, text, style)| {
+                    .children(actions.into_iter().map(|(action, text)| {
                         let id = id.clone();
                         let revision = revision.clone();
                         quiet("request-action", text)
                             .id(SharedString::from(format!("request-{id}-{action:?}")))
                             .when(busy, |element| element.opacity(0.5).cursor_default())
                             .when(!busy, |button| {
-                                let cue = if action == Action::Accept {
-                                    UiCue::Confirm
-                                } else {
-                                    UiCue::Back
-                                };
-                                button.with_hover_style(style).on_activate(
+                                // Only accepting earns a sound: it is the one
+                                // outcome worth celebrating.
+                                button.on_activate(
                                     cx,
-                                    cue,
+                                    (action == Action::Accept).then_some(UiCue::Confirm),
                                     move |this, _, _, cx| {
                                         if !this.friend_sync.busy() {
                                             this.change_friend(action, &id, Some(revision.clone()));

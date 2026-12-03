@@ -6,15 +6,12 @@
 //! Clicks are reported back through a channel rather than touching the UI
 //! directly, so the GPUI side stays in charge of its own state.
 
-use crate::sound::{self, HoverCue, HoverStyle, UiCue};
 use crate::{i18n::Locale, ui};
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::mpsc::{
-    channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError,
-};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,8 +24,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenEventW, SetEvent,
-    WaitForSingleObject, EVENT_MODIFY_STATE,
+    CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE,
 };
 use windows::Win32::UI::Accessibility::{
     HCF_HIGHCONTRASTON, HIGHCONTRASTW, MSAAMENUINFO, MSAA_MENU_SIG,
@@ -68,7 +65,6 @@ type MenuObserver = Sender<(u32, usize)>;
 
 struct ClientContext {
     events: RefCell<Option<Sender<ClientEvent>>>,
-    menu_hovers: RefCell<Option<SyncSender<MenuHover>>>,
     locale: Arc<Mutex<Locale>>,
     icon_added: Cell<bool>,
     version_4: Cell<bool>,
@@ -87,7 +83,6 @@ impl ClientContext {
 
     fn disconnect_events(&self) {
         self.events.borrow_mut().take();
-        self.menu_hovers.borrow_mut().take();
     }
 
     unsafe fn cleanup(&self, hwnd: HWND) {
@@ -155,31 +150,19 @@ impl Client {
         };
         let shutdown_handle = shutdown_event.as_raw_handle() as isize;
         let worker = std::thread::spawn(move || {
-            std::thread::scope(|scope| {
-                // The native menu has its own modal loop. Deliver feedback
-                // promptly without synthesizing or playing audio in its hook.
-                let (hover_tx, hover_rx) = sync_channel(1);
-                let menu_hovers = (add_icon
-                    && std::thread::Builder::new()
-                        .name("orange-tray-hover".into())
-                        .spawn_scoped(scope, move || play_menu_hovers(hover_rx))
-                        .is_ok())
-                .then_some(hover_tx);
-                // SAFETY: The owner keeps shutdown_handle open until this worker
-                // terminates, and client_worker owns all native window operations.
-                unsafe {
-                    client_worker(
-                        event_tx,
-                        ready_tx,
-                        add_icon,
-                        worker_locale,
-                        shutdown_handle,
-                        menu_hovers,
-                        #[cfg(test)]
-                        menu_observer,
-                    )
-                }
-            })
+            // SAFETY: The owner keeps shutdown_handle open until this worker
+            // terminates, and client_worker owns all native window operations.
+            unsafe {
+                client_worker(
+                    event_tx,
+                    ready_tx,
+                    add_icon,
+                    worker_locale,
+                    shutdown_handle,
+                    #[cfg(test)]
+                    menu_observer,
+                )
+            }
         });
 
         match ready_rx.recv_timeout(SHUTDOWN_TIMEOUT) {
@@ -431,12 +414,10 @@ unsafe fn client_worker(
     add_icon: bool,
     locale: Arc<Mutex<Locale>>,
     shutdown_handle: isize,
-    menu_hovers: Option<SyncSender<MenuHover>>,
     #[cfg(test)] menu_observer: Option<MenuObserver>,
 ) -> std::result::Result<(), String> {
     let context = Box::new(ClientContext {
         events: RefCell::new(Some(events)),
-        menu_hovers: RefCell::new(menu_hovers),
         locale,
         icon_added: Cell::new(false),
         version_4: Cell::new(!add_icon),
@@ -1018,11 +999,6 @@ unsafe fn show_menu(hwnd: HWND, anchor: Option<WPARAM>) {
         return;
     };
 
-    // TrackPopupMenu is finished and its HMENU is gone before a command can
-    // trigger GPUI or start closing the tray worker.
-    if let Some(cue) = menu_selection_cue(command).filter(|_| icon_added) {
-        sound::interact(cue);
-    }
     match command {
         ID_SHOW => emit(hwnd, ClientEvent::Show),
         ID_SETTINGS => emit(hwnd, ClientEvent::Settings),
@@ -1050,15 +1026,6 @@ unsafe fn show_menu(hwnd: HWND, anchor: Option<WPARAM>) {
     }
 }
 
-fn menu_selection_cue(command: u32) -> Option<UiCue> {
-    match command {
-        ID_SHOW => Some(UiCue::Confirm),
-        ID_QUIT => Some(UiCue::Back),
-        // Settings gets its cue from the GPUI screen transition.
-        _ => None,
-    }
-}
-
 struct PopupMenu(HMENU);
 
 impl Drop for PopupMenu {
@@ -1067,126 +1034,6 @@ impl Drop for PopupMenu {
             let _ = DestroyMenu(self.0);
         }
     }
-}
-
-struct MenuHover {
-    entered_at: Instant,
-    cue: HoverCue,
-}
-
-fn play_menu_hovers(entries: Receiver<MenuHover>) {
-    while let Ok(entry) = entries.recv() {
-        if entry.entered_at.elapsed() <= Duration::from_millis(100) {
-            sound::hover(entry.cue);
-        }
-    }
-}
-
-fn menu_hover_cue(id: u32) -> Option<HoverCue> {
-    let (style, variant) = match id {
-        ID_SHOW => (HoverStyle::Navigation, 14),
-        ID_SETTINGS => (HoverStyle::Navigation, 35),
-        ID_QUIT => (HoverStyle::Dismiss, 50),
-        _ => return None,
-    };
-    Some(HoverCue::with_variant(style, variant))
-}
-
-#[derive(Clone, Copy)]
-struct MenuPointer {
-    owner: HWND,
-    menu: HMENU,
-    position: POINT,
-    item: Option<u32>,
-}
-
-impl MenuPointer {
-    fn moved(&mut self, position: POINT, item: impl FnOnce() -> Option<u32>) -> Option<HoverCue> {
-        if self.position == position {
-            return None;
-        }
-        self.position = position;
-        let next = item();
-        let previous = std::mem::replace(&mut self.item, next);
-        next.filter(|&id| Some(id) != previous)
-            .and_then(menu_hover_cue)
-    }
-}
-
-thread_local! {
-    static MENU_POINTER: Cell<Option<MenuPointer>> = const { Cell::new(None) };
-}
-
-struct MenuPointerHook(HHOOK);
-
-impl MenuPointerHook {
-    unsafe fn install(owner: HWND, menu: HMENU) -> Option<Self> {
-        // Observe the menu's native mouse messages. WM_MENUSELECT and owner
-        // drawing also run for keyboard selections and repainting.
-        let hook = SetWindowsHookExW(
-            WH_MSGFILTER,
-            Some(menu_pointer_proc),
-            None,
-            GetCurrentThreadId(),
-        )
-        .ok()?;
-        MENU_POINTER.set(Some(MenuPointer {
-            owner,
-            menu,
-            position: cursor_pos(),
-            item: None,
-        }));
-        Some(Self(hook))
-    }
-}
-
-impl Drop for MenuPointerHook {
-    fn drop(&mut self) {
-        MENU_POINTER.set(None);
-        unsafe {
-            let _ = UnhookWindowsHookEx(self.0);
-        }
-    }
-}
-
-unsafe extern "system" fn menu_pointer_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == MSGF_MENU as i32 {
-        // MSGF_MENU supplies a borrowed MSG for this callback only.
-        let Some(msg) = (lparam.0 as *const MSG).as_ref() else {
-            return CallNextHookEx(None, code, wparam, lparam);
-        };
-        if matches!(msg.message, WM_MOUSEMOVE | WM_NCMOUSEMOVE) {
-            if let Some(mut pointer) = MENU_POINTER.get() {
-                let menu = pointer.menu;
-                let cue = pointer.moved(msg.pt, || {
-                    // A null HWND asks Windows to locate this tracked popup.
-                    let position = MenuItemFromPoint(None, menu, msg.pt);
-                    if position < 0 {
-                        return None;
-                    }
-                    let mut item = MENUITEMINFOW {
-                        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                        fMask: MIIM_ID | MIIM_STATE,
-                        ..Default::default()
-                    };
-                    GetMenuItemInfoW(menu, position as u32, true, &mut item).ok()?;
-                    (item.fState.0 & MFS_DISABLED.0 == 0).then_some(item.wID)
-                });
-                MENU_POINTER.set(Some(pointer));
-                if let Some(cue) = cue {
-                    let _ = with_context(pointer.owner, |context| {
-                        if let Some(entries) = context.menu_hovers.borrow().as_ref() {
-                            let _ = entries.try_send(MenuHover {
-                                entered_at: Instant::now(),
-                                cue,
-                            });
-                        }
-                    });
-                }
-            }
-        }
-    }
-    CallNextHookEx(None, code, wparam, lparam)
 }
 
 #[repr(C)]
@@ -1327,7 +1174,6 @@ unsafe fn track_menu(hwnd: HWND, point: POINT, locale: Locale) -> Result<u32> {
         return Ok(0);
     }
     let _ = SetForegroundWindow(hwnd);
-    let pointer_hook = MenuPointerHook::install(hwnd, menu.0);
     let choice = TrackPopupMenuEx(
         menu.0,
         (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN).0,
@@ -1336,7 +1182,6 @@ unsafe fn track_menu(hwnd: HWND, point: POINT, locale: Locale) -> Result<u32> {
         hwnd,
         None,
     );
-    drop(pointer_hook);
     // Windows requires a benign post after tracking so the next context
     // menu invocation is not immediately dismissed.
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -1463,33 +1308,6 @@ mod tests {
     use std::process::Command;
 
     const LIFECYCLE_CHILD: &str = "ORANGE_TRAY_LIFECYCLE_CHILD";
-
-    #[test]
-    fn a_popup_ticks_only_when_the_pointer_enters_an_action_row() {
-        // Showing the popup can synthesize a mouse move without a change in
-        // screen position; native separators and blank space are not actions.
-        let position = |x| POINT { x, y: 1 };
-        let mut pointer = MenuPointer {
-            owner: HWND::default(),
-            menu: HMENU::default(),
-            position: position(0),
-            item: None,
-        };
-        let open = Some(HoverCue::with_variant(HoverStyle::Navigation, 14));
-        let settings = Some(HoverCue::with_variant(HoverStyle::Navigation, 35));
-        let quit = Some(HoverCue::with_variant(HoverStyle::Dismiss, 50));
-        assert_eq!(
-            pointer.moved(position(0), || panic!("stationary pointer")),
-            None
-        );
-        assert_eq!(pointer.moved(position(1), || Some(ID_SHOW)), open);
-        assert_eq!(pointer.moved(position(2), || Some(ID_SHOW)), None);
-        assert_eq!(pointer.moved(position(3), || Some(ID_SETTINGS)), settings);
-        assert_eq!(pointer.moved(position(4), || Some(0)), None);
-        assert_eq!(pointer.moved(position(5), || Some(ID_QUIT)), quit);
-        assert_eq!(pointer.moved(position(6), || None), None);
-        assert_eq!(pointer.moved(position(7), || Some(ID_QUIT)), quit);
-    }
 
     #[test]
     fn a_show_signal_crosses_the_process_boundary_by_name() {

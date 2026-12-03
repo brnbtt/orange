@@ -1,12 +1,7 @@
 //! The window chrome: the custom titlebar and its window controls.
 
 use super::ActivateControl;
-use crate::{
-    client,
-    sound::{HoverStyle, UiCue},
-    ui::*,
-    Orange, Screen,
-};
+use crate::{client, ui::*, Orange, Screen};
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight};
 
@@ -58,47 +53,47 @@ impl Orange {
                 div()
                     .flex()
                     .items_center()
-                    .child(
-                        titlebar_button("settings", "⚙︎", SURFACE_HOVER)
-                            .with_hover_variant(HoverStyle::Navigation, 6)
-                            .on_activate(cx, UiCue::Press, |this, _, _, cx| {
-                                let destination = if this.screen == Screen::Settings {
-                                    Screen::Home
-                                } else {
-                                    Screen::Settings
-                                };
-                                if this.screen == Screen::PickWindow {
-                                    this.leave_picker(destination);
-                                } else {
-                                    this.screen = destination;
-                                }
-                                cx.notify();
-                            }),
-                    )
-                    .child(
-                        titlebar_button("minimise", "−", SURFACE_HOVER)
-                            .with_hover_variant(HoverStyle::Control, 10)
-                            .on_activate(cx, UiCue::Back, |_, _, window, _| {
-                                window.minimize_window();
-                            }),
-                    )
+                    .child(titlebar_button("settings", "⚙︎", SURFACE_HOVER).on_activate(
+                        cx,
+                        None,
+                        |this, _, _, cx| {
+                            let destination = if this.screen == Screen::Settings {
+                                Screen::Home
+                            } else {
+                                Screen::Settings
+                            };
+                            if this.screen == Screen::PickWindow {
+                                this.leave_picker(destination);
+                            } else {
+                                this.screen = destination;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(titlebar_button("minimise", "−", SURFACE_HOVER).on_activate(
+                        cx,
+                        None,
+                        |_, _, window, _| {
+                            window.minimize_window();
+                        },
+                    ))
                     // Close hides the window completely - no taskbar entry -
                     // while the app keeps running in the client. Minimise is a
                     // normal minimise; the two should not do the same thing.
-                    .child(
-                        titlebar_button("close", "×", DANGER_HOVER)
-                            .with_hover_variant(HoverStyle::Dismiss, 1)
-                            .on_activate(cx, UiCue::Back, |this, _, _, cx| {
-                                if this.screen == Screen::PickWindow {
-                                    this.leave_picker(Screen::Home);
-                                }
-                                if this.client_available {
-                                    client::hide_main_window();
-                                } else {
-                                    cx.quit();
-                                }
-                            }),
-                    ),
+                    .child(titlebar_button("close", "×", DANGER_HOVER).on_activate(
+                        cx,
+                        None,
+                        |this, _, _, cx| {
+                            if this.screen == Screen::PickWindow {
+                                this.leave_picker(Screen::Home);
+                            }
+                            if this.client_available {
+                                client::hide_main_window();
+                            } else {
+                                cx.quit();
+                            }
+                        },
+                    )),
             )
     }
 }

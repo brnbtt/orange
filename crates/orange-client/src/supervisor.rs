@@ -10,7 +10,6 @@
 //! look for the handful of things the UI needs to know.
 
 use crate::session::Friend;
-use crate::sound::{self, HoverCue, HoverStyle, UiCue};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read};
@@ -490,11 +489,6 @@ pub struct Supervisor {
     readers: Vec<std::thread::JoinHandle<()>>,
 }
 
-enum StreamChild {
-    Host,
-    Watch,
-}
-
 impl Supervisor {
     /// Start `orange host` for a window and begin parsing its output.
     pub fn host(
@@ -521,7 +515,7 @@ impl Supervisor {
         if !visible_to.is_empty() {
             command.args(["--visible-to", &visible_to.join(",")]);
         }
-        Self::spawn(command, StreamChild::Host)
+        Self::spawn(command)
     }
 
     /// Start an ordinary friend-viewer playback session.
@@ -537,10 +531,10 @@ impl Supervisor {
             .args(["--server", server])
             .args(["--cascade", &(cascade % 6).to_string()])
             .args(["--profile", profile]);
-        Self::spawn(command, StreamChild::Watch)
+        Self::spawn(command)
     }
 
-    fn spawn(mut command: Command, kind: StreamChild) -> Result<Self> {
+    fn spawn(mut command: Command) -> Result<Self> {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -552,10 +546,9 @@ impl Supervisor {
 
         if let Some(stdout) = child.stdout.take() {
             let status = status.clone();
-            let on_cue = matches!(kind, StreamChild::Watch).then_some(play_watch_cue);
             readers.push(std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    read_stdout_line(&line, &status, on_cue);
+                    parse_line(&line, &status);
                 }
             }));
         }
@@ -638,7 +631,7 @@ pub(crate) fn friend_test_child(wait: bool) -> Supervisor {
             "ORANGE_TEST_FRIEND_CHILD",
             if wait { "wait" } else { "exit" },
         );
-    Supervisor::spawn(command, StreamChild::Host).unwrap()
+    Supervisor::spawn(command).unwrap()
 }
 
 #[cfg(test)]
@@ -651,7 +644,7 @@ pub(crate) fn watch_test_child(mode: &str) -> Supervisor {
             "--nocapture",
         ])
         .env("ORANGE_TEST_WATCH_CHILD", mode);
-    Supervisor::spawn(command, StreamChild::Watch).unwrap()
+    Supervisor::spawn(command).unwrap()
 }
 
 /// Printed by `orange watch` when the host stopped, mirroring the constant in
@@ -662,69 +655,6 @@ const WATCH_ENDED: &str = "[watch-status] ended";
 const WATCH_ICE_FAILED: &str = "[watch] ice: Failed";
 const WATCH_ICE_CONNECTED: &str = "[watch] ice: Connected";
 const WATCH_ICE_COMPLETED: &str = "[watch] ice: Completed";
-// Matches the desktop-supervised playback markers written by orange watch.
-const WATCH_HOVER: &str = "[watch-hover]";
-const WATCH_PRESS: &str = "[watch-press]";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WatchCue {
-    Hover(HoverCue),
-    Press(UiCue),
-}
-
-fn play_watch_cue(cue: WatchCue) {
-    match cue {
-        WatchCue::Hover(hover) => sound::hover(hover),
-        WatchCue::Press(press) => sound::interact(press),
-    }
-}
-
-fn read_stdout_line(
-    line: &str,
-    status: &Arc<Mutex<StreamStatus>>,
-    on_cue: Option<impl FnOnce(WatchCue)>,
-) {
-    let cue = if let Some(suffix) = line.strip_prefix(WATCH_HOVER) {
-        watch_hover_cue(suffix).map(WatchCue::Hover)
-    } else if let Some(suffix) = line.strip_prefix(WATCH_PRESS) {
-        watch_press_cue(suffix).map(WatchCue::Press)
-    } else {
-        return parse_line(line, status);
-    };
-    // Playback feedback must not wait for the UI's stream status poll.
-    if let (Some(on_cue), Some(cue)) = (on_cue, cue) {
-        on_cue(cue);
-    }
-}
-
-fn watch_press_cue(suffix: &str) -> Option<UiCue> {
-    match suffix {
-        " connection-close" | " close" => Some(UiCue::Back),
-        " share-profile" => Some(UiCue::Confirm),
-        " mute" | " volume" | " pin" | " fullscreen" | " roster" => Some(UiCue::Press),
-        _ => None,
-    }
-}
-
-fn watch_hover_cue(suffix: &str) -> Option<HoverCue> {
-    use HoverStyle::{Action, Control, Dismiss, Navigation, Playback};
-    // Give neighboring controls in each cluster noticeably different pitches.
-    let (style, variant) = match suffix {
-        "" => (Control, 16), // Older watch children supplied no control ID.
-        " connection-close" => (Dismiss, 45),
-        " close" => (Dismiss, 8),
-        " mute" => (Playback, 20),
-        " volume" => (Playback, 42),
-        " pin" => (Control, 43),
-        " fullscreen" => (Playback, 31),
-        " stats" => (Navigation, 54),
-        " roster" => (Navigation, 25),
-        " share-profile" => (Action, 34),
-        _ => return None,
-    };
-    Some(HoverCue::with_variant(style, variant))
-}
-
 /// The Discord identity of whoever this session put us in contact with: the
 /// host when watching, the newest viewer when hosting.
 ///
@@ -1194,112 +1124,6 @@ mod tests {
             }
             "wait" => std::thread::sleep(std::time::Duration::from_secs(60)),
             _ => panic!("unknown watch child mode: {mode}"),
-        }
-    }
-
-    #[test]
-    fn watch_feedback_reaches_the_sound_gate_without_taking_stream_status() {
-        // Hover and press cues cannot wait behind status parsing or the UI poll.
-        let status = Arc::new(Mutex::new(StreamStatus::default()));
-        let held = status.lock().unwrap();
-        let (send, received) = mpsc::channel();
-        let reader = std::thread::spawn({
-            let status = status.clone();
-            move || {
-                for marker in ["[watch-hover] pin", "[watch-press] close"] {
-                    read_stdout_line(marker, &status, Some(|cue| send.send(cue).unwrap()));
-                    read_stdout_line(marker, &status, None::<fn(WatchCue)>);
-                }
-            }
-        });
-        let prompt_delivery = received.recv_timeout(Duration::from_secs(1));
-        let close = received.recv_timeout(Duration::from_secs(1));
-        drop(held);
-        reader.join().unwrap();
-        assert_eq!(
-            prompt_delivery,
-            Ok(WatchCue::Hover(HoverCue::with_variant(
-                HoverStyle::Control,
-                43
-            )))
-        );
-        assert_eq!(close, Ok(WatchCue::Press(UiCue::Back)));
-    }
-
-    #[test]
-    fn watch_hover_accepts_only_the_fixed_control_markers_and_legacy_line() {
-        use HoverStyle::{Action, Control, Dismiss, Navigation, Playback};
-        let status = Arc::new(Mutex::new(StreamStatus::default()));
-        for (marker, style, variant) in [
-            (WATCH_HOVER, Control, 16),
-            ("[watch-hover] connection-close", Dismiss, 45),
-            ("[watch-hover] close", Dismiss, 8),
-            ("[watch-hover] mute", Playback, 20),
-            ("[watch-hover] volume", Playback, 42),
-            ("[watch-hover] pin", Control, 43),
-            ("[watch-hover] fullscreen", Playback, 31),
-            ("[watch-hover] stats", Navigation, 54),
-            ("[watch-hover] roster", Navigation, 25),
-            ("[watch-hover] share-profile", Action, 34),
-        ] {
-            let mut cue = None;
-            read_stdout_line(marker, &status, Some(|hover| cue = Some(hover)));
-            assert_eq!(
-                cue,
-                Some(WatchCue::Hover(HoverCue::with_variant(style, variant))),
-                "{marker}"
-            );
-        }
-        // A missing ID is backwards compatible only for the exact old line.
-        // Never reinterpret malformed or decorative identifiers as the fallback.
-        for line in [
-            "[watch-hover] ",
-            "[watch-hover]  pin",
-            "[watch-hover] pin ",
-            "[watch-hover] pin other",
-            "[watch-hover] Pin",
-            "[watch-hover]\tpin",
-            "[watch-hover] audio-gap",
-            "[watch-hover] other",
-            "debug: [watch-hover] pin",
-            WATCH_ENDED,
-        ] {
-            read_stdout_line(line, &status, Some(|_| panic!("unexpected cue: {line}")));
-        }
-        assert!(status.lock().unwrap().ended);
-    }
-
-    #[test]
-    fn watch_press_requires_an_exact_action_marker() {
-        let status = Arc::new(Mutex::new(StreamStatus::default()));
-        for (marker, expected) in [
-            ("[watch-press] connection-close", UiCue::Back),
-            ("[watch-press] close", UiCue::Back),
-            ("[watch-press] mute", UiCue::Press),
-            ("[watch-press] volume", UiCue::Press),
-            ("[watch-press] pin", UiCue::Press),
-            ("[watch-press] fullscreen", UiCue::Press),
-            ("[watch-press] roster", UiCue::Press),
-            ("[watch-press] share-profile", UiCue::Confirm),
-        ] {
-            let mut cue = None;
-            read_stdout_line(marker, &status, Some(|received| cue = Some(received)));
-            assert_eq!(cue, Some(WatchCue::Press(expected)), "{marker}");
-        }
-        // Unlike the legacy hover line, a press must name a real activation.
-        for marker in [
-            WATCH_PRESS,
-            "[watch-press] stats",
-            "[watch-press] audio-gap",
-            "[watch-press]  close",
-            "[watch-press] close extra",
-            "debug: [watch-press] close",
-        ] {
-            read_stdout_line(
-                marker,
-                &status,
-                Some(|_| panic!("unexpected cue: {marker}")),
-            );
         }
     }
 
