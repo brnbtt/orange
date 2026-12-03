@@ -172,7 +172,7 @@ impl Orange {
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE_DIM)))
                         .focus_ring(|s| s.border_color(rgb(ORANGE)))
-                        .on_activate(cx, UiCue::Confirm, move |this, _, _, cx| {
+                        .on_activate(cx, UiCue::Copied, move |this, _, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
                             this.copied_at = Some(Instant::now());
                             cx.notify();

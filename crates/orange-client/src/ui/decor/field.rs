@@ -382,8 +382,10 @@ impl Frame {
         let awake = energy > 0.0;
         let brightness = RESTING_LIGHT + (1.0 - RESTING_LIGHT) * energy;
 
-        let columns = (width / 13.0).floor().clamp(1.0, 38.0) as usize;
-        let rows = (height / 15.0).floor().clamp(1.0, 44.0) as usize;
+        // Tighter than the original 13 x 15 pitch: the field reads as texture
+        // rather than as a grid of separate characters.
+        let columns = (width / 10.0).floor().clamp(1.0, 64.0) as usize;
+        let rows = (height / 12.0).floor().clamp(1.0, 72.0) as usize;
         let dx = width / columns as f32;
         let dy = height / rows as f32;
         let (right_x, left_x) = (width * 0.88, width * 0.12);
@@ -416,7 +418,8 @@ impl Frame {
                 } else {
                     0.0
                 };
-                let alpha = brightness
+                let alpha = vignette(x / width, y / height)
+                    * brightness
                     * (light
                         + lit * (0.6 + 0.4 * edge)
                         + sparkle
@@ -491,6 +494,18 @@ fn sweep(x: f32, y: f32, phase: f32) -> f32 {
     }
     let sweep = 0.5 + 0.5 * (radius * 0.095 + y * 0.037 + phase).cos();
     envelope * sweep.powi(2)
+}
+
+/// How much of the field survives at a point, as fractions of the box: all of
+/// it in the middle, falling away smoothly toward the edges and most of all
+/// into the corners, so the window's frame is soft rather than cut.
+fn vignette(u: f32, v: f32) -> f32 {
+    let (x, y) = ((2.0 * u - 1.0).abs(), (2.0 * v - 1.0).abs());
+    // A rounded-square distance: 1 at the middle of each edge, about 1.19 in
+    // the corners.
+    let distance = (x.powi(4) + y.powi(4)).sqrt().sqrt();
+    let t = ((distance - 0.72) / 0.42).clamp(0.0, 1.0);
+    1.0 - 0.92 * t * t * (3.0 - 2.0 * t)
 }
 
 fn game_symbol(column: usize, row: usize, columns: usize, rows: usize) -> Option<u8> {

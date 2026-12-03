@@ -160,6 +160,11 @@ impl Orange {
                     let friend_for_menu = friend_for_menu.clone();
                     move |this, event: &MouseDownEvent, window, cx| {
                         this.open_friend_menu(&friend_for_menu, event.position, window, cx);
+                        this.play_interaction(
+                            this.screen,
+                            window.is_window_active(),
+                            Some(UiCue::MenuOpen),
+                        );
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -266,7 +271,7 @@ impl Orange {
                                     .bg(rgb(SURFACE_HOVER))
                             })
                             .child("\u{22EF}")
-                            .on_activate(cx, None, {
+                            .on_activate(cx, UiCue::MenuOpen, {
                                 move |this, event: &ClickEvent, window, cx| {
                                     this.open_friend_menu(
                                         &friend_for_menu,
@@ -311,7 +316,7 @@ impl Orange {
                     .text_ellipsis()
                     .child(mute_label),
             )
-            .on_activate(cx, None, |this, _, window, cx| {
+            .on_activate(cx, UiCue::Select, |this, _, window, cx| {
                 if let Some(focus) = this.toggle_friend_stream_alerts_from_menu() {
                     focus.focus(window);
                 }
@@ -335,7 +340,7 @@ impl Orange {
             .hover(|style| style.bg(rgb(DANGER_WASH)))
             .focus_ring(|style| style.bg(rgb(DANGER_WASH)))
             .child(copy.home.remove_friend)
-            .on_activate(cx, None, |this, _, window, cx| {
+            .on_activate(cx, UiCue::Back, |this, _, window, cx| {
                 if let Some(focus) = this.remove_friend_from_menu() {
                     focus.focus(window);
                 }
@@ -355,11 +360,21 @@ impl Orange {
             .shadow_md()
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.close_friend_menu_and_restore_focus(window);
+                this.play_interaction(
+                    this.screen,
+                    window.is_window_active(),
+                    Some(UiCue::MenuClose),
+                );
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.friend_menu.is_some() {
                     this.close_friend_menu_and_restore_focus(window);
+                    this.play_interaction(
+                        this.screen,
+                        window.is_window_active(),
+                        Some(UiCue::MenuClose),
+                    );
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -555,11 +570,15 @@ impl Orange {
                             !self.requests_open,
                             false,
                         )
-                        .on_activate(cx, None, |this, _, _, cx| {
-                            this.requests_open = false;
-                            this.close_friend_menu();
-                            cx.notify();
-                        }),
+                        .on_activate(
+                            cx,
+                            self.requests_open.then_some(UiCue::Select),
+                            |this, _, _, cx| {
+                                this.requests_open = false;
+                                this.close_friend_menu();
+                                cx.notify();
+                            },
+                        ),
                     )
                     .child(
                         tab(
@@ -569,12 +588,16 @@ impl Orange {
                             self.requests_open,
                             incoming > 0,
                         )
-                        .on_activate(cx, None, |this, _, _, cx| {
-                            this.requests_open = true;
-                            this.close_friend_menu();
-                            this.friend_sync.refresh();
-                            cx.notify();
-                        }),
+                        .on_activate(
+                            cx,
+                            (!self.requests_open).then_some(UiCue::Select),
+                            |this, _, _, cx| {
+                                this.requests_open = true;
+                                this.close_friend_menu();
+                                this.friend_sync.refresh();
+                                cx.notify();
+                            },
+                        ),
                     )
                     .child(
                         div()
@@ -607,7 +630,7 @@ impl Orange {
                     .child(
                         row_action("copy-friend", copy.home.copy_my_code).on_activate(
                             cx,
-                            UiCue::Confirm,
+                            UiCue::Copied,
                             |this, _, _, cx| {
                                 match this.session.as_ref().map(|s| s.friend_code()) {
                                     Some(Ok(code)) => {

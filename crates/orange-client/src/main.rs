@@ -78,6 +78,9 @@ struct WatchSession {
     cascade: usize,
     retry_budget: u8,
     retried_after_initial_ice_failure: bool,
+    /// Whether the arrival cue has played. It marks the moment the media
+    /// path connects, a second or two after the join was asked for.
+    announced: bool,
     supervisor: Supervisor,
 }
 
@@ -614,6 +617,12 @@ impl Orange {
                     .map(|contact| contact.profile.clone())
                     .collect();
                 let changed = friends != self.friends;
+                // A friend who was not on the list a poll ago, after the first
+                // sync: somebody accepted, or an acceptance made elsewhere landed.
+                let gained = was_synced
+                    && friends
+                        .iter()
+                        .any(|friend| !self.friends.iter().any(|known| known.id == friend.id));
                 self.friends = friends;
                 self.friend_avatars
                     .retain(|id, _| self.friends.iter().any(|friend| &friend.id == id));
@@ -633,7 +642,10 @@ impl Orange {
                         .iter()
                         .any(|contact| !before.contains(&contact.profile.id))
                 {
+                    sound::play(sound::Cue::RequestIn);
                     self.show_notice(NoticeKind::Ordinary, self.copy().notice.new_request);
+                } else if gained {
+                    sound::play(sound::Cue::FriendAdded);
                 }
             }
             Some(friends::Event::Changed(change)) => {
@@ -1529,6 +1541,16 @@ impl Orange {
             let running = watch.supervisor.running();
             collect_met_friends(&mut self.friend_offers, &watch.supervisor.status);
             if running {
+                if !watch.announced
+                    && watch
+                        .supervisor
+                        .status
+                        .lock()
+                        .is_ok_and(|status| status.watch_ice_connected_or_completed)
+                {
+                    watch.announced = true;
+                    sound::play(sound::Cue::Connected);
+                }
                 survivors.push(watch);
                 continue;
             }
@@ -1622,6 +1644,7 @@ impl Orange {
                     cascade,
                     retry_budget: WATCH_RETRY_BUDGET,
                     retried_after_initial_ice_failure: false,
+                    announced: false,
                     supervisor: stream,
                 });
                 if self.host.is_none() && self.screen != Screen::Home {
@@ -1633,10 +1656,9 @@ impl Orange {
                     self.screen = Screen::Watching;
                 }
                 self.clear_error();
-                // The viewer window takes a moment to negotiate and appear, so
-                // this says the code was accepted before there is anything to
-                // look at.
-                sound::play(sound::Cue::Live);
+                // A quiet acknowledgement now; the arrival cue plays when the
+                // media path actually connects.
+                sound::interact(sound::UiCue::Confirm);
             }
             Err(err) => self.show_error(err.to_string()),
         }
@@ -2168,6 +2190,7 @@ mod tests {
             cascade: 0,
             retry_budget: WATCH_RETRY_BUDGET,
             retried_after_initial_ice_failure: false,
+            announced: false,
             supervisor: supervisor::watch_test_child(mode),
         }
     }
@@ -2411,6 +2434,7 @@ mod tests {
                     cascade: 0,
                     retry_budget: WATCH_RETRY_BUDGET,
                     retried_after_initial_ice_failure: false,
+                    announced: false,
                     supervisor: child,
                 });
                 if mode == "all" {
@@ -2849,11 +2873,12 @@ mod tests {
     }
 
     #[test]
-    fn app_icon_is_a_bold_tile_with_a_light_mark_at_every_windows_size() {
-        // The 1.3.1 icon was a dark tile with thin scanlines that faded next to
-        // the taskbar's bright neighbours, and its 1.3.2 replacement was a
-        // bare crescent with no silhouette. This holds the current design to
-        // what fixed both: a filled orange tile with a clear light mark.
+    fn app_icon_is_a_full_size_neon_ring_at_every_windows_size() {
+        // Three icons in a row were rejected: a dark tile whose thin scanlines
+        // faded beside its neighbours, a crescent that read as the letter C,
+        // and the same ring at 72% of the frame, which looked smaller than
+        // Discord and Spotify. The ring now fills the frame like they do,
+        // hollow in the middle, with nothing behind it.
         for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
             let frame = icon_frame(size);
             let size = u32::from(size);
@@ -2863,30 +2888,32 @@ mod tests {
             assert!(
                 [(0, 0), (0, edge), (edge, 0), (edge, edge)]
                     .into_iter()
-                    .all(|(x, y)| frame.get_pixel(x, y).0[3] < 64),
-                "{size}px frame should have rounded, transparent corners"
+                    .all(|(x, y)| frame.get_pixel(x, y).0[3] < 32),
+                "{size}px frame should have no tile behind the ring"
+            );
+            let centre = frame.get_pixel(size / 2, size / 2).0[3];
+            assert!(
+                centre < 160,
+                "{size}px ring should be hollow (alpha {centre})"
             );
 
-            let count = |keep: fn([u8; 4]) -> bool| {
-                frame.pixels().filter(|pixel| keep(pixel.0)).count() as u32
+            // The tube crosses the horizontal midline near both edges.
+            let middle = size / 2;
+            let lit = |x: u32| {
+                let [red, green, blue, alpha] = frame.get_pixel(x, middle).0;
+                alpha >= 200 && red >= 220 && red > green && green > blue
             };
-            let orange = count(|[red, green, blue, alpha]| {
-                alpha >= 224 && red >= 200 && green >= 50 && red > green && green > blue
-            });
-            let light = count(|[red, green, blue, alpha]| {
-                alpha >= 224 && red >= 235 && green >= 210 && blue >= 180
-            });
+            let reach = size * 3 / 20;
             assert!(
-                orange >= size * size / 3,
-                "{size}px tile is too sparse ({orange} orange pixels)"
+                (0..reach).any(lit),
+                "{size}px ring does not reach the left edge"
             );
             assert!(
-                light >= size * size / 10,
-                "{size}px mark is too faint ({light} light pixels)"
+                (size - reach..size).any(lit),
+                "{size}px ring does not reach the right edge"
             );
         }
     }
-
     #[test]
     fn login_poll_preserves_session_success_across_child_exit_races() {
         let mut loads = 0;

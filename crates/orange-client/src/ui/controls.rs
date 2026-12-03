@@ -376,7 +376,7 @@ pub(crate) fn settings_group(rows: Vec<gpui::AnyElement>) -> gpui::Div {
         }))
 }
 
-/// A group's label: the accent scanline, the name, and an optional readout
+/// A group's label: the brand ring, the name, and an optional readout
 /// at the far edge in the machine voice.
 pub(crate) fn settings_label(title: &'static str, readout: Option<&'static str>) -> gpui::Div {
     div()
@@ -384,7 +384,7 @@ pub(crate) fn settings_label(title: &'static str, readout: Option<&'static str>)
         .items_center()
         .gap_2()
         .px_1()
-        .child(accent_rule(10.0))
+        .child(ring_mark(8.0))
         .child(micro(title, MUTED))
         .child(div().flex_1())
         .children(readout.map(|text| micro(text, FAINT)))
@@ -467,7 +467,7 @@ pub(crate) fn segmented(
             // without spending a whole orange fill on a setting.
             div()
                 .absolute()
-                .bottom(px(3.0))
+                .bottom(px(4.0))
                 .left_0()
                 .right_0()
                 .flex()
@@ -491,7 +491,7 @@ pub(crate) fn segmented(
 
     div()
         .flex_shrink_0()
-        .h(px(36.0))
+        .h(px(40.0))
         .p(px(3.0))
         .rounded_md()
         .bg(rgb(WELL))
@@ -521,6 +521,9 @@ pub(crate) fn segment(
         .items_center()
         .justify_center()
         .h_full()
+        // Lifts the label off the indicator's accent bar at the bottom of the
+        // segment; centred, the two nearly touched.
+        .pb(px(6.0))
         .rounded(px(5.0))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -537,17 +540,31 @@ pub(crate) fn segment(
 /// An on/off switch. The knob slides and the orange fill fades in under it
 /// when `just_flipped` says the user just changed it; otherwise it is drawn at
 /// rest, so opening Settings never replays an old flip.
+///
+/// No border: the track used to be a dark well with an outline, and the fill
+/// sat inside the outline, so a ring of the dark well showed between the two
+/// at the curved ends. The off track is now a lighter surface of its own and
+/// the fill covers exactly the same shape.
 pub(crate) fn switch(id: &'static str, on: bool, just_flipped: bool) -> gpui::Stateful<gpui::Div> {
-    const WIDTH: f32 = 38.0;
+    const WIDTH: f32 = 40.0;
+    const HEIGHT: f32 = 22.0;
     const KNOB: f32 = 16.0;
-    const INSET: f32 = 2.0;
-    let travel = WIDTH - KNOB - 2.0 * INSET - 2.0;
+    let inset = (HEIGHT - KNOB) / 2.0;
+    let travel = WIDTH - KNOB - 2.0 * inset;
     let rest = |on: bool| if on { 1.0 } else { 0.0 };
 
-    let fill = div().absolute().inset_0().rounded_full().bg(rgb(ORANGE));
+    let fill = div()
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .bg(gpui::linear_gradient(
+            90.0,
+            gpui::linear_color_stop(rgb(ORANGE_HOT), 0.0),
+            gpui::linear_color_stop(rgb(ORANGE), 1.0),
+        ));
     let knob = div()
         .absolute()
-        .top(px(INSET))
+        .top(px(inset))
         .size(px(KNOB))
         .rounded_full()
         .bg(rgb(TEXT))
@@ -567,14 +584,14 @@ pub(crate) fn switch(id: &'static str, on: bool, just_flipped: bool) -> gpui::St
             knob.with_animation(
                 SharedString::from(format!("{id}-knob-{on}")),
                 animation(),
-                move |knob, delta| knob.left(px(INSET + travel * position(delta))),
+                move |knob, delta| knob.left(px(inset + travel * position(delta))),
             )
             .into_any_element(),
         )
     } else {
         (
             fill.opacity(rest(on)).into_any_element(),
-            knob.left(px(INSET + travel * rest(on))).into_any_element(),
+            knob.left(px(inset + travel * rest(on))).into_any_element(),
         )
     };
 
@@ -583,14 +600,12 @@ pub(crate) fn switch(id: &'static str, on: bool, just_flipped: bool) -> gpui::St
         .relative()
         .flex_shrink_0()
         .w(px(WIDTH))
-        .h(px(KNOB + 2.0 * INSET + 2.0))
+        .h(px(HEIGHT))
         .rounded_full()
-        .bg(rgb(WELL))
-        .border_1()
-        .border_color(rgb(if on { ORANGE_HOT } else { BORDER_HOVER }))
+        .bg(rgb(BORDER_HOVER))
         .cursor_pointer()
-        .hover(|style| style.border_color(rgb(ORANGE)))
-        .focus_ring(|style| style.border_color(rgb(TEXT)))
+        .hover(|style| style.bg(rgb(0x45454c)))
+        .focus_ring(|style| style.bg(rgb(MUTED)))
         .child(fill)
         .child(knob)
 }
@@ -740,36 +755,49 @@ pub(crate) fn dot(color: u32) -> gpui::Div {
 /// Paint inside the scroll viewport after layout, so the fades reflect the
 /// current clipped rows even on the first frame and leave input to the list.
 pub(crate) fn scroll_edge_fades(scroll: &gpui::ScrollHandle) -> impl IntoElement {
+    // Eased rather than linear, in bands, because GPUI gradients take two
+    // stops. A 20 px linear fade at 88% was invisible in practice: when the
+    // next row starts exactly at the viewport edge it landed on the gap
+    // between cards and darkened nothing.
+    const BANDS: [(f32, f32, f32); 3] = [(0.0, 0.97, 0.72), (0.32, 0.72, 0.30), (0.66, 0.30, 0.0)];
     let scroll = scroll.clone();
     gpui::canvas(
         |_, _, _| (),
         move |_, _, window, _| {
             let bounds = scroll.bounds();
-            let height = px(20.0).min(bounds.size.height / 2.0);
+            let height = px(46.0).min(bounds.size.height / 3.0);
             if height <= px(0.0) {
                 return;
             }
             let travelled = -scroll.offset().y;
             let base: gpui::Hsla = rgb(BG).into();
-            for (clipped, y, angle) in [
-                (travelled, bounds.top(), 180.0),
-                (
-                    scroll.max_offset().height - travelled,
-                    bounds.bottom() - height,
-                    0.0,
-                ),
-            ] {
-                if clipped > px(0.5) {
-                    let edge = gpui::Bounds {
-                        origin: gpui::point(bounds.left(), y),
-                        size: gpui::size(bounds.size.width, height),
+            let hidden_above = travelled;
+            let hidden_below = scroll.max_offset().height - travelled;
+            for (hidden, at_top) in [(hidden_above, true), (hidden_below, false)] {
+                if hidden <= px(0.5) {
+                    continue;
+                }
+                // Grow in over the first few pixels of scrolling instead of
+                // popping on at full strength.
+                let presence = (f32::from(hidden) / 24.0).min(1.0);
+                for (index, &(start, from, to)) in BANDS.iter().enumerate() {
+                    let end = BANDS.get(index + 1).map_or(1.0, |band| band.0);
+                    let band_height = height * (end - start);
+                    let offset = height * start;
+                    let y = if at_top {
+                        bounds.top() + offset
+                    } else {
+                        bounds.bottom() - offset - band_height
                     };
                     window.paint_quad(gpui::fill(
-                        edge,
+                        gpui::Bounds {
+                            origin: gpui::point(bounds.left(), y),
+                            size: gpui::size(bounds.size.width, band_height),
+                        },
                         gpui::linear_gradient(
-                            angle,
-                            gpui::linear_color_stop(base.opacity(0.88), 0.0),
-                            gpui::linear_color_stop(base.opacity(0.0), 1.0),
+                            if at_top { 180.0 } else { 0.0 },
+                            gpui::linear_color_stop(base.opacity(from * presence), 0.0),
+                            gpui::linear_color_stop(base.opacity(to * presence), 1.0),
                         ),
                     ));
                 }
@@ -779,7 +807,6 @@ pub(crate) fn scroll_edge_fades(scroll: &gpui::ScrollHandle) -> impl IntoElement
     .absolute()
     .size_full()
 }
-
 /// A dot that breathes, for "this is live right now".
 pub(crate) fn live_dot(moving: bool) -> impl IntoElement {
     match live_dot_animation(moving) {

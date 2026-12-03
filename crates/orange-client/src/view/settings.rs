@@ -178,10 +178,14 @@ impl Orange {
                     quality.label,
                     index == selected,
                 )
-                .on_activate(cx, None, move |this, _, _, cx| {
-                    this.choose_quality(index);
-                    cx.notify();
-                })
+                .on_activate(
+                    cx,
+                    (index != selected).then_some(UiCue::Select),
+                    move |this, _, _, cx| {
+                        this.choose_quality(index);
+                        cx.notify();
+                    },
+                )
                 .into_any_element()
             })
             .collect();
@@ -208,10 +212,14 @@ impl Orange {
                     format!("{} FPS", rate.label),
                     index == selected,
                 )
-                .on_activate(cx, None, move |this, _, _, cx| {
-                    this.choose_frame_rate(index);
-                    cx.notify();
-                })
+                .on_activate(
+                    cx,
+                    (index != selected).then_some(UiCue::Select),
+                    move |this, _, _, cx| {
+                        this.choose_frame_rate(index);
+                        cx.notify();
+                    },
+                )
                 .into_any_element()
             })
             .collect();
@@ -246,14 +254,18 @@ impl Orange {
                     locale.label(),
                     index == selected,
                 )
-                .on_activate(cx, None, move |this, _, _, cx| {
-                    if this.locale != locale {
-                        this.note_choice(LANGUAGE, selected);
-                        this.locale = locale;
-                        this.save_preferences();
-                    }
-                    cx.notify();
-                })
+                .on_activate(
+                    cx,
+                    (index != selected).then_some(UiCue::Select),
+                    move |this, _, _, cx| {
+                        if this.locale != locale {
+                            this.note_choice(LANGUAGE, selected);
+                            this.locale = locale;
+                            this.save_preferences();
+                        }
+                        cx.notify();
+                    },
+                )
                 .into_any_element()
             })
             .collect();
@@ -281,15 +293,11 @@ impl Orange {
         let on = self.audio_haptics;
         let toggle = switch("interface-sounds", on, self.choice_origin(SOUNDS).is_some())
             // Turning sounds on answers with one, so you hear what you chose.
-            .on_activate(
-                cx,
-                (!on).then_some(UiCue::Confirm),
-                move |this, _, _, cx| {
-                    this.note_choice(SOUNDS, usize::from(on));
-                    this.set_audio_haptics(!on);
-                    cx.notify();
-                },
-            );
+            .on_activate(cx, UiCue::Select, move |this, _, _, cx| {
+                this.note_choice(SOUNDS, usize::from(on));
+                this.set_audio_haptics(!on);
+                cx.notify();
+            });
         settings_item(
             copy.settings.audio_haptics,
             copy.settings.audio_haptics_detail,
@@ -603,7 +611,7 @@ impl Orange {
         };
         let copy_report = row_action("copy-troubleshoot", copy.settings.copy_report).on_activate(
             cx,
-            UiCue::Confirm,
+            UiCue::Copied,
             |this, _, _, cx| {
                 this.copy_troubleshoot_report(cx);
                 cx.notify();

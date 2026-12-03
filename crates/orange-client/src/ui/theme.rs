@@ -262,8 +262,25 @@ pub(crate) fn wordmark(size: f32) -> gpui::Div {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-pub(crate) fn accent_rule(width: f32) -> gpui::Div {
-    div().w(px(width)).h(px(2.0)).bg(rgb(ORANGE))
+/// The brand ring in miniature, for marking a heading: the same neon ring as
+/// the app icon, with a faint outer ring standing in for its glow.
+pub(crate) fn ring_mark(size: f32) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(size + 4.0))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(ORANGE_DIM))
+        .child(
+            div()
+                .size(px(size))
+                .rounded_full()
+                .border(px((size * 0.22).max(1.5)))
+                .border_color(rgb(ORANGE)),
+        )
 }
 
 /// Fade content in as it settles. Keyed per screen so navigation reads as a

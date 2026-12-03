@@ -1,4 +1,4 @@
-//! The mark: the scanline eclipse crescent, and the states it can be in.
+//! The mark: the neon orange ring, and the states it can be in.
 //!
 //! ## Why this is a still image and not an animated one
 //!
@@ -127,7 +127,7 @@ fn mark() -> Option<std::sync::Arc<gpui::RenderImage>> {
     .clone()
 }
 
-/// The halo, as a stack of translucent discs.
+/// The halo, as a stack of translucent rings.
 ///
 /// Not a box shadow. GPUI has one, it blurs on the GPU, and it is the single
 /// most expensive thing this app can draw: one shadow at a 40px blur radius
@@ -135,9 +135,15 @@ fn mark() -> Option<std::sync::Arc<gpui::RenderImage>> {
 /// Six overlapping quads cost nothing measurable and, at these opacities,
 /// stack into a falloff that is indistinguishable from a blur at arm's length.
 ///
-/// Largest and dimmest first, so the accumulated alpha rises toward the middle.
+/// Rings rather than discs since the mark became a neon ring: discs filled
+/// its hollow middle with light and turned it into a glowing coin. Rings of
+/// growing width centred on the tube spill light both outward and inward the
+/// way a lit tube does.
 fn aura(state: LogoState, px_size: f32, epoch: u64, moving: bool) -> gpui::AnyElement {
     const STEPS: usize = 6;
+    /// The tube's centre line, as a fraction of the mark's box: matches the
+    /// artwork in `assets/logo.png`.
+    const TUBE: f32 = 0.79;
     let Aura {
         strength,
         period,
@@ -151,21 +157,22 @@ fn aura(state: LogoState, px_size: f32, epoch: u64, moving: bool) -> gpui::AnyEl
         .items_center()
         .justify_center();
     for step in 0..STEPS {
-        // 1.0 at the core, `spread` at the outermost ring.
+        // The widest, faintest ring first.
         let t = step as f32 / (STEPS - 1) as f32;
-        let diameter = px_size * (0.52 + (spread - 0.52) * (1.0 - t));
+        let width = px_size * (0.12 + (spread - 1.0) * 0.9 * (1.0 - t));
+        let diameter = px_size * TUBE + width;
         stack = stack.child(
             div()
                 .absolute()
                 .w(px(diameter))
                 .h(px(diameter))
                 .rounded_full()
-                .bg(rgb(ORANGE))
+                .border(px(width))
+                .border_color(rgb(ORANGE))
                 // Each ring is faint; six of them overlapping are not.
-                .opacity(0.05 + 0.03 * (1.0 - t)),
+                .opacity(0.05 + 0.04 * t),
         );
     }
-
     if moving {
         stack
             .with_animation(

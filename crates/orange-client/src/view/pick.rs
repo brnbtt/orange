@@ -3,6 +3,7 @@
 
 use super::{settings::QUALITY, ActivateControl};
 use crate::{
+    sound::UiCue,
     supervisor::{WindowTarget, QUALITIES},
     ui::*,
     Orange, Screen,
@@ -152,10 +153,14 @@ impl Orange {
                                         q.label,
                                         index == selected,
                                     )
-                                    .on_activate(cx, None, move |this, _, _, cx| {
-                                        this.choose_quality(index);
-                                        cx.notify();
-                                    })
+                                    .on_activate(
+                                        cx,
+                                        (index != selected).then_some(UiCue::Select),
+                                        move |this, _, _, cx| {
+                                            this.choose_quality(index);
+                                            cx.notify();
+                                        },
+                                    )
                                     .into_any_element()
                                 })
                                 .collect(),
