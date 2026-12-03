@@ -252,6 +252,24 @@ pub(crate) fn set_interface_sounds(enabled: bool) {
     INTERFACE_SOUNDS.store(enabled, Ordering::Relaxed);
 }
 
+/// Render every cue ahead of time, on a thread of its own.
+///
+/// The cues are synthesized on first use, and `play` and `interact` are
+/// called from the window's thread. Left lazy, the first stream cue of a
+/// session spent the whole stream table's synthesis - about 13 ms in a release
+/// build, most of a frame - inside an update, a hitch at exactly the moment
+/// something happened. A cue requested before this finishes waits for it
+/// rather than rendering twice.
+pub(crate) fn prepare() {
+    let _ = std::thread::Builder::new()
+        .name("orange-sound-prepare".into())
+        .spawn(|| {
+            // Asking for one cue renders its whole table.
+            Cue::Live.wave();
+            UiCue::Open.wave();
+        });
+}
+
 /// Answer a deliberate action, unless a stream cue is still being heard: a
 /// friend going live matters more than the click that happened alongside it.
 pub(crate) fn interact(cue: UiCue) {

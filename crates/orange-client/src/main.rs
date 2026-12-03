@@ -924,6 +924,7 @@ impl Orange {
         };
         let locale = preferences.locale.unwrap_or_else(i18n::Locale::detect);
         sound::set_interface_sounds(preferences.audio_haptics);
+        sound::prepare();
         let copy = locale.catalog();
         let startup_error = match (session_error, preference_error) {
             (Some(session_error), Some(preference_error)) => Some(i18n::fill2(
