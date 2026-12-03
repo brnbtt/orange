@@ -10,16 +10,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 /// Retry and legacy fallback delay. Revision-bearing replies renew immediately.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(15);
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(35);
-const RESPONSE_MAX_BYTES: u64 = 256 * 1024;
+const RESPONSE_MAX_BYTES: usize = 256 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const USER_AGENT: &str = concat!("orange/", env!("CARGO_PKG_VERSION"));
 
-/// Mirrors the relay's presence encoding. Kept as its own type rather than
-/// shared with `orange-signal` because the client has no dependency on that
-/// crate and gaining one would drag tokio into a process with no async runtime.
+/// Mirrors the relay's presence encoding without a dependency on the signal crate.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub(crate) enum Presence {
@@ -52,6 +54,7 @@ pub(crate) struct Snapshot {
 
 pub(crate) struct PresenceJob<T = Snapshot> {
     cancel: Arc<AtomicBool>,
+    cancel_poll: Option<oneshot::Sender<()>>,
     cancelled_at: Option<Instant>,
     receiver: mpsc::Receiver<Result<T, PresenceError>>,
     worker: Option<JoinHandle<()>>,
@@ -73,6 +76,9 @@ impl<T> PresenceJob<T> {
     pub(crate) fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.cancelled_at.get_or_insert_with(Instant::now);
+        if let Some(stop) = self.cancel_poll.take() {
+            let _ = stop.send(());
+        }
     }
 
     pub(crate) fn take_result(&self) -> Option<Result<T, PresenceError>> {
@@ -112,28 +118,90 @@ pub(crate) fn presence_url(server: &str) -> Option<String> {
     Some(format!("{scheme}://{origin}/presence"))
 }
 
-/// Lazily built on the worker, then shared across polls without keeping an
-/// idle polling thread. The mutex only protects construction, not HTTP I/O.
+/// Each pool is built lazily on its worker. Friend REST keeps its blocking
+/// client; only the read-only presence request can be interrupted in flight.
 #[derive(Clone, Default)]
-pub(crate) struct PresenceClient(Arc<Mutex<Option<reqwest::blocking::Client>>>);
+pub(crate) struct PresenceClient {
+    rest: Arc<Mutex<Option<reqwest::blocking::Client>>>,
+    polls: Arc<Mutex<Option<PollHttp>>>,
+}
+
+struct PollHttp {
+    runtime: tokio::runtime::Runtime,
+    client: reqwest::Client,
+}
+
+impl PollHttp {
+    fn new() -> anyhow::Result<Self> {
+        // Keep driving the HTTP connection after the request future is dropped,
+        // even on signout when no next poll will run. Dropping the owner joins
+        // this runtime; the HTTP driver is never detached.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("orange-presence-http")
+            .enable_all()
+            .build()?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .build()?;
+        Ok(Self { runtime, client })
+    }
+}
 
 impl PresenceClient {
     fn client(&self) -> Result<reqwest::blocking::Client, PresenceError> {
         let mut client = self
-            .0
+            .rest
             .lock()
             .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
         if client.is_none() {
             *client = Some(
                 reqwest::blocking::Client::builder()
-                    .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(30))
-                    .user_agent(concat!("orange/", env!("CARGO_PKG_VERSION")))
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .timeout(REQUEST_TIMEOUT)
+                    .user_agent(USER_AGENT)
                     .build()
                     .map_err(|error| PresenceError::Unreachable(error.to_string()))?,
             );
         }
         Ok(client.as_ref().expect("client was initialized").clone())
+    }
+
+    fn poll(
+        &self,
+        url: &str,
+        token: &str,
+        ids: &[String],
+        since: Option<&str>,
+        mut cancelled: oneshot::Receiver<()>,
+    ) -> Result<Option<Snapshot>, PresenceError> {
+        // A retiring job and its replacement can both own worker handles.
+        // Only one of them may drive a presence request at a time.
+        let mut http = self
+            .polls
+            .lock()
+            .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
+        if !matches!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ) {
+            return Ok(None);
+        }
+        if http.is_none() {
+            *http = Some(
+                PollHttp::new().map_err(|error| PresenceError::Unreachable(error.to_string()))?,
+            );
+        }
+        let http = http.as_ref().expect("presence HTTP was initialized");
+        http.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => Ok(None),
+                result = fetch(&http.client, url, token, ids, since) => result.map(Some),
+            }
+        })
     }
 }
 
@@ -151,16 +219,26 @@ pub(crate) fn start(
     }
     let ids: Vec<String> = friends.iter().map(|friend| friend.id.clone()).collect();
     let since = since.map(str::to_owned);
-    *job = Some(start_job(client, move |client| {
-        fetch(&client, &url, &token, &ids, since.as_deref())
+    let (cancel, cancelled) = oneshot::channel();
+    *job = Some(spawn_job(Some(cancel), move || {
+        client
+            .poll(&url, &token, &ids, since.as_deref(), cancelled)
+            .transpose()
     }));
 }
 
-/// Friend snapshots and mutations use the same cancellable HTTP worker as
-/// presence, including the consumer-side check for results queued at signout.
+/// Friend snapshots and mutations run to completion once sent. Cancellation
+/// only suppresses publication of their result on an account change.
 pub(crate) fn start_job<T: Send + 'static>(
     client: PresenceClient,
     request: impl FnOnce(reqwest::blocking::Client) -> Result<T, PresenceError> + Send + 'static,
+) -> PresenceJob<T> {
+    spawn_job(None, move || Some(client.client().and_then(request)))
+}
+
+fn spawn_job<T: Send + 'static>(
+    cancel_poll: Option<oneshot::Sender<()>>,
+    request: impl FnOnce() -> Option<Result<T, PresenceError>> + Send + 'static,
 ) -> PresenceJob<T> {
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
@@ -169,7 +247,9 @@ pub(crate) fn start_job<T: Send + 'static>(
         if worker_cancel.load(Ordering::Acquire) {
             return;
         }
-        let result = client.client().and_then(request);
+        let Some(result) = request() else {
+            return;
+        };
         if worker_cancel.load(Ordering::Acquire) {
             return;
         }
@@ -177,6 +257,7 @@ pub(crate) fn start_job<T: Send + 'static>(
     });
     PresenceJob {
         cancel,
+        cancel_poll,
         cancelled_at: None,
         receiver,
         worker: Some(worker),
@@ -206,36 +287,49 @@ impl std::fmt::Display for PresenceError {
     }
 }
 
-fn fetch(
-    client: &reqwest::blocking::Client,
+async fn fetch(
+    client: &reqwest::Client,
     url: &str,
     token: &str,
     ids: &[String],
     since: Option<&str>,
 ) -> Result<Snapshot, PresenceError> {
-    let send = || -> anyhow::Result<reqwest::blocking::Response> {
-        let mut request = client
-            .get(url)
-            .query(&[("ids", ids.join(","))])
-            .query(&[("wait", "20"), ("watching", "true")]);
-        if let Some(since) = since.filter(|revision| !revision.is_empty()) {
-            request = request.query(&[("since", since)]);
-        }
-        Ok(request.bearer_auth(token).send()?)
-    };
-    let response = send().map_err(|error| PresenceError::Unreachable(error.to_string()))?;
+    let mut request = client
+        .get(url)
+        .query(&[("ids", ids.join(","))])
+        .query(&[("wait", "20"), ("watching", "true")]);
+    if let Some(since) = since.filter(|revision| !revision.is_empty()) {
+        request = request.query(&[("since", since)]);
+    }
+    let response = request
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
 
     // Checked before `error_for_status`, which flattens every HTTP failure into
     // one message and loses the only distinction the user can act on.
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(PresenceError::SignedOut);
     }
-    let response = response
+    let mut response = response
         .error_for_status()
         .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
 
-    serde_json::from_reader(std::io::Read::take(response, RESPONSE_MAX_BYTES))
-        .map_err(|error| PresenceError::Unreachable(error.to_string()))
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| PresenceError::Unreachable(error.to_string()))?
+    {
+        if chunk.len() > RESPONSE_MAX_BYTES - body.len() {
+            return Err(PresenceError::Unreachable(
+                "presence response is too large".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|error| PresenceError::Unreachable(error.to_string()))
 }
 
 #[cfg(test)]
@@ -322,6 +416,87 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_long_poll_closes_a_held_response_before_the_relay_replies() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        // A signed-in client used to wait for the full blocking request during
+        // tray Quit. The relay sends only a partial body and waits for EOF;
+        // dropping the poll must close the socket while the client is still live.
+        let timeout = Duration::from_secs(3);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/presence", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (held_tx, held_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let relay =
+                scope.spawn(move || {
+                    let deadline = Instant::now() + timeout;
+                    let stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "poll never connected");
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("accept: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(timeout)).unwrap();
+                    stream.set_write_timeout(Some(timeout)).unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    assert!(line.starts_with("GET /presence?ids=42&wait=20&watching=true "));
+                    while line != "\r\n" {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                    }
+                    stream.get_mut().write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: keep-alive\r\n\r\n{",
+                ).unwrap();
+                    held_tx.send(()).unwrap();
+                    // Either a FIN or a reset is fine: no response can still arrive.
+                    match stream.read(&mut [0]) {
+                        Ok(0) => true,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                            ) =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+            let client = PresenceClient::default();
+            let mut job = None;
+            start(
+                &mut job,
+                client.clone(),
+                url,
+                "secret".into(),
+                &[Friend {
+                    id: "42".into(),
+                    name: "Friend".into(),
+                    avatar_url: None,
+                }],
+                None,
+            );
+            held_rx.recv_timeout(timeout).unwrap();
+            drop(job);
+            assert!(
+                relay.join().unwrap(),
+                "relay had to time out before the poll stopped"
+            );
+            drop(client);
+        });
+    }
+
+    #[test]
     fn the_presence_scheduler_retains_a_cancelled_worker_until_it_is_reaped() {
         let cancel = Arc::new(AtomicBool::new(false));
         let (release_tx, release_rx) = mpsc::channel();
@@ -335,6 +510,7 @@ mod tests {
         });
         let mut job = Some(PresenceJob {
             cancel: Arc::clone(&cancel),
+            cancel_poll: None,
             cancelled_at: None,
             receiver,
             worker: Some(worker),
@@ -366,22 +542,22 @@ mod tests {
         let server = crate::background::tests::HttpServer::new(vec![
             (401, Vec::new()),
             (503, Vec::new()),
-            (200, vec![b'x'; RESPONSE_MAX_BYTES as usize + 1]),
+            (200, vec![b'x'; RESPONSE_MAX_BYTES + 1]),
         ]);
         let client = PresenceClient::default();
-        let http = client.client().unwrap();
+        let url = server.url("/presence");
+        let request = || {
+            let (_cancel, cancelled) = oneshot::channel();
+            client.poll(&url, "secret", &[], None, cancelled)
+        };
+        assert_eq!(request(), Err(PresenceError::SignedOut));
+        assert!(matches!(request(), Err(PresenceError::Unreachable(_))));
         assert_eq!(
-            fetch(&http, &server.url("/presence"), "secret", &[], None),
-            Err(PresenceError::SignedOut)
+            request(),
+            Err(PresenceError::Unreachable(
+                "presence response is too large".into()
+            ))
         );
-        assert!(matches!(
-            fetch(&http, &server.url("/presence"), "secret", &[], None),
-            Err(PresenceError::Unreachable(_))
-        ));
-        assert!(matches!(
-            fetch(&http, &server.url("/presence"), "secret", &[], None),
-            Err(PresenceError::Unreachable(_))
-        ));
         assert_eq!(server.finish().len(), 3);
     }
 
