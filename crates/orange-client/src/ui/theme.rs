@@ -163,6 +163,8 @@ pub(crate) mod motion {
     /// under a segmented choice. Longer than `ENTER` because the eye follows
     /// the travel rather than just noticing the arrival.
     pub const SLIDE: Duration = Duration::from_millis(280);
+    /// A whole screen arriving. The longest entrance, because the most moves.
+    pub const SCREEN: Duration = Duration::from_millis(340);
     /// How much longer each successive item in a group takes. Same start,
     /// staggered finish, because GPUI has no delay primitive.
     pub const STAGGER: Duration = Duration::from_millis(60);
@@ -234,6 +236,34 @@ where
     )
 }
 
+/// Fade an element in while it slides `from_x` pixels sideways into place.
+///
+/// Screens use it to say which way you went: forward slides in from the
+/// right, back from the left. Like `rise`, the offset is a relative position,
+/// so it moves the painted box without reflowing anything around it.
+pub(crate) fn slide_in<E>(
+    id: impl Into<SharedString>,
+    duration: Duration,
+    from_x: f32,
+    element: E,
+) -> gpui::AnimationElement<E>
+where
+    E: IntoElement + Styled + 'static,
+{
+    element.with_animation(
+        id.into(),
+        Animation::new(duration).with_easing(gpui::ease_out_quint()),
+        move |element, delta| element.opacity(delta).left(px(from_x * (1.0 - delta))),
+    )
+}
+
+/// The first `count` items of a list arrive one after another, each a
+/// little later than the last; the rest arrive with the last of them, so a
+/// long list does not take seconds to finish appearing.
+pub(crate) fn stagger(index: usize) -> Duration {
+    motion::ENTER + motion::STAGGER * index.min(6) as u32
+}
+
 pub(crate) fn label(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     div().text_color(rgb(color)).child(text.into())
 }
@@ -283,12 +313,18 @@ pub(crate) fn ring_mark(size: f32) -> gpui::Div {
         )
 }
 
-/// Fade content in as it settles. Keyed per screen so navigation reads as a
-/// transition rather than an instant swap.
-pub(crate) fn fade_in(id: impl Into<SharedString>, element: gpui::AnyElement) -> impl IntoElement {
-    rise(
+/// Bring a whole screen in. Forward moves slide in from the right and back
+/// moves from the left, so the direction of travel is felt, not just seen in
+/// the breadcrumb. Keyed per screen so each arrival replays.
+pub(crate) fn fade_in(
+    id: impl Into<SharedString>,
+    back: bool,
+    element: gpui::AnyElement,
+) -> impl IntoElement {
+    slide_in(
         id,
-        motion::ENTER,
+        motion::SCREEN,
+        if back { -18.0 } else { 18.0 },
         div()
             .flex()
             .flex_col()

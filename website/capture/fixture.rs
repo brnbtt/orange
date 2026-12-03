@@ -119,6 +119,7 @@ fn state() -> Orange {
         friends_scroll: gpui::ScrollHandle::new(),
         update_collapsed: false,
         choice_motion: None,
+        entered: (Screen::Home, false),
         copied_at: None,
         copied_code: None,
         own_codes: Vec::new(),

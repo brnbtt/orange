@@ -252,6 +252,9 @@ struct Orange {
     /// came from and when. Only that control animates, and only just after the
     /// change, so opening a screen never replays an old selection.
     choice_motion: Option<(&'static str, usize, Instant)>,
+    /// The screen last drawn, and whether reaching it was a move back, so a
+    /// new screen can slide in from the side it was reached from.
+    entered: (Screen, bool),
     /// Drives the transient "Copied" confirmation on the share code.
     copied_at: Option<Instant>,
     copied_code: Option<String>,
@@ -988,6 +991,7 @@ impl Orange {
             friends_scroll: gpui::ScrollHandle::new(),
             update_collapsed: false,
             choice_motion: None,
+            entered: (Screen::Home, false),
             copied_at: None,
             copied_code: None,
             own_codes: preferences.own_codes,
@@ -1987,6 +1991,7 @@ mod tests {
             friends_scroll: gpui::ScrollHandle::new(),
             update_collapsed: false,
             choice_motion: None,
+            entered: (Screen::Home, false),
             copied_at: None,
             copied_code: None,
             own_codes: Vec::new(),

@@ -11,6 +11,8 @@ use crate::{sound::UiCue, ui::*, update, NoticeKind, Orange};
 use gpui::{div, point, prelude::*, px, rgb, BoxShadow, Context, FontWeight, Hsla, Window};
 
 const TOAST_RADIUS: f32 = 6.0;
+/// How long a notice takes to leave before its expiry.
+const NOTICE_EXIT: std::time::Duration = std::time::Duration::from_millis(420);
 
 fn toast_shadow(tint: u32) -> Vec<BoxShadow> {
     let color: Hsla = rgb(tint).into();
@@ -72,11 +74,23 @@ impl Orange {
         };
         let elapsed =
             dither::entry_elapsed("notice-entry", Some(notice.expires_at), animate, window, cx);
-        let opacity =
+        let entering =
             gpui::ease_out_quint()((elapsed.as_secs_f32() / motion::ENTER.as_secs_f32()).min(1.0));
+        // The last moments fade and lift the toast away instead of it
+        // vanishing on the tick that expires it.
+        let remaining = notice
+            .expires_at
+            .saturating_duration_since(std::time::Instant::now());
+        let leaving = (remaining.as_secs_f32() / NOTICE_EXIT.as_secs_f32()).min(1.0);
+        if animate && leaving < 1.0 {
+            window.request_animation_frame();
+        }
+        let leaving = if animate { leaving } else { 1.0 };
+        let opacity = entering * leaving;
         Some(
             div()
                 .relative()
+                .top(px(-6.0 * (1.0 - leaving)))
                 .flex()
                 .items_start()
                 .justify_between()

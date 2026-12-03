@@ -58,7 +58,9 @@ impl Orange {
                             } else {
                                 dot(MUTED).into_any_element()
                             })
-                            .child(
+                            .child(appear(
+                                SharedString::from(format!("stream-state-{}", code.is_some())),
+                                motion::QUICK,
                                 label(
                                     if code.is_some() {
                                         copy.stream.streaming
@@ -68,7 +70,7 @@ impl Orange {
                                     TEXT,
                                 )
                                 .font_weight(FontWeight::SEMIBOLD),
-                            ),
+                            )),
                     )
                     .child(micro(&stream_details, MUTED)),
             )
@@ -204,12 +206,18 @@ impl Orange {
                         viewers
                             .into_iter()
                             .map(|name| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(dot(ORANGE))
-                                    .child(label(name, TEXT).text_xs())
+                                // Each arrival slides in beside the list rather than popping.
+                                slide_in(
+                                    SharedString::from(format!("viewer-in-{name}")),
+                                    motion::ENTER,
+                                    -10.0,
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(dot(ORANGE))
+                                        .child(label(name, TEXT).text_xs()),
+                                )
                             })
                             .collect::<Vec<_>>(),
                     ),

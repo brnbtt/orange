@@ -9,11 +9,29 @@ use crate::{
 };
 
 use gpui::{
-    anchored, deferred, div, prelude::*, px, rgb, AnchoredPositionMode, ClickEvent, Context,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
+    anchored, deferred, div, prelude::*, px, rgb, AnchoredPositionMode, Animation, AnimationExt,
+    ClickEvent, Context, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
 };
 
+/// Choice key for `Orange::choice_motion`: which friends tab was left.
+const FRIEND_TABS: &str = "friend-tabs";
+
 impl Orange {
+    /// The Friends or Requests pane, sliding in from its tab's side when the
+    /// tab just changed. Arriving on Home already slides the whole screen, so
+    /// the pane only moves for a tab switch.
+    fn pane(
+        &self,
+        key: &'static str,
+        from_x: f32,
+        element: impl IntoElement + Styled + 'static,
+    ) -> gpui::AnyElement {
+        if self.choice_origin(FRIEND_TABS).is_some() {
+            slide_in(key, motion::ENTER, from_x, element).into_any_element()
+        } else {
+            element.into_any_element()
+        }
+    }
     pub(super) fn render_signed_out(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let copy = self.copy();
         let animate = self.animate;
@@ -99,7 +117,7 @@ impl Orange {
     ///
     /// Lives outside `render_home` so the list and its states stay one
     /// description rather than two that drift.
-    fn friend_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn friend_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let friend = &self.friends[index];
         let state = self.presence.get(&friend.id).cloned();
         let polled = self.presence_error.is_none() && !self.presence.is_empty();
@@ -203,7 +221,11 @@ impl Orange {
                                     } else {
                                         dot(status_color).into_any_element()
                                     })
-                                    .child(label(status, status_color).text_xs().flex_shrink_0())
+                                    .child(appear(
+                                        SharedString::from(format!("{}-{status}", friend.id)),
+                                        motion::QUICK,
+                                        label(status, status_color).text_xs().flex_shrink_0(),
+                                    ))
                                     // On the status line rather than a third
                                     // line of its own: muting from the menu
                                     // used to grow this row and push every
@@ -236,6 +258,11 @@ impl Orange {
                             this.join(code.clone());
                             cx.notify();
                         })
+                        .with_animation(
+                            SharedString::from(format!("join-in-{friend_id}")),
+                            Animation::new(motion::ENTER).with_easing(gpui::ease_out_quint()),
+                            |button, delta| button.opacity(delta).left(px(8.0 * (1.0 - delta))),
+                        )
                         .into_any_element(),
                         (None, _) => div().into_any_element(),
                     })
@@ -399,7 +426,11 @@ impl Orange {
                     .position(menu.anchor)
                     .position_mode(AnchoredPositionMode::Window)
                     .snap_to_window_with_margin(px(8.0))
-                    .child(menu_card),
+                    .child(rise(
+                        SharedString::from(format!("friend-menu-in-{}", menu.friend_id)),
+                        motion::QUICK,
+                        menu_card,
+                    )),
             )
             .with_priority(1),
         )
@@ -538,14 +569,27 @@ impl Orange {
                         .child(count.to_string()),
                 )
                 .children(active.then(|| {
+                    // Grows out from the middle when a tab becomes active.
                     div()
                         .absolute()
                         .bottom_0()
                         .left_3()
                         .right_3()
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(rgb(ORANGE))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .h(px(2.0))
+                                .w_full()
+                                .rounded_full()
+                                .bg(rgb(ORANGE))
+                                .with_animation(
+                                    SharedString::from(format!("{id}-underline")),
+                                    Animation::new(motion::SLIDE)
+                                        .with_easing(gpui::ease_out_quint()),
+                                    |line, delta| line.w(gpui::relative(delta)),
+                                ),
+                        )
                 }))
         };
 
@@ -574,6 +618,9 @@ impl Orange {
                             cx,
                             self.requests_open.then_some(UiCue::Select),
                             |this, _, _, cx| {
+                                if this.requests_open {
+                                    this.note_choice(FRIEND_TABS, 1);
+                                }
                                 this.requests_open = false;
                                 this.close_friend_menu();
                                 cx.notify();
@@ -592,6 +639,9 @@ impl Orange {
                             cx,
                             (!self.requests_open).then_some(UiCue::Select),
                             |this, _, _, cx| {
+                                if !this.requests_open {
+                                    this.note_choice(FRIEND_TABS, 0);
+                                }
                                 this.requests_open = true;
                                 this.close_friend_menu();
                                 this.friend_sync.refresh();
@@ -718,9 +768,27 @@ impl Orange {
             })
             .count();
         let rows: Vec<_> = (0..self.friends.len())
-            .map(|index| self.friend_row(index, cx).into_any_element())
+            .map(|index| {
+                // Rows settle in one after another when Home opens; keyed by
+                // friend so a row that is already showing never replays.
+                rise(
+                    SharedString::from(format!("friend-in-{}", self.friends[index].id)),
+                    stagger(index),
+                    self.friend_row(index, cx),
+                )
+                .into_any_element()
+            })
             .collect();
-        let offer = self.render_friend_offer(cx);
+        let offer = self.render_friend_offer(cx).map(|card| {
+            let key = self
+                .next_pending_friend()
+                .map_or("", |friend| friend.id.as_str());
+            rise(
+                SharedString::from(format!("offer-in-{key}")),
+                motion::ENTER,
+                card,
+            )
+        });
 
         div()
             .flex()
@@ -795,26 +863,30 @@ impl Orange {
             }))
             .children(if self.requests_open { None } else { offer })
             .child(if self.requests_open {
-                self.render_requests(cx).into_any_element()
+                self.pane("requests-pane", 16.0, self.render_requests(cx))
             } else if self.friends.is_empty() {
                 // Direct adding is available before either person streams.
                 // Keep this compact so the offer and both code actions fit.
-                div()
-                    .id("empty-friends")
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(corner_brackets(14.0, FRAME))
-                    .child(div().absolute().left(px(0.0)).child(crosshair(9.0, FRAME)))
-                    .child(div().absolute().right(px(0.0)).child(crosshair(9.0, FRAME)))
-                    .children(
-                        (self.next_pending_friend().is_none() && self.friend_sync.error.is_none())
+                self.pane(
+                    "friends-pane",
+                    -16.0,
+                    div()
+                        .id("empty-friends")
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(corner_brackets(14.0, FRAME))
+                        .child(div().absolute().left(px(0.0)).child(crosshair(9.0, FRAME)))
+                        .child(div().absolute().right(px(0.0)).child(crosshair(9.0, FRAME)))
+                        .children(
+                            (self.next_pending_friend().is_none()
+                                && self.friend_sync.error.is_none())
                             .then(|| {
                                 logo(
                                     48.0,
@@ -827,145 +899,154 @@ impl Orange {
                                     self.animate,
                                 )
                             }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(people_mark(14.0, MUTED))
-                            .child(micro(copy.home.no_friends_yet, MUTED)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .items_center()
-                            .max_w(px(300.0))
-                            .child(
-                                label(copy.home.add_friends_above, MUTED)
-                                    .text_xs()
-                                    .text_center(),
-                            )
-                            .child(
-                                label(copy.home.already_have_code, FAINT)
-                                    .text_xs()
-                                    .text_center(),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_shrink_0()
-                            .child(micro(
-                                crate::i18n::fill2(
-                                    copy.home.of_streaming,
-                                    live,
-                                    self.friends.len(),
-                                ),
-                                if live > 0 { SUCCESS } else { MUTED },
-                            ))
-                            .child(div().flex_1().h(px(1.0)).bg(rgb(BORDER)))
-                            .children(watching.then(|| {
-                                div()
-                                    .id("open-watching")
-                                    .cursor_pointer()
-                                    .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
-                                    .child(micro(
-                                        crate::i18n::fill(
-                                            copy.home.open_watchers,
-                                            self.watches.len(),
-                                        ),
-                                        SUCCESS,
-                                    ))
-                                    .on_activate(cx, None, |this, _, _, cx| {
-                                        this.screen = Screen::Watching;
-                                        cx.notify();
-                                    })
-                            })),
-                    )
-                    .children(self.presence_error.clone().map(|error| {
-                        match error {
-                            // The relay answered; it simply does not know this
-                            // session any more. Reporting that as a network fault
-                            // sends people to look at their connection, and the
-                            // raw URL tells them nothing they can act on.
-                            PresenceError::SignedOut => card()
-                                .flex_row()
+                        )
+                        .child(
+                            div()
+                                .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .py_2()
-                                .flex_shrink_0()
-                                .border_color(rgb(ORANGE_DIM))
+                                .gap_1p5()
+                                .child(people_mark(14.0, MUTED))
+                                .child(micro(copy.home.no_friends_yet, MUTED)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(300.0))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .min_w(px(0.0))
-                                        .child(
-                                            label(copy.home.signed_out, TEXT)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_xs(),
-                                        )
-                                        .child(label(copy.home.relay_restarted, FAINT).text_xs()),
+                                    label(copy.home.add_friends_above, MUTED)
+                                        .text_xs()
+                                        .text_center(),
                                 )
-                                .child(ghost("presence-signin", copy.home.sign_in).when(
-                                    self.logging_in.is_none(),
-                                    |button| {
-                                        button.on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
-                                            this.start_login();
+                                .child(
+                                    label(copy.home.already_have_code, FAINT)
+                                        .text_xs()
+                                        .text_center(),
+                                ),
+                        ),
+                )
+            } else {
+                self.pane(
+                    "friends-pane",
+                    -16.0,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(micro(
+                                    crate::i18n::fill2(
+                                        copy.home.of_streaming,
+                                        live,
+                                        self.friends.len(),
+                                    ),
+                                    if live > 0 { SUCCESS } else { MUTED },
+                                ))
+                                .child(div().flex_1().h(px(1.0)).bg(rgb(BORDER)))
+                                .children(watching.then(|| {
+                                    div()
+                                        .id("open-watching")
+                                        .cursor_pointer()
+                                        .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
+                                        .child(micro(
+                                            crate::i18n::fill(
+                                                copy.home.open_watchers,
+                                                self.watches.len(),
+                                            ),
+                                            SUCCESS,
+                                        ))
+                                        .on_activate(cx, None, |this, _, _, cx| {
+                                            this.screen = Screen::Watching;
                                             cx.notify();
                                         })
-                                    },
-                                )),
-                            PresenceError::Unreachable(detail) => card()
-                                .py_2()
-                                .flex_shrink_0()
-                                .child(label(copy.home.could_not_reach_relay, DANGER).text_xs())
+                                })),
+                        )
+                        .children(self.presence_error.clone().map(|error| {
+                            match error {
+                                // The relay answered; it simply does not know this
+                                // session any more. Reporting that as a network fault
+                                // sends people to look at their connection, and the
+                                // raw URL tells them nothing they can act on.
+                                PresenceError::SignedOut => card()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .py_2()
+                                    .flex_shrink_0()
+                                    .border_color(rgb(ORANGE_DIM))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                label(copy.home.signed_out, TEXT)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_xs(),
+                                            )
+                                            .child(
+                                                label(copy.home.relay_restarted, FAINT).text_xs(),
+                                            ),
+                                    )
+                                    .child(ghost("presence-signin", copy.home.sign_in).when(
+                                        self.logging_in.is_none(),
+                                        |button| {
+                                            button.on_activate(
+                                                cx,
+                                                UiCue::Confirm,
+                                                |this, _, _, cx| {
+                                                    this.start_login();
+                                                    cx.notify();
+                                                },
+                                            )
+                                        },
+                                    )),
+                                PresenceError::Unreachable(detail) => card()
+                                    .py_2()
+                                    .flex_shrink_0()
+                                    .child(label(copy.home.could_not_reach_relay, DANGER).text_xs())
+                                    .child(
+                                        label(detail, FAINT)
+                                            .text_xs()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis(),
+                                    ),
+                            }
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h(px(0.0))
                                 .child(
-                                    label(detail, FAINT)
-                                        .text_xs()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis(),
-                                ),
-                        }
-                    }))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .child(
-                                div()
-                                    .id("friend-list")
-                                    .track_scroll(&self.friends_scroll)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .overflow_y_scroll()
-                                    .children(rows),
-                            )
-                            .child(scroll_edge_fades(&self.friends_scroll)),
-                    )
-                    .into_any_element()
+                                    div()
+                                        .id("friend-list")
+                                        .track_scroll(&self.friends_scroll)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .overflow_y_scroll()
+                                        .children(rows),
+                                )
+                                .child(scroll_edge_fades(&self.friends_scroll)),
+                        ),
+                )
             })
             .child(
                 div()

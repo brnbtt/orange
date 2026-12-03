@@ -73,7 +73,13 @@ impl Orange {
             .children(
                 displays
                     .into_iter()
-                    .map(|target| self.display_row(target, capturing, cx))
+                    .map(|target| {
+                        rise(
+                            "display-in",
+                            motion::ENTER,
+                            div().child(self.display_row(target, capturing, cx)),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
             // Enumeration clears the list, so while it runs the display row
@@ -120,7 +126,16 @@ impl Orange {
                             .children(
                                 windows
                                     .into_iter()
-                                    .map(|target| self.window_card(target, capturing, cx))
+                                    .enumerate()
+                                    .map(|(index, target)| {
+                                        // Cards settle in reading order as
+                                        // enumeration fills the grid.
+                                        rise(
+                                            SharedString::from(format!("card-in-{}", target.hwnd)),
+                                            stagger(index),
+                                            div().child(self.window_card(target, capturing, cx)),
+                                        )
+                                    })
                                     .collect::<Vec<_>>(),
                             ),
                     )

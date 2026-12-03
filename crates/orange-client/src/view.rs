@@ -112,6 +112,10 @@ impl Render for Orange {
         self.dismiss_friend_menu_if_focus_left(window, cx);
 
         let key = self.screen.animation_key();
+        if self.entered.0 != self.screen {
+            let back = self.entered.0.transition_cue(self.screen) == Some(UiCue::Back);
+            self.entered = (self.screen, back);
+        }
 
         let body = match self.screen {
             Screen::SignedOut => self.render_signed_out(cx).into_any_element(),
@@ -182,7 +186,7 @@ impl Render for Orange {
                             .flex_col()
                             .flex_1()
                             .min_h(px(0.0))
-                            .child(fade_in(key, body)),
+                            .child(fade_in(key, self.entered.1, body)),
                     ),
             )
             // Last child, so it paints over the body.
