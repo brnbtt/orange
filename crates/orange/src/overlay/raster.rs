@@ -377,6 +377,9 @@ pub(in crate::overlay) struct CachedComposition {
     /// The live dot's quantized breath.
     pulse: u32,
     pub(in crate::overlay) composition: gst_video::VideoOverlayComposition,
+    /// Index of the status chip's rectangle: the only artwork the breath
+    /// changes.
+    status: Option<usize>,
 }
 
 fn hot_alpha(state: &OverlayState, control: Control) -> f32 {
@@ -420,9 +423,20 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
         raster_scale: state.dpi.max(1.0),
         alpha,
     };
-    if let Some(cached) = &state.cache {
-        if cached.key == key && cached.pulse == pulse_step {
-            return Some(cached.composition.clone());
+    let breathing_status = match &state.cache {
+        Some(cached) if cached.key == key => {
+            if cached.pulse == pulse_step {
+                return Some(cached.composition.clone());
+            }
+            cached.status
+        }
+        _ => None,
+    };
+    if let Some(index) = breathing_status {
+        if let Some(composition) =
+            repaint_status(state, index, connection, layout, pulse, pulse_step)
+        {
+            return Some(composition);
         }
     }
 
@@ -436,6 +450,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
             key,
             pulse: pulse_step,
             composition: composition.clone(),
+            status: None,
         });
         return Some(composition);
     }
@@ -506,6 +521,8 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
             (alpha * 64.0) as u8,
         ));
     }
+    // The status chip, when drawn, is always the first panel.
+    let status = (status_end > 0).then_some(rectangles.len());
     for panel in panels.into_iter().chain(roster_menu) {
         rectangles.push(panel.into_rectangle()?);
     }
@@ -514,6 +531,39 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
         key,
         pulse: pulse_step,
         composition: composition.clone(),
+        status,
+    });
+    Some(composition)
+}
+
+/// Replace only the status chip when nothing but the live dot's breath moved.
+///
+/// The breath crosses a quantization step about fourteen times a second
+/// while the controls are shown, and the live monitor's chip breathes even
+/// when they are hidden. Every other rectangle is unchanged artwork, yet each
+/// step used to repaint them all on the streaming thread and hand D3D11 a new
+/// texture to upload for each one. Reusing the rectangles keeps their
+/// textures too.
+fn repaint_status(
+    state: &mut OverlayState,
+    index: usize,
+    connection: Option<ConnectionStage>,
+    layout: Layout,
+    pulse: f32,
+    pulse_step: u32,
+) -> Option<gst_video::VideoOverlayComposition> {
+    let cached = state.cache.as_ref()?;
+    let key = cached.key;
+    let mut rectangles: Vec<_> = cached.composition.iter().collect();
+    // Same key, so the chip's geometry and hit rectangle are unchanged.
+    let (chip, _) = status_chip(state, connection, layout, pulse)?;
+    *rectangles.get_mut(index)? = chip.into_rectangle()?;
+    let composition = gst_video::VideoOverlayComposition::new(rectangles.iter()).ok()?;
+    state.cache = Some(CachedComposition {
+        key,
+        pulse: pulse_step,
+        composition: composition.clone(),
+        status: Some(index),
     });
     Some(composition)
 }
@@ -1156,16 +1206,28 @@ mod tests {
     }
 
     #[test]
-    fn live_pulse_redraws_reuse_button_artwork() {
-        // The pulsing dot invalidates the composition while all three button
-        // glyphs and four vignette textures stay unchanged.
+    fn live_pulse_redraws_reuse_every_rectangle_but_the_status_chip() {
+        // The pulsing dot invalidates the composition, but only the chip it
+        // sits in is new artwork. Each breath step used to repaint all four
+        // controls and the co-viewer chip as well, and hand D3D11 a new
+        // texture for each of them.
+        use orange_signal::{WatchProfile, WatchRoster};
+
         gst::init().unwrap();
         let mut state = populated_state();
         state.pinned = true;
+        state.set_watch_roster(Some(WatchRoster {
+            others: vec![Some(WatchProfile {
+                name: "Ana".into(),
+                avatar: None,
+            })],
+            can_share_profile: true,
+            sharing_profile: false,
+        }));
         state.born = Instant::now();
         let initial = render(&mut state).unwrap();
-        let mut previous = initial.seqnum();
-        let scrims: Vec<_> = initial.iter().take(4).map(|rect| rect.seqnum()).collect();
+        let status = state.cache.as_ref().unwrap().status.unwrap();
+        let mut previous: Vec<_> = initial.iter().map(|rect| rect.seqnum()).collect();
         let rasters = SVG_RASTERS.get();
         for step in 0..20 {
             state.born = Instant::now()
@@ -1175,16 +1237,69 @@ mod tests {
                     std::time::Duration::ZERO
                 };
             let composition = render(&mut state).unwrap();
-            let next = composition.seqnum();
-            assert_ne!(next, previous);
+            let next: Vec<_> = composition.iter().map(|rect| rect.seqnum()).collect();
+            assert_eq!(next.len(), previous.len());
+            for (index, (before, after)) in previous.iter().zip(&next).enumerate() {
+                assert_eq!(before == after, index != status, "rectangle {index}");
+            }
             previous = next;
-            assert!(composition
-                .iter()
-                .take(4)
-                .map(|rect| rect.seqnum())
-                .eq(scrims.iter().copied()));
         }
         assert_eq!(SVG_RASTERS.get() - rasters, 0);
+    }
+
+    #[test]
+    fn a_breathing_status_chip_matches_a_full_repaint() {
+        // The breath swaps one rectangle into the previous composition. That
+        // must produce exactly what painting everything again would, for the
+        // expanded viewer chip and for the live monitor's always-on badge,
+        // including while its other controls are hidden.
+        gst::init().unwrap();
+        let contents = |composition: &gst_video::VideoOverlayComposition| {
+            composition
+                .iter()
+                .map(|rect| {
+                    let buffer = rect.pixels_unscaled_raw(rect.flags());
+                    let pixels = buffer.map_readable().unwrap().as_slice().to_vec();
+                    (rect.render_rectangle(), pixels)
+                })
+                .collect::<Vec<_>>()
+        };
+        let hits = |state: &OverlayState| {
+            state
+                .hits
+                .iter()
+                .map(|hit| (hit.control, hit.x, hit.y, hit.w, hit.h))
+                .collect::<Vec<_>>()
+        };
+        for (profile, pinned) in [
+            (
+                crate::window::PlaybackProfile::FriendViewer { cascade: 0 },
+                true,
+            ),
+            (crate::window::PlaybackProfile::LiveMonitor, true),
+            (crate::window::PlaybackProfile::LiveMonitor, false),
+        ] {
+            let mut state = populated_state();
+            state.profile = profile;
+            state.pinned = pinned;
+            state.hot = Some(Control::Stats);
+            // A fixed breath, so both paths draw the same dot however slowly
+            // the test machine runs between the two renders.
+            state.animations_enabled = false;
+            let resting = render(&mut state).unwrap();
+            let status = state.cache.as_ref().unwrap().status.unwrap();
+            // Pretend the breath moved on since the last frame.
+            state.cache.as_mut().unwrap().pulse = u32::MAX;
+            let spliced = render(&mut state).unwrap();
+            for (index, (before, after)) in resting.iter().zip(spliced.iter()).enumerate() {
+                assert_eq!(before.seqnum() == after.seqnum(), index != status);
+            }
+            let spliced_hits = hits(&state);
+            state.cache = None;
+            let full = render(&mut state).unwrap();
+            assert!(contents(&spliced) == contents(&full), "{profile:?}");
+            assert_eq!(spliced_hits, hits(&state));
+        }
     }
 
     #[test]

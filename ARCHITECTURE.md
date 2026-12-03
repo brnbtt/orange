@@ -356,6 +356,8 @@ webrtcbin OPUS pad
 - Overlay composition cache hits hash borrowed metadata and displayed numeric
   buckets without formatting labels. One connection-stage snapshot supplies
   the key and any labels drawn on a miss; collapsed status skips unused text.
+  A live-dot breath step repaints only the status chip and reuses every other
+  rectangle, so D3D11 keeps their textures.
 - Overlay rectangles, hit testing and window aspect use D3D11's pixel-aspect-
   corrected display dimensions. Encoded dimensions are kept separately for the
   quality label; GPU-scaled streams can have non-square pixels.
