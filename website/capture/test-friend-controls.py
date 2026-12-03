@@ -75,6 +75,31 @@ def preferences():
     time.sleep(.2)
     return json.loads((root / "capture-profile/orange/preferences.json").read_text())
 
+def button_has_light_outline(hwnd, x, y):
+    # Sample the options button's left border, away from its glyph. A pale
+    # focus outline there after a pointer-only interaction is the regression.
+    rect = W.RECT(); u.GetClientRect(hwnd, C.byref(rect))
+    column = round((x - 12) * rect.right / 480)
+    top = round((y - 8) * rect.bottom / 660)
+    bottom = round((y + 8) * rect.bottom / 660)
+    dc = u.GetDC(hwnd)
+    memory = gdi.CreateCompatibleDC(dc)
+    bitmap = gdi.CreateCompatibleBitmap(dc, rect.right, rect.bottom)
+    old = gdi.SelectObject(memory, bitmap)
+    try:
+        assert u.PrintWindow(hwnd, memory, 3), "Could not capture the fixture window"
+        for dx in range(-2, 3):
+            for row in range(top, bottom):
+                rgb = gdi.GetPixel(memory, column + dx, row)
+                if min(rgb & 255, (rgb >> 8) & 255, (rgb >> 16) & 255) >= 110:
+                    return True
+        return False
+    finally:
+        gdi.SelectObject(memory, old)
+        gdi.DeleteObject(bitmap)
+        gdi.DeleteDC(memory)
+        u.ReleaseDC(hwnd, dc)
+
 def menu_has_orange_outline(hwnd, x, y):
     # The upper edge is still visible when the anchored menu opens below it.
     rect = W.RECT(); u.GetClientRect(hwnd, C.byref(rect))
@@ -121,6 +146,12 @@ try:
     assert u.SetForegroundWindow(hwnd)
     time.sleep(1)
     first_friend_menu = (434, 207)
+    # Pointer only: open the menu, dismiss it by clicking empty space. Focus
+    # returns to the button, but no keyboard was used, so no ring may show.
+    click(hwnd, *first_friend_menu)
+    click(hwnd, 240, 520)
+    time.sleep(.3)
+    assert not button_has_light_outline(hwnd, *first_friend_menu), "Mouse-dismissed menu left a focus outline"
     click(hwnd, *first_friend_menu)
     assert menu_has_orange_outline(hwnd, *first_friend_menu), "Open friend menu has no selected accent"
     key(0x1B)
