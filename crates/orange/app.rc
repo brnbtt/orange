@@ -22,7 +22,6 @@ BEGIN
             VALUE "OriginalFilename", "@ORIGINAL_FILENAME@"
             VALUE "ProductName",      "orange"
             VALUE "ProductVersion",   "@VERSION@"
-            VALUE "LegalCopyright",   "MIT licensed"
         END
     END
     BLOCK "VarFileInfo"
