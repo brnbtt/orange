@@ -270,7 +270,7 @@ mod tests {
             .add_probe(gst::PadProbeType::BUFFER, move |_, probe| {
                 if let Some(gst::PadProbeData::Buffer(frame)) = &probe.data {
                     let state = overlay.lock().unwrap();
-                    let rectangles = state.cache.as_ref().unwrap().1.n_rectangles();
+                    let rectangles = state.cache.as_ref().unwrap().composition.n_rectangles();
                     let _ = output.send((frame.pts(), state.opacity(), rectangles));
                 }
                 gst::PadProbeReturn::Ok

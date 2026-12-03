@@ -21,7 +21,6 @@
 //! full-frame pixmap: soft corner shading uses separate fixed-size textures
 //! that the sink stretches behind the controls.
 
-use gstreamer_video as gst_video;
 use orange_signal::{decode_watch_avatar, WatchRoster, MAX_CO_VIEWERS, WATCH_AVATAR_SIDE};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -136,7 +135,7 @@ pub struct OverlayState {
     hot: Option<Control>,
     hits: Vec<Hit>,
     /// Cached rasterisation, invalidated when anything visible changes.
-    cache: Option<((u64, u32), gst_video::VideoOverlayComposition)>,
+    cache: Option<raster::CachedComposition>,
     /// Hold the controls open instead of hiding them. Only the design harness
     /// sets this; chasing a fading overlay with the mouse makes layout work
     /// impossible.
@@ -599,8 +598,8 @@ impl OverlayState {
     }
 
     fn needs_idle_redraw(&self) -> bool {
-        self.cache.as_ref().is_none_or(|((key, _), _)| {
-            *key != self.render_key(self.connection_stage(), self.opacity())
+        self.cache.as_ref().is_none_or(|cached| {
+            cached.key != self.render_key(self.connection_stage(), self.opacity())
         })
     }
 }
