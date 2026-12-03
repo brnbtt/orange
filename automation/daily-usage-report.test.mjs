@@ -8,7 +8,6 @@ import {
   collectUsage,
   postWebhook,
   queryTableRows,
-  sumBlobGets,
   validateWebhookUrl,
 } from './daily-usage-report.mjs';
 
@@ -18,45 +17,83 @@ const end = new Date('2026-09-07T03:00:00Z');
 const now = new Date('2026-09-08T02:59:59Z');
 const config = {
   account: 'orange',
-  resourceGroup: 'orange-rg',
   table: 'sessions',
-  subscriptionId: 'test-subscription',
   manifestUrl: 'https://example.invalid/manifest.json',
   workspace: 'test-workspace',
 };
 const emptyPage = { items: [], nextMarker: {} };
-const fetchRelease = async () => ({
+const manifest = {
   ok: true,
   json: async () => ({ schema: 1, channel: 'beta', version: '1.1.0' }),
+};
+const installer = (version, count) => ({
+  name: `orange-setup-${version}.exe`, state: 'uploaded', download_count: count,
 });
+const release = (tag, assets, draft = false) => ({ tag_name: tag, assets, draft });
+const releasePage = (rows, link) => ({
+  ok: true,
+  headers: new Headers(link ? { link } : undefined),
+  json: async () => rows,
+});
+const fetchRelease = async (url) => url === config.manifestUrl
+  ? manifest
+  : releasePage([release('v1.1.0', [installer('1.1.0', 2)])]);
 
-function blobMetric(total = 0) {
-  return { value: [{
-    name: { value: 'Transactions' },
-    errorCode: 'Success',
-    timeseries: [{ data: Array.from({ length: 24 }, (_, hour) => ({
-      timeStamp: new Date(start.getTime() + hour * 3_600_000).toISOString(),
-      total: hour === 0 ? total : 0,
-    })) }],
-  }] };
+function cardField(embed, name) {
+  return embed.fields.find((field) => field.name.endsWith(name));
 }
 
-test('requires a complete set of Azure Monitor buckets and preserves measured zero', () => {
-  assert.equal(sumBlobGets(blobMetric(17), start, end), 17);
-  assert.equal(sumBlobGets(blobMetric(), start, end), 0);
-  assert.equal(sumBlobGets(null, start, end), null);
-  const sparse = blobMetric();
-  sparse.value[0].timeseries[0].data.pop();
-  assert.equal(sumBlobGets(sparse, start, end), null);
-  const duplicate = blobMetric();
-  duplicate.value[0].timeseries[0].data[1].timeStamp = start.toISOString();
-  assert.equal(sumBlobGets(duplicate, start, end), null);
-  const missing = blobMetric();
-  missing.value[0].timeseries[0].data[23].total = null;
-  assert.equal(sumBlobGets(missing, start, end), null);
-  const failed = blobMetric();
-  failed.value[0].errorCode = 'Failure';
-  assert.equal(sumBlobGets(failed, start, end), null);
+test('counts only published GitHub installer assets across pages, including a measured zero', async () => {
+  const requests = [];
+  const pages = [
+    releasePage([
+      release('v1.1.0', [installer('1.1.0', 0), { name: 'orange-beta.json', download_count: 600 }]),
+      release('v2.0.0', [installer('2.0.0', 300)], true),
+      release('alpha-latest', [{ name: 'orange-alpha-launcher.zip', download_count: 200 }]),
+      release('v0.9.9', [installer('0.9.8', 100)]),
+    ], '<https://example.invalid/untrusted>; rel="next"'),
+    releasePage([release('v1.0.0', [installer('1.0.0', 1234)])]),
+  ];
+  const data = await collectUsage({
+    now, config: { ...config, workspace: '' }, runAz: () => emptyPage,
+    fetchImpl: async (url) => {
+      if (url === config.manifestUrl) return manifest;
+      requests.push(url);
+      return pages.shift();
+    },
+  });
+  assert.deepEqual(requests, [1, 2].map((page) =>
+    `https://api.github.com/repos/brnbtt/orange/releases?per_page=100&page=${page}`));
+  assert.deepEqual(data.downloads, { total: 1234, current: 0 });
+  const field = cardField(buildCard(data).embeds[0], 'GitHub installer downloads');
+  assert.match(field.value, /\*\*1,234\*\* across releases · \*\*0\*\* on v1\.1\.0/);
+  assert.match(field.value, /Website and in-app downloads use Azure/);
+});
+
+test('does not present a partial, malformed, or missing GitHub count as zero', async () => {
+  const first = releasePage([release('v1.0.0', [installer('1.0.0', 4)])], '<next>; rel="next"');
+  for (const second of [
+    { ok: false },
+    releasePage([release('v1.0.0', [installer('1.0.0', 4)])]),
+    releasePage([release('v1.1.0', [installer('1.1.0', -1)])]),
+  ]) {
+    const pages = [first, second];
+    const data = await collectUsage({
+      now, config: { ...config, workspace: '' }, runAz: () => emptyPage,
+      fetchImpl: async (url) => url === config.manifestUrl ? manifest : pages.shift(),
+    });
+    assert.equal(data.downloads, null);
+    const [embed] = buildCard(data).embeds;
+    assert.match(cardField(embed, 'GitHub installer downloads').value, /^GitHub counts unavailable/);
+    assert.match(cardField(embed, 'Windows beta').value, /^\*\*v1\.1\.0\*\*/);
+  }
+  const data = await collectUsage({
+    now, config: { ...config, workspace: '' }, runAz: () => emptyPage,
+    fetchImpl: async (url) => url === config.manifestUrl ? manifest
+      : releasePage([release('v1.0.0', [installer('1.0.0', 4)])]),
+  });
+  assert.deepEqual(data.downloads, { total: 4, current: null });
+  assert.doesNotMatch(cardField(buildCard(data).embeds[0], 'GitHub installer downloads').value, /v1\.1\.0/);
 });
 
 test('fails on malformed or looping Table pagination instead of posting partial counts', () => {
@@ -88,7 +125,6 @@ test('uses the completed Curitiba day, real pagination, and canonical distinct D
   const calls = [];
   const runAz = (args) => {
     calls.push(args);
-    if (args[0] === 'monitor') return blobMetric(17);
     if (args.includes("PartitionKey eq 'profile'")) {
       return args.includes('--marker')
         ? { items: [{ RowKey: id }, { RowKey: otherId }, { RowKey: 'invalid' }], nextMarker: {} }
@@ -115,6 +151,7 @@ test('uses the completed Curitiba day, real pagination, and canonical distinct D
       return {
         roomMs: 4_680_000, viewerMs: 5_400_000, watchedRoomMs: 2_400_000,
         streamsStarted: 2, viewerJoins: 4, peakRooms: 1, peakViewers: 3, coverageMs: 64_800_000,
+        busiestHour: 23,
       };
     },
   });
@@ -122,32 +159,28 @@ test('uses the completed Curitiba day, real pagination, and canonical distinct D
   assert.deepEqual(data.end, end);
   assert.deepEqual(calls[1].slice(-3), ['--marker', 'nextpartitionkey=profile', 'nextrowkey=continuation=']);
   assert.deepEqual(calls[2].slice(calls[2].indexOf('--select') + 1, -2), ['PartitionKey', 'Id', 'CreatedAt']);
-  const metric = calls[3];
-  assert.match(metric[metric.indexOf('--resource') + 1], /\/blobServices\/default$/);
-  assert.equal(metric[metric.indexOf('--start-time') + 1], start.toISOString());
-  assert.equal(metric[metric.indexOf('--end-time') + 1], end.toISOString());
-  assert.equal(metric[metric.indexOf('--filter') + 1], "ApiName eq 'GetBlob' and ResponseType eq 'Success' and Authentication eq 'Anonymous'");
+  assert.equal(calls.length, 3);
   assert.equal(data.registeredProfiles, 2);
   assert.equal(data.validSessionAccounts, 5);
   assert.equal(data.loginAccounts, 2);
   assert.equal(data.loginSessions, 5);
   const [embed] = buildCard(data).embeds;
   assert.equal(embed.color, 0xff5a1f);
-  assert.match(embed.description, /Yesterday in Curitiba — September 6, 2026.*\nSep 6, 00:00 → Sep 7, 00:00 BRT \(UTC−3\)/);
-  assert.match(embed.fields[0].value, /1h 18m.*hosted.*1h 30m.*viewer time/);
-  assert.match(embed.fields[0].value, /40m.*at least one viewer/);
-  assert.match(embed.fields[0].value, /18h of 24h.*sampled/);
-  assert.match(embed.fields[1].value, /2.*saved profiles\n.*5.*unexpired saved session/);
-  assert.match(embed.fields[2].value, /2.*Discord accounts\n.*5.*saved sign-in sessions/);
-  assert.equal(embed.fields[3].value, '**v1.1.0**');
-  assert.match(embed.fields[4].value, /17.*successful anonymous Blob GET requests/);
+  assert.match(embed.description, /Sunday, September 6, 2026.*\n00:00–24:00 · Curitiba \(UTC−3\)/);
+  assert.match(embed.author.icon_url, /\/logo\.png$/);
+  assert.ok(embed.fields.slice(0, 3).every((field) => field.inline));
+  assert.equal(cardField(embed, 'On air').value, '**1h 18m** hosted');
+  assert.equal(cardField(embed, 'In the audience').value, '**1h 30m** viewer time');
+  assert.equal(cardField(embed, 'With company').value, '**40m** with a viewer\n51% of hosted time');
+  assert.match(cardField(embed, 'Room activity').value, /23:00–24:00 BRT.*\nPartial day · .*18h of 24h.*sampled/);
+  assert.match(cardField(embed, 'Accounts · snapshot').value, /2.*saved profiles\n.*5.*unexpired session/);
+  assert.match(cardField(embed, 'Yesterday’s sign-ins').value, /2.*Discord accounts\n.*5.*saved sign-ins/);
+  assert.match(cardField(embed, 'Windows beta').value, /^\*\*v1\.1\.0\*\*\n\[Get Orange\]/);
+  assert.match(cardField(embed, 'GitHub installer downloads').value, /\*\*2\*\* across releases · \*\*2\*\* on v1\.1\.0/);
 });
 
 test('separates unavailable streams, collecting, and a sampled day with no streams', async () => {
-  const runAz = (args) => {
-    if (args[0] === 'monitor') throw new Error('test metric error');
-    return emptyPage;
-  };
+  const runAz = () => emptyPage;
   const getCard = async (result, workspace = config.workspace) => buildCard(await collectUsage({
     now, config: { ...config, workspace }, runAz, fetchImpl: async () => ({ ok: false }),
     collectStreamUsage: async () => {
@@ -165,12 +198,13 @@ test('separates unavailable streams, collecting, and a sampled day with no strea
   });
   assert.match(unavailable.fields[0].value, /unavailable/);
   assert.match(unconfigured.fields[0].value, /unavailable/);
-  assert.match(collecting.fields[0].value, /collecting.*no usable samples/);
-  assert.match(invalid.fields[0].value, /collecting.*no usable samples/);
-  assert.match(idle.fields[0].value, /0m.*hosted.*0m.*viewer time/);
-  assert.match(idle.fields[0].value, /Coverage: \*\*24h\*\*/);
-  assert.equal(unavailable.fields.length, 4);
-  assert.equal(unavailable.fields[3].value, 'Version unavailable');
+  assert.match(collecting.fields[0].value, /No relay samples yet/);
+  assert.match(invalid.fields[0].value, /No relay samples yet/);
+  assert.equal(cardField(idle, 'On air').value, '**0m** hosted');
+  assert.equal(cardField(idle, 'In the audience').value, '**0m** viewer time');
+  assert.match(cardField(idle, 'Room activity').value, /\*\*24h\*\* sampled/);
+  assert.doesNotMatch(cardField(idle, 'Room activity').value, /Busiest/);
+  assert.match(cardField(unavailable, 'Windows beta').value, /^Version unavailable/);
 });
 
 test('rejects non-Discord webhook URLs', () => {

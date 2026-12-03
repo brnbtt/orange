@@ -26,7 +26,6 @@ jobs:
     timeout-minutes: 10
     env:
       AZURE_CORE_OUTPUT: none
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       ORANGE_USAGE_WORKSPACE_ID: ${{ vars.ORANGE_USAGE_WORKSPACE_ID }}
       DRY_RUN: ${{ inputs.dry_run || 'false' }}
     steps:
@@ -40,7 +39,7 @@ jobs:
         run: node --test automation/daily-usage-report.test.mjs automation/stream-usage.test.mjs
 
       # OIDC avoids storing an Azure client secret in GitHub. The service
-      # principal reads the sessions table, blob metrics, and relay usage logs.
+      # principal reads the sessions table and relay usage logs.
       - name: Azure login
         uses: azure/login@v3
         with:

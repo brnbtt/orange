@@ -10,11 +10,13 @@ const SESSION_TTL_MS = 30 * DAY_MS;
 const WEBHOOK_TIMEOUT_MS = 15_000;
 const AZURE_TIMEOUT_MS = 60_000;
 const MAX_TABLE_PAGES = 128;
+const MAX_RELEASE_PAGES = 10;
 const EMBED_COLOR = 0xff5a1f;
+const ORANGE_SITE = 'https://orangealpha0d8d5893e69a3.z15.web.core.windows.net/';
+const GITHUB_RELEASES = 'https://api.github.com/repos/brnbtt/orange/releases';
 
 export const DEFAULT_CONFIG = Object.freeze({
   account: 'orangealpha0d8d5893e69a3',
-  resourceGroup: 'orange-rg',
   table: 'sessions',
   appName: 'orange-relay',
   manifestUrl:
@@ -30,6 +32,10 @@ function previousBrtDay(asOf) {
 
 function displayNumber(value) {
   return `**${value.toLocaleString('en-US')}**`;
+}
+
+function displayCount(value, noun) {
+  return `${displayNumber(value)} ${value === 1 ? noun : `${noun}s`}`;
 }
 
 function displayDuration(ms) {
@@ -49,65 +55,103 @@ function brtDate(date, localeOptions) {
   });
 }
 
-function streamField(stream) {
-  if (stream.status === 'unavailable') return 'Stream telemetry unavailable for this day.';
-  if (stream.status === 'collecting') return 'Still collecting stream telemetry; no usable samples for this day.';
+function displayShare(part, whole) {
+  const percent = 100 * part / whole;
+  if (percent > 0 && percent < 1) return '<1%';
+  if (percent > 99 && part < whole) return '>99%';
+  return `${Math.round(percent)}%`;
+}
 
-  const lines = [
-    `**${displayDuration(stream.roomMs)}** hosted · **${displayDuration(stream.viewerMs)}** viewer time`,
-    `**${displayDuration(stream.watchedRoomMs)}** hosted with at least one viewer`,
-    `${displayNumber(stream.streamsStarted)} rooms opened · ${displayNumber(stream.viewerJoins)} viewer joins`,
-    `Peak on one relay instance: ${displayNumber(stream.peakRooms)} rooms · ${displayNumber(stream.peakViewers)} viewers`,
-    stream.coverageMs < DAY_MS
-      ? `Partial coverage: **${displayDuration(stream.coverageMs)} of 24h** sampled.`
-      : 'Coverage: **24h** sampled.',
+function streamFields(stream) {
+  if (stream.status !== 'available') {
+    return [{
+      name: '🎬 On air',
+      value: stream.status === 'collecting'
+        ? 'No relay samples yet for this day.'
+        : 'Relay telemetry unavailable for this day.',
+    }];
+  }
+
+  const audienceShare = stream.roomMs > 0
+    ? `\n${displayShare(stream.watchedRoomMs, stream.roomMs)} of hosted time`
+    : '';
+  const activity = [
+    `${displayCount(stream.streamsStarted, 'room')} opened · ${displayCount(stream.viewerJoins, 'viewer join')}`,
+    `Single-relay peaks: ${displayCount(stream.peakRooms, 'room')} · ${displayCount(stream.peakViewers, 'viewer')}`,
   ];
-  return lines.join('\n');
+  if (Number.isInteger(stream.busiestHour) && stream.busiestHour >= 0 && stream.busiestHour < 24) {
+    const hour = String(stream.busiestHour).padStart(2, '0');
+    const next = String(stream.busiestHour + 1).padStart(2, '0');
+    activity.push(`Busiest sampled hour by viewer time: **${hour}:00–${next}:00 BRT**`);
+  }
+  activity.push(stream.coverageMs === DAY_MS
+    ? '**24h** sampled'
+    : `Partial day · **${displayDuration(stream.coverageMs)} of 24h** sampled`);
+
+  return [
+    { name: '🎬 On air', value: `**${displayDuration(stream.roomMs)}** hosted`, inline: true },
+    {
+      name: '🍿 In the audience', value: `**${displayDuration(stream.viewerMs)}** viewer time`, inline: true,
+    },
+    {
+      name: '👀 With company',
+      value: `**${displayDuration(stream.watchedRoomMs)}** with a viewer${audienceShare}`,
+      inline: true,
+    },
+    { name: '📡 Room activity', value: activity.join('\n') },
+  ];
+}
+
+function downloadField(downloads, release) {
+  const lines = [];
+  if (downloads) {
+    const current = release && downloads.current !== null
+      ? ` · ${displayNumber(downloads.current)} on v${release.version}` : '';
+    lines.push(`${displayNumber(downloads.total)} across releases${current}`);
+  } else {
+    lines.push('GitHub counts unavailable.');
+  }
+  lines.push('Cumulative GitHub counts. Website and in-app downloads use Azure.');
+  return { name: '📦 GitHub installer downloads', value: lines.join('\n') };
 }
 
 export function buildCard(data) {
-  const { asOf, start, end } = data;
-  const day = brtDate(start, { year: 'numeric', month: 'long', day: 'numeric' });
-  const startDay = brtDate(start, { month: 'short', day: 'numeric' });
-  const endDay = brtDate(end, { month: 'short', day: 'numeric' });
+  const { asOf, start, release, downloads } = data;
+  const day = brtDate(start, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
   const fields = [
-    { name: '🎬 Stream activity', value: streamField(data.stream) },
-    {
-      name: '👤 Discord accounts · snapshot',
-      value: `${displayNumber(data.registeredProfiles)} saved profiles\n` +
-        `${displayNumber(data.validSessionAccounts)} accounts with an unexpired saved session`,
-      inline: true,
-    },
+    ...streamFields(data.stream),
     {
       name: '🔑 Yesterday’s sign-ins',
-      value: `${displayNumber(data.loginAccounts)} Discord accounts\n` +
-        `${displayNumber(data.loginSessions)} saved sign-in sessions`,
+      value: `${displayCount(data.loginAccounts, 'Discord account')}\n` +
+        displayCount(data.loginSessions, 'saved sign-in'),
       inline: true,
     },
     {
-      name: '🚀 Current beta',
-      value: data.release ? `**v${data.release.version}**` : 'Version unavailable',
+      name: '👤 Accounts · snapshot',
+      value: `${displayCount(data.registeredProfiles, 'saved profile')}\n` +
+        `${displayNumber(data.validSessionAccounts)} with an unexpired session`,
       inline: true,
     },
+    {
+      name: '🚀 Windows beta',
+      value: `${release ? `**v${release.version}**` : 'Version unavailable'}\n` +
+        `[Get Orange](${ORANGE_SITE}#download)`,
+      inline: true,
+    },
+    downloadField(downloads, release),
   ];
-  if (Number.isSafeInteger(data.blobGets)) {
-    fields.push({
-      name: '📦 Public storage traffic',
-      value: `${displayNumber(data.blobGets)} successful anonymous Blob GET requests across public blobs`,
-    });
-  }
   return {
     username: 'Orange usage',
     allowed_mentions: { parse: [] },
     embeds: [{
-      title: '🍊 Orange Daily',
-      description: `**Yesterday in Curitiba — ${day}**\n` +
-        `${startDay}, 00:00 → ${endDay}, 00:00 BRT (UTC−3)`,
+      author: { name: 'Orange · Game streaming', icon_url: `${ORANGE_SITE}logo.png`, url: ORANGE_SITE },
+      title: 'Orange Daily',
+      description: `**${day}**\n00:00–24:00 · Curitiba (UTC−3)`,
       color: EMBED_COLOR,
       fields,
       timestamp: asOf.toISOString(),
       footer: {
-        text: 'Stream figures come from relay signalling. Account figures use saved Discord sessions and profiles.',
+        text: 'Times come from relay connections. Viewer time adds up across viewers.',
       },
     }],
   };
@@ -226,61 +270,6 @@ function distinctDiscordIds(rows, property) {
   return ids.size;
 }
 
-const BLOB_GET_FILTER = "ApiName eq 'GetBlob' and ResponseType eq 'Success' and Authentication eq 'Anonymous'";
-
-function metricArgs(resourceId, start, end) {
-  return [
-    'monitor', 'metrics', 'list',
-    '--resource', resourceId,
-    '--metrics', 'Transactions',
-    '--aggregation', 'Total',
-    '--interval', 'PT1H',
-    '--start-time', start.toISOString(),
-    '--end-time', end.toISOString(),
-    '--filter', BLOB_GET_FILTER,
-  ];
-}
-
-function storageResourceId(config) {
-  const subscriptionId = config.subscriptionId || process.env.AZURE_SUBSCRIPTION_ID;
-  if (!subscriptionId) throw new Error('AZURE_SUBSCRIPTION_ID is required');
-  return `/subscriptions/${subscriptionId}/resourceGroups/${config.resourceGroup}` +
-    `/providers/Microsoft.Storage/storageAccounts/${config.account}/blobServices/default`;
-}
-
-export function sumBlobGets(payload, start, end) {
-  const metric = Array.isArray(payload?.value)
-    ? payload.value.find((row) => row?.name?.value === 'Transactions')
-    : null;
-  if (metric?.errorCode !== 'Success' || !Array.isArray(metric.timeseries) || metric.timeseries.length !== 1) {
-    return null;
-  }
-  const points = metric.timeseries[0]?.data;
-  if (!Array.isArray(points)) return null;
-
-  const hourTotals = new Map();
-  for (const point of points) {
-    const time = Date.parse(point?.timeStamp);
-    const offset = time - start.getTime();
-    if (!Number.isFinite(time) || offset < 0 || time >= end.getTime() || offset % HOUR_MS !== 0 ||
-        hourTotals.has(time) || !Number.isSafeInteger(point.total) || point.total < 0) {
-      return null;
-    }
-    hourTotals.set(time, point.total);
-  }
-  if (hourTotals.size !== (end - start) / HOUR_MS) return null;
-  return [...hourTotals.values()].reduce((sum, total) => sum + total, 0);
-}
-
-function optionalBlobGets({ config, start, end, runAz }) {
-  try {
-    const payload = runAz(metricArgs(storageResourceId(config), start, end));
-    return sumBlobGets(payload, start, end);
-  } catch {
-    return null;
-  }
-}
-
 async function optionalStreamUsage({ config, start, end, runAz, collectStreamUsage }) {
   if (!config.workspace) return { status: 'unavailable' };
   try {
@@ -297,7 +286,8 @@ async function optionalStreamUsage({ config, start, end, runAz, collectStreamUsa
       'viewerJoins', 'peakRooms', 'peakViewers', 'coverageMs',
     ];
     if (!result || !fields.every((field) => Number.isSafeInteger(result[field]) && result[field] >= 0) ||
-        result.coverageMs === 0 || result.coverageMs > end - start) {
+        result.coverageMs === 0 || result.coverageMs > end - start ||
+        result.watchedRoomMs > Math.min(result.roomMs, result.viewerMs)) {
       return { status: 'collecting' };
     }
     return { ...result, status: 'available' };
@@ -322,6 +312,48 @@ async function releaseVersion(url, fetchImpl) {
   } catch {
     return null;
   }
+}
+
+async function githubInstallerDownloads(fetchImpl) {
+  try {
+    const signal = AbortSignal.timeout(10_000);
+    const byVersion = new Map();
+    let total = 0;
+    for (let page = 1; page <= MAX_RELEASE_PAGES; page += 1) {
+      const response = await fetchImpl(`${GITHUB_RELEASES}?per_page=100&page=${page}`, {
+        headers: { accept: 'application/vnd.github+json' },
+        signal,
+      });
+      if (!response.ok) return null;
+      const releases = await response.json();
+      if (!Array.isArray(releases)) return null;
+
+      for (const release of releases) {
+        if (typeof release?.tag_name !== 'string' || typeof release.draft !== 'boolean') return null;
+        const version = /^v(\d+\.\d+\.\d+)$/.exec(release.tag_name)?.[1];
+        if (!version || release.draft) continue;
+        if (!Array.isArray(release.assets) || byVersion.has(version)) return null;
+        const assets = release.assets.filter((asset) => asset?.name === `orange-setup-${version}.exe`);
+        if (assets.length > 1) return null;
+        const installer = assets[0];
+        if (!installer || installer.state === 'open') {
+          byVersion.set(version, null);
+          continue;
+        }
+        const count = installer.download_count;
+        if (installer.state !== 'uploaded' || !Number.isSafeInteger(count) || count < 0) return null;
+        byVersion.set(version, count);
+        total += count;
+        if (!Number.isSafeInteger(total)) return null;
+      }
+
+      // Follow GitHub pagination without fetching an arbitrary URL from a header.
+      if (!/;\s*rel="next"/.test(response.headers.get('link') ?? '')) return { total, byVersion };
+    }
+  } catch {
+    // A partial tally is worse than a temporarily unavailable count.
+  }
+  return null;
 }
 
 export async function collectUsage({
@@ -359,10 +391,10 @@ export async function collectUsage({
     const time = createdAt(row);
     return time > activeCutoff && time <= asOf.getTime();
   });
-  const blobGets = optionalBlobGets({ config, start, end, runAz });
-  const [stream, release] = await Promise.all([
+  const [stream, release, installerDownloads] = await Promise.all([
     optionalStreamUsage({ config, start, end, runAz, collectStreamUsage }),
     releaseVersion(config.manifestUrl, fetchImpl),
+    githubInstallerDownloads(fetchImpl),
   ]);
   return {
     asOf,
@@ -372,7 +404,10 @@ export async function collectUsage({
     registeredProfiles: distinctDiscordIds(profiles, 'RowKey'),
     loginSessions: recentSessions.length,
     loginAccounts: distinctDiscordIds(recentSessions, 'Id'),
-    blobGets,
+    downloads: installerDownloads && {
+      total: installerDownloads.total,
+      current: installerDownloads.byVersion.get(release?.version) ?? null,
+    },
     stream,
     release,
   };
@@ -406,9 +441,7 @@ function configFromEnvironment() {
   return {
     ...DEFAULT_CONFIG,
     account: process.env.ORANGE_STORAGE_ACCOUNT || DEFAULT_CONFIG.account,
-    resourceGroup: process.env.ORANGE_RESOURCE_GROUP || DEFAULT_CONFIG.resourceGroup,
     table: process.env.ORANGE_SESSION_TABLE || DEFAULT_CONFIG.table,
-    subscriptionId: process.env.AZURE_SUBSCRIPTION_ID,
     workspace: process.env.ORANGE_USAGE_WORKSPACE_ID,
     manifestUrl: process.env.ORANGE_RELEASE_MANIFEST_URL || DEFAULT_CONFIG.manifestUrl,
   };
