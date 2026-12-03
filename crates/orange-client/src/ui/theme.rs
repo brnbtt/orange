@@ -56,6 +56,9 @@ pub(crate) const DIVIDER: u32 = 0x222226;
 /// trade is worth making: nothing wraps it, ellipsises it or selects it.
 pub(crate) const WORDMARK: &str = "O R A N G E";
 
+/// The titlebar ring already supplies the O, so the adjacent label completes it.
+pub(crate) const TITLEBAR_WORDMARK_REMAINDER: &str = "R A N G E";
+
 /// The window, at the one size it is ever drawn.
 ///
 /// It used to be four sizes - 400x540, 400x660, 480x640 and 576x660 - with a

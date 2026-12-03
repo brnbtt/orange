@@ -31,12 +31,18 @@ impl Orange {
                     .items_center()
                     .gap_2()
                     .window_control_area(gpui::WindowControlArea::Drag)
-                    .child(logo(MARK_TITLEBAR, LogoState::Idle, 0, false))
                     .child(
-                        label(WORDMARK, TEXT)
-                            .font_family("Bahnschrift")
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(logo(MARK_TITLEBAR, LogoState::Idle, 0, false))
+                            .child(
+                                label(TITLEBAR_WORDMARK_REMAINDER, TEXT)
+                                    .font_family("Bahnschrift")
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            ),
                     )
                     .children(breadcrumb.map(|text| micro(text, ORANGE_DIM))),
             )
