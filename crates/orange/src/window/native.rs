@@ -1,9 +1,8 @@
 use super::{
     connection_surface, fail_fast_native_cleanup, finish_window_startup, CleanupFailure,
-    CleanupResult, HoverSender, NativeWindowState, PlaybackProfile, ShutdownEvent, WorkerFinish,
-    ASPECT_MESSAGE, CONNECTION_MESSAGE, PIN_MESSAGE, REVEAL_MESSAGE,
+    CleanupResult, HoverEntry, HoverSender, HoverTarget, NativeWindowState, PlaybackProfile,
+    ShutdownEvent, WorkerFinish, ASPECT_MESSAGE, CONNECTION_MESSAGE, PIN_MESSAGE, REVEAL_MESSAGE,
 };
-use crate::overlay::Control;
 use anyhow::{bail, Result};
 use std::cell::Cell;
 use std::io::Write;
@@ -178,7 +177,7 @@ struct WindowContext {
 struct HoverFeedback {
     sender: HoverSender,
     position: Cell<Option<POINT>>,
-    active: Cell<Option<Control>>,
+    active: Cell<Option<HoverTarget>>,
     last_sent: Cell<Option<Instant>>,
 }
 
@@ -192,20 +191,27 @@ impl HoverFeedback {
         }
     }
 
-    fn moved(&self, position: POINT, target: Option<Control>, now: Instant) -> bool {
+    fn moved(&self, position: POINT, target: Option<HoverTarget>, now: Instant) -> bool {
         // Windows can send mouse-move messages at a stationary cursor after
         // layout changes. Only real movement into a new affordance ticks.
         if self.position.replace(Some(position)) == Some(position) {
             return false;
         }
-        if self.active.replace(target) == target || target.is_none() {
+        let previous = self.active.replace(target);
+        let Some(target) = target.filter(|&target| previous != Some(target)) else {
             return false;
-        }
+        };
         if self
             .last_sent
             .get()
             .is_none_or(|last| now.duration_since(last) >= HOVER_REPORT_INTERVAL)
-            && self.sender.try_send(now).is_ok()
+            && self
+                .sender
+                .try_send(HoverEntry {
+                    entered_at: now,
+                    target,
+                })
+                .is_ok()
         {
             self.last_sent.set(Some(now));
         }
@@ -218,7 +224,7 @@ impl HoverFeedback {
         if self
             .active
             .get()
-            .is_some_and(|control| (control == Control::Stats) == nonclient)
+            .is_some_and(|target| (target == HoverTarget::Stats) == nonclient)
         {
             self.active.set(None);
         }
@@ -229,16 +235,18 @@ fn video_hover_target(
     hwnd: HWND,
     overlay: &crate::overlay::OverlayState,
     point: POINT,
-) -> Option<Control> {
+) -> Option<HoverTarget> {
     let (x, y) = client_to_video(hwnd, point.x as f32, point.y as f32, overlay.display_size())?;
-    overlay.hover_feedback_target(x, y)
+    overlay
+        .hover_feedback_target(x, y)
+        .and_then(HoverTarget::from_overlay)
 }
 
 unsafe fn report_hover_move(
     hwnd: HWND,
     mut point: POINT,
     nonclient: bool,
-    target: Option<Control>,
+    target: Option<HoverTarget>,
 ) {
     let entered = with_context(hwnd, |ctx| {
         let Some(hover) = &ctx.hover else {
@@ -1309,14 +1317,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             }
                         } else if report_hover {
                             target = video_hover_target(hwnd, &overlay, point)
-                                .filter(|c| *c != Control::Stats);
+                                .filter(|&target| target != HoverTarget::Stats);
                         }
                     }
                     if report_hover {
                         if !dragging
                             && connection_close_hit_test(hwnd, point.x as f32, point.y as f32)
                         {
-                            target = Some(Control::Close);
+                            target = Some(HoverTarget::ConnectionClose);
                         }
                         report_hover_move(hwnd, point, false, target);
                     }
@@ -1336,7 +1344,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         // waits for a second overlay lock on caption movement.
                         let target = overlay.try_lock().ok().map(|overlay| {
                             video_hover_target(hwnd, &overlay, point)
-                                .filter(|c| *c == Control::Stats)
+                                .filter(|&target| target == HoverTarget::Stats)
                         });
                         if let Some(target) = target {
                             report_hover_move(hwnd, screen, true, target);
@@ -1525,8 +1533,9 @@ mod tests {
     use super::{
         aspect_locked_size, classify_wait_result, cleanup_decision, complete_destroyed_window,
         fit_aspect, message_result, should_drain_another_message, CleanupDecision, CompletionAck,
-        Control, HoverFeedback, MessageResult, NativeWindowState, WaitResult, WindowLoopState,
-        HOVER_REPORT_INTERVAL, MESSAGE_BATCH_LIMIT, WAIT_FOR_MESSAGES, WINDOW_WAIT_MS,
+        HoverEntry, HoverFeedback, HoverTarget, MessageResult, NativeWindowState, WaitResult,
+        WindowLoopState, HOVER_REPORT_INTERVAL, MESSAGE_BATCH_LIMIT, WAIT_FOR_MESSAGES,
+        WINDOW_WAIT_MS,
     };
     use crate::window::{
         join_after_worker_completion, CleanupFailure, CleanupResult, WorkerFinish,
@@ -1552,22 +1561,34 @@ mod tests {
         let last = later + HOVER_REPORT_INTERVAL;
         let moved_to = |x, control, now| hover.moved(position(x), control, now);
 
-        assert!(!moved_to(0, Some(Control::Close), first));
-        assert!(moved_to(1, Some(Control::Close), first));
-        assert_eq!(receiver.try_recv(), Ok(first));
-        assert!(!moved_to(2, Some(Control::Close), first));
-        assert!(moved_to(3, Some(Control::Pin), first));
-        assert!(!moved_to(4, Some(Control::Pin), later));
+        assert!(!moved_to(0, Some(HoverTarget::Close), first));
+        assert!(moved_to(1, Some(HoverTarget::Close), first));
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(HoverEntry {
+                entered_at: first,
+                target: HoverTarget::Close,
+            })
+        );
+        assert!(!moved_to(2, Some(HoverTarget::Close), first));
+        assert!(moved_to(3, Some(HoverTarget::Pin), first));
+        assert!(!moved_to(4, Some(HoverTarget::Pin), later));
         assert!(receiver.try_recv().is_err(), "no delayed tick on dwell");
 
         assert!(!moved_to(5, None, later)); // A slider drag suppresses the target.
-        assert!(!moved_to(5, Some(Control::VolumeTrack), later));
-        assert!(moved_to(6, Some(Control::Stats), later));
+        assert!(!moved_to(5, Some(HoverTarget::Volume), later));
+        assert!(moved_to(6, Some(HoverTarget::Stats), later));
         hover.left(false); // a client-leave message cannot clear caption hover
-        assert!(!moved_to(7, Some(Control::Stats), last));
+        assert!(!moved_to(7, Some(HoverTarget::Stats), last));
         hover.left(true);
-        assert!(moved_to(8, Some(Control::Stats), last));
-        assert_eq!(receiver.try_recv(), Ok(later));
+        assert!(moved_to(8, Some(HoverTarget::Stats), last));
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(HoverEntry {
+                entered_at: later,
+                target: HoverTarget::Stats,
+            })
+        );
         assert!(
             receiver.try_recv().is_err(),
             "full channel drops the newer entry"

@@ -5,7 +5,7 @@
 
 mod dither;
 
-use crate::{ui::*, update, NoticeKind, Orange};
+use crate::{sound::HoverStyle, ui::*, update, NoticeKind, Orange};
 
 use gpui::{div, point, prelude::*, px, rgb, BoxShadow, Context, FontWeight, Hsla, Window};
 
@@ -102,12 +102,12 @@ impl Orange {
                         .child(notice.text.clone()),
                 )
                 .child(
-                    toast_toggle("dismiss-error", "\u{2715}").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    toast_toggle("dismiss-error", "\u{2715}")
+                        .with_hover_style(HoverStyle::Dismiss)
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.clear_error();
                             cx.notify();
-                        },
-                    )),
+                        })),
                 ),
         )
     }
@@ -181,6 +181,7 @@ impl Orange {
                         "toggle-update",
                         if collapsed { "\u{25be}" } else { "\u{25b4}" },
                     )
+                    .with_hover_style(HoverStyle::Navigation)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.update_collapsed = !this.update_collapsed;
                         cx.notify();

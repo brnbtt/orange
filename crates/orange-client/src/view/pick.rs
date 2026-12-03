@@ -2,6 +2,7 @@
 //! of capturable windows.
 
 use crate::{
+    sound::HoverStyle,
     supervisor::{WindowTarget, QUALITIES},
     ui::*,
     Orange, Screen,
@@ -145,6 +146,8 @@ impl Orange {
                                         SharedString::from(format!("q{index}")),
                                         q.label,
                                         index == selected,
+                                        // Same rising pitches as the Settings resolution pills.
+                                        2 * index as u8,
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -163,12 +166,14 @@ impl Orange {
                     // left the titlebar as the only way out of this screen. The
                     // same sentence is the detail on Settings -> Resolution,
                     // where somebody actually choosing a quality will read it.
-                    .child(ghost("back", copy.pick.back).with_hover_haptic().on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.leave_picker(Screen::Home);
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        ghost("back", copy.pick.back)
+                            .with_hover_style(HoverStyle::Navigation)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.leave_picker(Screen::Home);
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 
@@ -195,7 +200,7 @@ impl Orange {
 
         div()
             .id("display")
-            .with_hover_haptic()
+            .with_hover_style(HoverStyle::Action)
             .group(group.clone())
             .flex()
             .flex_row()
@@ -285,7 +290,7 @@ impl Orange {
 
         div()
             .id(SharedString::from(format!("w{hwnd}")))
-            .with_hover_haptic()
+            .with_hover_style(HoverStyle::Action)
             .group(group.clone())
             .relative()
             .flex()

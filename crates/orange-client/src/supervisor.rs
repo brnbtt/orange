@@ -10,6 +10,7 @@
 //! look for the handful of things the UI needs to know.
 
 use crate::session::Friend;
+use crate::sound::{HoverCue, HoverStyle};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read};
@@ -667,16 +668,34 @@ const WATCH_HOVER: &str = "[watch-hover]";
 fn read_stdout_line(
     line: &str,
     status: &Arc<Mutex<StreamStatus>>,
-    on_hover: Option<impl FnOnce()>,
+    on_hover: Option<impl FnOnce(HoverCue)>,
 ) {
-    if line == WATCH_HOVER {
-        // Hover feedback must not wait for the UI's stream status poll.
-        if let Some(on_hover) = on_hover {
-            on_hover();
-        }
-    } else {
-        parse_line(line, status);
+    let Some(suffix) = line.strip_prefix(WATCH_HOVER) else {
+        return parse_line(line, status);
+    };
+    // Hover feedback must not wait for the UI's stream status poll.
+    if let (Some(on_hover), Some(cue)) = (on_hover, watch_hover_cue(suffix)) {
+        on_hover(cue);
     }
+}
+
+fn watch_hover_cue(suffix: &str) -> Option<HoverCue> {
+    use HoverStyle::{Action, Control, Dismiss, Navigation, Playback};
+    // Give neighboring controls in each cluster noticeably different pitches.
+    let (style, variant) = match suffix {
+        "" => (Control, 16), // Older watch children supplied no control ID.
+        " connection-close" => (Dismiss, 45),
+        " close" => (Dismiss, 8),
+        " mute" => (Playback, 20),
+        " volume" => (Playback, 42),
+        " pin" => (Control, 43),
+        " fullscreen" => (Playback, 31),
+        " stats" => (Navigation, 54),
+        " roster" => (Navigation, 25),
+        " share-profile" => (Action, 34),
+        _ => return None,
+    };
+    Some(HoverCue::with_variant(style, variant))
 }
 
 /// The Discord identity of whoever this session put us in contact with: the
@@ -1160,20 +1179,63 @@ mod tests {
         let reader = std::thread::spawn({
             let status = status.clone();
             move || {
-                read_stdout_line(WATCH_HOVER, &status, Some(|| send.send(()).unwrap()));
-                read_stdout_line(WATCH_HOVER, &status, None::<fn()>);
+                read_stdout_line(
+                    "[watch-hover] pin",
+                    &status,
+                    Some(|cue| send.send(cue).unwrap()),
+                );
+                read_stdout_line("[watch-hover] pin", &status, None::<fn(HoverCue)>);
             }
         });
         let prompt_delivery = received.recv_timeout(Duration::from_secs(1));
         drop(held);
         reader.join().unwrap();
-        assert_eq!(prompt_delivery, Ok(()));
+        assert_eq!(
+            prompt_delivery,
+            Ok(HoverCue::with_variant(HoverStyle::Control, 43))
+        );
+    }
 
-        let mut hovers = 0;
-        for line in ["[watch-hover] other", "debug: [watch-hover]", WATCH_ENDED] {
-            read_stdout_line(line, &status, Some(|| hovers += 1));
+    #[test]
+    fn watch_hover_accepts_only_the_fixed_control_markers_and_legacy_line() {
+        use HoverStyle::{Action, Control, Dismiss, Navigation, Playback};
+        let status = Arc::new(Mutex::new(StreamStatus::default()));
+        for (marker, style, variant) in [
+            (WATCH_HOVER, Control, 16),
+            ("[watch-hover] connection-close", Dismiss, 45),
+            ("[watch-hover] close", Dismiss, 8),
+            ("[watch-hover] mute", Playback, 20),
+            ("[watch-hover] volume", Playback, 42),
+            ("[watch-hover] pin", Control, 43),
+            ("[watch-hover] fullscreen", Playback, 31),
+            ("[watch-hover] stats", Navigation, 54),
+            ("[watch-hover] roster", Navigation, 25),
+            ("[watch-hover] share-profile", Action, 34),
+        ] {
+            let mut cue = None;
+            read_stdout_line(marker, &status, Some(|hover| cue = Some(hover)));
+            assert_eq!(
+                cue,
+                Some(HoverCue::with_variant(style, variant)),
+                "{marker}"
+            );
         }
-        assert_eq!(hovers, 0);
+        // A missing ID is backwards compatible only for the exact old line.
+        // Never reinterpret malformed or decorative identifiers as the fallback.
+        for line in [
+            "[watch-hover] ",
+            "[watch-hover]  pin",
+            "[watch-hover] pin ",
+            "[watch-hover] pin other",
+            "[watch-hover] Pin",
+            "[watch-hover]\tpin",
+            "[watch-hover] audio-gap",
+            "[watch-hover] other",
+            "debug: [watch-hover] pin",
+            WATCH_ENDED,
+        ] {
+            read_stdout_line(line, &status, Some(|_| panic!("unexpected cue: {line}")));
+        }
         assert!(status.lock().unwrap().ended);
     }
 

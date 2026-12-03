@@ -3,8 +3,8 @@
 
 use super::{
     finish_window_startup, join_after_worker_completion, set_taskbar_identity, shutdown_policy,
-    CleanupFailure, CleanupResult, PlaybackProfile, PlaybackWindow, ShutdownPolicy, WorkerFinish,
-    APP_USER_MODEL_ID,
+    CleanupFailure, CleanupResult, HoverTarget, PlaybackProfile, PlaybackWindow, ShutdownPolicy,
+    WorkerFinish, APP_USER_MODEL_ID,
 };
 use crate::connection::{ConnectionEvent, ConnectionFailure, ConnectionStage};
 use anyhow::anyhow;
@@ -299,7 +299,11 @@ fn connection_surface_close_control_closes_before_video_exists() {
     );
     assert!(entries.try_recv().is_err());
     send_mouse(WM_MOUSEMOVE, x, y);
-    assert!(entries.try_recv().is_ok());
+    let entry = entries
+        .try_recv()
+        .expect("connection close hover not reported");
+    assert_eq!(entry.target, HoverTarget::ConnectionClose);
+    assert_eq!(entry.target.marker_key(), "connection-close");
 
     handle.reveal();
     assert!(wait_until_visible(hwnd));

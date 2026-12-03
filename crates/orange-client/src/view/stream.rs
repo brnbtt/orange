@@ -1,6 +1,10 @@
 //! The two live-session screens: hosting a stream and watching one.
 
-use crate::{sound, ui::*, Orange, Screen};
+use crate::{
+    sound::{self, HoverStyle},
+    ui::*,
+    Orange, Screen,
+};
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight, SharedString};
 use std::time::Instant;
@@ -216,7 +220,7 @@ impl Orange {
             .min_h(px(0.0))
             .child(content)
             .child(
-                secondary("back-streaming", copy.stream.back)
+                secondary("back-streaming", copy.stream.back, HoverStyle::Navigation)
                     .flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.screen = Screen::Home;
@@ -224,7 +228,7 @@ impl Orange {
                     })),
             )
             .child(
-                secondary("stop", copy.stream.stop_streaming)
+                secondary("stop", copy.stream.stop_streaming, HoverStyle::Dismiss)
                     .flex_shrink_0()
                     .text_color(rgb(DANGER))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -262,7 +266,7 @@ impl Orange {
                     .child(
                         div()
                             .id(SharedString::from(format!("leave-watch-{index}")))
-                            .with_hover_haptic()
+                            .with_hover_style(HoverStyle::Dismiss)
                             .text_xs()
                             .text_color(rgb(FAINT))
                             .cursor_pointer()
@@ -312,27 +316,30 @@ impl Orange {
                     .children(sessions),
             )
             .child(
-                secondary("join-another", copy.stream.watch_another).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let code = cx
-                            .read_from_clipboard()
-                            .and_then(|item| item.text())
-                            .unwrap_or_default();
-                        this.join(code);
-                        cx.notify();
-                    },
-                )),
+                secondary(
+                    "join-another",
+                    copy.stream.watch_another,
+                    HoverStyle::Playback,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let code = cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .unwrap_or_default();
+                    this.join(code);
+                    cx.notify();
+                })),
             )
             .child(
-                secondary("back-watching", copy.stream.back).on_click(cx.listener(
-                    |this, _, _, cx| {
+                secondary("back-watching", copy.stream.back, HoverStyle::Navigation).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.screen = Screen::Home;
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                secondary("leave-all", copy.stream.close_all)
+                secondary("leave-all", copy.stream.close_all, HoverStyle::Dismiss)
                     .text_color(rgb(DANGER))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.stop_all_watches();

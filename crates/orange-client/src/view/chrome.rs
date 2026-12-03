@@ -1,6 +1,6 @@
 //! The window chrome: the custom titlebar and its window controls.
 
-use crate::{client, ui::*, Orange, Screen};
+use crate::{client, sound::HoverStyle, ui::*, Orange, Screen};
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight};
 
@@ -53,8 +53,9 @@ impl Orange {
                     .flex()
                     .items_center()
                     .child(
-                        titlebar_button("settings", "⚙︎", SURFACE_HOVER).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        titlebar_button("settings", "⚙︎", SURFACE_HOVER)
+                            .with_hover_variant(HoverStyle::Navigation, 6)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 let destination = if this.screen == Screen::Settings {
                                     Screen::Home
                                 } else {
@@ -66,20 +67,22 @@ impl Orange {
                                     this.screen = destination;
                                 }
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
-                    .child(titlebar_button("minimise", "−", SURFACE_HOVER).on_click(
-                        |_, window, _| {
-                            window.minimize_window();
-                        },
-                    ))
+                    .child(
+                        titlebar_button("minimise", "−", SURFACE_HOVER)
+                            .with_hover_variant(HoverStyle::Control, 10)
+                            .on_click(|_, window, _| {
+                                window.minimize_window();
+                            }),
+                    )
                     // Close hides the window completely - no taskbar entry -
                     // while the app keeps running in the client. Minimise is a
                     // normal minimise; the two should not do the same thing.
                     .child(
-                        titlebar_button("close", "×", DANGER_HOVER).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        titlebar_button("close", "×", DANGER_HOVER)
+                            .with_hover_variant(HoverStyle::Dismiss, 1)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 if this.screen == Screen::PickWindow {
                                     this.leave_picker(Screen::Home);
                                 }
@@ -88,8 +91,7 @@ impl Orange {
                                 } else {
                                     cx.quit();
                                 }
-                            },
-                        )),
+                            })),
                     ),
             )
     }

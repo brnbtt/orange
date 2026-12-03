@@ -2,6 +2,7 @@
 
 use crate::{
     friends::{Action, Contact},
+    sound::HoverStyle,
     ui::*,
     Orange,
 };
@@ -14,11 +15,11 @@ impl Orange {
         let copy = self.copy();
         let actions: Vec<_> = if incoming {
             vec![
-                (Action::Accept, copy.requests.accept),
-                (Action::Decline, copy.requests.decline),
+                (Action::Accept, copy.requests.accept, HoverStyle::Action),
+                (Action::Decline, copy.requests.decline, HoverStyle::Dismiss),
             ]
         } else {
-            vec![(Action::Cancel, copy.requests.cancel)]
+            vec![(Action::Cancel, copy.requests.cancel, HoverStyle::Dismiss)]
         };
         let busy = self.friend_sync.busy();
         card()
@@ -54,12 +55,12 @@ impl Orange {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .children(actions.into_iter().map(|(action, text)| {
+                    .children(actions.into_iter().map(|(action, text, style)| {
                         let id = id.clone();
                         let revision = revision.clone();
                         quiet("request-action", text)
-                            .id(SharedString::from(format!("request-{id}-{text}")))
-                            .when(!busy, HoverHapticExt::with_hover_haptic)
+                            .id(SharedString::from(format!("request-{id}-{action:?}")))
+                            .when(!busy, |button| button.with_hover_style(style))
                             .tab_index(0)
                             .focus(|style| style.border_color(rgb(ORANGE)))
                             .when(busy, |element| element.opacity(0.5).cursor_default())

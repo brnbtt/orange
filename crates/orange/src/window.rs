@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::connection::{ConnectionEvent, ConnectionTracker, ConnectionTransition};
+use crate::overlay::Control;
 
 mod connection_surface;
 mod native;
@@ -106,7 +107,57 @@ const ASPECT_MESSAGE: u32 = WM_APP + 2;
 const CONNECTION_MESSAGE: u32 = WM_APP + 3;
 const PIN_MESSAGE: u32 = WM_APP + 4;
 const WORKER_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
-type HoverSender = tokio::sync::mpsc::Sender<Instant>;
+type HoverSender = tokio::sync::mpsc::Sender<HoverEntry>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HoverEntry {
+    pub(crate) entered_at: Instant,
+    pub(crate) target: HoverTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoverTarget {
+    ConnectionClose,
+    Close,
+    Mute,
+    Volume,
+    Pin,
+    Fullscreen,
+    Stats,
+    Roster,
+    ShareProfile,
+}
+
+impl HoverTarget {
+    fn from_overlay(control: Control) -> Option<Self> {
+        Some(match control {
+            Control::Close => Self::Close,
+            Control::Mute => Self::Mute,
+            Control::VolumeTrack => Self::Volume,
+            Control::Pin => Self::Pin,
+            Control::Fullscreen => Self::Fullscreen,
+            Control::Stats => Self::Stats,
+            Control::WatchRoster => Self::Roster,
+            Control::ShareViewerProfile => Self::ShareProfile,
+            Control::AudioGap => return None,
+        })
+    }
+
+    /// Fixed stdout identifiers recognised by the desktop supervisor.
+    pub(crate) fn marker_key(self) -> &'static str {
+        match self {
+            Self::ConnectionClose => "connection-close",
+            Self::Close => "close",
+            Self::Mute => "mute",
+            Self::Volume => "volume",
+            Self::Pin => "pin",
+            Self::Fullscreen => "fullscreen",
+            Self::Stats => "stats",
+            Self::Roster => "roster",
+            Self::ShareProfile => "share-profile",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaybackProfile {

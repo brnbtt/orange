@@ -2,6 +2,7 @@
 
 use crate::{
     i18n,
+    sound::HoverStyle,
     supervisor::{FRAME_RATES, QUALITIES},
     troubleshoot::{CheckStatus, LastConnectionStatus, UploadUiState},
     ui::*,
@@ -57,14 +58,14 @@ impl Orange {
             .child(identity)
             .child(match signed_in {
                 Some(_) => ghost("so", copy.settings.sign_out)
-                    .with_hover_haptic()
+                    .with_hover_style(HoverStyle::Dismiss)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sign_out(None);
                         cx.notify();
                     }))
                     .into_any_element(),
                 None => ghost("si", copy.settings.sign_in)
-                    .with_hover_haptic()
+                    .with_hover_style(HoverStyle::Navigation)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.screen = Screen::SignedOut;
                         cx.notify();
@@ -85,6 +86,8 @@ impl Orange {
                     SharedString::from(format!("settings-quality-{index}")),
                     quality.label,
                     index == selected,
+                    // Same rising pitches as the share picker's resolution pills.
+                    2 * index as u8,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.quality = index;
@@ -111,12 +114,14 @@ impl Orange {
         let selected = self.fps;
         let pills = FRAME_RATES
             .iter()
-            .map(|rate| {
+            .enumerate()
+            .map(|(index, rate)| {
                 let fps = rate.fps;
                 option_pill(
                     SharedString::from(format!("settings-fps-{fps}")),
                     rate.label,
                     fps == selected,
+                    9 + 4 * index as u8,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.fps = fps;
@@ -148,11 +153,13 @@ impl Orange {
         let selected = self.locale;
         let pills = i18n::Locale::ALL
             .iter()
-            .map(|&locale| {
+            .enumerate()
+            .map(|(index, &locale)| {
                 option_pill(
                     SharedString::from(format!("settings-lang-{}", locale.as_str())),
                     locale.label(),
                     locale == selected,
+                    26 + 4 * index as u8,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.locale = locale;
@@ -174,17 +181,27 @@ impl Orange {
     fn settings_audio_haptics_card(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let copy = self.copy();
         let choices = [
-            (true, "audio-haptics-on", copy.settings.audio_haptics_on),
-            (false, "audio-haptics-off", copy.settings.audio_haptics_off),
+            (true, "audio-haptics-on", copy.settings.audio_haptics_on, 47),
+            (
+                false,
+                "audio-haptics-off",
+                copy.settings.audio_haptics_off,
+                40,
+            ),
         ]
         .into_iter()
-        .map(|(enabled, id, label)| {
-            option_pill(id.into(), label, enabled == self.audio_haptics)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_audio_haptics(enabled);
-                    cx.notify();
-                }))
-                .into_any_element()
+        .map(|(enabled, id, label, hover_variant)| {
+            option_pill(
+                id.into(),
+                label,
+                enabled == self.audio_haptics,
+                hover_variant,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_audio_haptics(enabled);
+                cx.notify();
+            }))
+            .into_any_element()
         })
         .collect();
         setting_choice(
@@ -276,7 +293,11 @@ impl Orange {
             // GPUI emits keyboard clicks for this focusable control. A second
             // key handler started a check and immediately cancelled it on Space.
             action
-                .with_hover_haptic()
+                .with_hover_style(if running || sending {
+                    HoverStyle::Dismiss
+                } else {
+                    HoverStyle::Control
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.troubleshoot.is_running() || this.troubleshoot.is_uploading() {
                         this.cancel_troubleshoot();
@@ -399,7 +420,7 @@ impl Orange {
                                                 .into_any_element()
                                         } else {
                                             button
-                                                .with_hover_haptic()
+                                                .with_hover_style(HoverStyle::Action)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.troubleshoot.start_repair(
                                                         &this.server,
@@ -461,7 +482,7 @@ impl Orange {
                     .into_any_element()
             } else {
                 send_button
-                    .with_hover_haptic()
+                    .with_hover_style(HoverStyle::Action)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.send_troubleshoot_report();
                         cx.notify();
@@ -627,7 +648,7 @@ impl Orange {
             ))
             .child(
                 ghost("back-settings", copy.settings.done)
-                    .with_hover_haptic()
+                    .with_hover_style(HoverStyle::Navigation)
                     .w_full()
                     .h(px(44.0))
                     .text_size(px(13.0))

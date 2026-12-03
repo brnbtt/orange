@@ -2,6 +2,7 @@
 
 use crate::{
     presence::{Presence, PresenceError},
+    sound::HoverStyle,
     ui::*,
     Orange, Screen,
 };
@@ -65,7 +66,9 @@ impl Orange {
                         false,
                     )
                     .when(logging_in, |d| d.bg(rgb(ORANGE_DIM)))
-                    .when(!logging_in, HoverHapticExt::with_hover_haptic)
+                    .when(!logging_in, |button| {
+                        button.with_hover_style(HoverStyle::Action)
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_login();
                         cx.notify();
@@ -77,7 +80,7 @@ impl Orange {
             // Blocking streaming behind it would be a self-imposed limit.
             .child(
                 quiet("skip", copy.home.continue_without)
-                    .with_hover_haptic()
+                    .with_hover_style(HoverStyle::Navigation)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.logging_in = None;
                         this.screen = Screen::Home;
@@ -209,7 +212,7 @@ impl Orange {
                             .into_any_element(),
                         (Some(code), false) => div()
                             .id(SharedString::from(format!("join-friend-{}", friend_id)))
-                            .with_hover_haptic()
+                            .with_hover_style(HoverStyle::Playback)
                             .tab_index(0)
                             .px_3()
                             .py_1p5()
@@ -232,7 +235,7 @@ impl Orange {
                     .child(
                         div()
                             .id(SharedString::from(format!("friend-row-more-{}", friend_id)))
-                            .with_hover_haptic()
+                            .with_hover_style(HoverStyle::Navigation)
                             .tab_index(0)
                             .w(px(26.0))
                             .h(px(26.0))
@@ -318,7 +321,7 @@ impl Orange {
         };
         let remove = div()
             .id("friend-menu-remove")
-            .with_hover_haptic()
+            .with_hover_style(HoverStyle::Dismiss)
             .tab_index(0)
             .flex()
             .items_center()
@@ -437,7 +440,7 @@ impl Orange {
                         .child(
                             div()
                                 .id("keep-friend")
-                                .when(!busy, HoverHapticExt::with_hover_haptic)
+                                .when(!busy, |button| button.with_hover_style(HoverStyle::Action))
                                 .tab_index(0)
                                 .px_3()
                                 .py_1p5()
@@ -464,7 +467,7 @@ impl Orange {
                         .child(
                             div()
                                 .id("dismiss-friend")
-                                .with_hover_haptic()
+                                .with_hover_style(HoverStyle::Dismiss)
                                 .tab_index(0)
                                 .text_xs()
                                 .text_color(rgb(FAINT))
@@ -492,10 +495,10 @@ impl Orange {
         } else {
             None
         };
-        let tab = |id, title: &'static str, count: usize, active, accent_count| {
+        let tab = |id, title: &'static str, count: usize, active, accent_count, hover_variant| {
             div()
                 .id(id)
-                .with_hover_haptic()
+                .with_hover_variant(HoverStyle::Navigation, hover_variant)
                 .tab_index(0)
                 .relative()
                 .flex()
@@ -552,6 +555,7 @@ impl Orange {
                             self.friends.len(),
                             !self.requests_open,
                             false,
+                            1,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.requests_open = false;
@@ -566,6 +570,7 @@ impl Orange {
                             incoming,
                             self.requests_open,
                             incoming > 0,
+                            29,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.requests_open = true;
@@ -582,7 +587,7 @@ impl Orange {
                     .child(
                         div()
                             .id("friends-tools-toggle")
-                            .with_hover_haptic()
+                            .with_hover_variant(HoverStyle::Navigation, 51)
                             .tab_index(0)
                             .flex()
                             .flex_shrink_0()
@@ -618,7 +623,7 @@ impl Orange {
                             .gap_2()
                             .child(
                                 ghost("paste-friend", copy.home.add_friend)
-                                    .with_hover_haptic()
+                                    .with_hover_variant(HoverStyle::Action, 30)
                                     .tab_index(0)
                                     .focus(|style| style.border_color(rgb(ORANGE)))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -632,7 +637,7 @@ impl Orange {
                             )
                             .child(
                                 quiet("copy-friend", copy.home.copy_my_code)
-                                    .with_hover_haptic()
+                                    .with_hover_variant(HoverStyle::Control, 9)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -726,7 +731,9 @@ impl Orange {
                     copy.home.add_friends_without,
                     copy.home.sign_in_to_exchange,
                     ghost("friends-signin", copy.home.sign_in)
-                        .when(self.logging_in.is_none(), HoverHapticExt::with_hover_haptic)
+                        .when(self.logging_in.is_none(), |button| {
+                            button.with_hover_style(HoverStyle::Action)
+                        })
                         .tab_index(0)
                         .focus(|style| style.border_color(rgb(ORANGE)))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -868,7 +875,7 @@ impl Orange {
                             .children(watching.then(|| {
                                 div()
                                     .id("open-watching")
-                                    .with_hover_haptic()
+                                    .with_hover_style(HoverStyle::Navigation)
                                     .cursor_pointer()
                                     .child(micro(
                                         crate::i18n::fill(
@@ -912,10 +919,9 @@ impl Orange {
                                 )
                                 .child(
                                     ghost("presence-signin", copy.home.sign_in)
-                                        .when(
-                                            self.logging_in.is_none(),
-                                            HoverHapticExt::with_hover_haptic,
-                                        )
+                                        .when(self.logging_in.is_none(), |button| {
+                                            button.with_hover_style(HoverStyle::Action)
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.start_login();
                                             cx.notify();
@@ -963,7 +969,7 @@ impl Orange {
                                 }),
                             false,
                         )
-                        .with_hover_haptic()
+                        .with_hover_variant(HoverStyle::Action, 18)
                         .h(px(40.0))
                         .px_3()
                         .border_1()
@@ -991,6 +997,7 @@ impl Orange {
                                 .gap_2()
                                 .child(join_icon(TEXT))
                                 .child(copy.home.join_with_code),
+                            HoverStyle::Playback,
                         )
                         .h(px(40.0))
                         .px_3()
@@ -1024,7 +1031,7 @@ impl Orange {
                     .child(identity(avatar_image, user_name, copy.home.signed_in_as))
                     .child(
                         ghost("signout", copy.home.sign_out)
-                            .with_hover_haptic()
+                            .with_hover_style(HoverStyle::Dismiss)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sign_out(Some(Screen::SignedOut));
                                 cx.notify();

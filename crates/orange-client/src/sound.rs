@@ -2,7 +2,10 @@
 //! band-limited texture leads a falling-pitch body, with more weight on
 //! session cues than on an individual viewer's arrival or departure.
 //! Distinct rhythms help the cues read while the user is looking at a game.
+//! Hover cues use the same materials, at a much smaller scale: each control
+//! keeps its own pitch, contact and decay within an audible family.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,11 +19,98 @@ const TAP_MS: u32 = 90;
 const SESSION_PEAK: f32 = 0.39;
 const PEER_PEAK: f32 = 0.28;
 const ALERT_PEAK: f32 = 0.32;
-const HOVER_MS: u32 = 30;
-const HOVER_PEAK: f32 = 0.10;
-const HOVER_INTERVAL: Duration = Duration::from_millis(70);
+const HOVER_INTERVAL: Duration = Duration::from_millis(55);
 static HAPTICS_ENABLED: AtomicBool = AtomicBool::new(true);
 static LAST_HOVER: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoverStyle {
+    Control,
+    Navigation,
+    Choice,
+    Action,
+    Playback,
+    Dismiss,
+}
+
+impl HoverStyle {
+    const COUNT: usize = Self::Dismiss as usize + 1;
+
+    fn voice(self) -> HoverVoice {
+        match self {
+            // Secondary tools have a soft, unassuming contact.
+            Self::Control => HoverVoice::new(1_010.0, 0.16, 25, 0.075),
+            // Tabs and links have a lighter, brighter edge.
+            Self::Navigation => HoverVoice::new(1_130.0, 0.05, 24, 0.079),
+            // Options settle quickly, like stops on a small switch.
+            Self::Choice => HoverVoice::new(980.0, 0.22, 21, 0.080),
+            // Primary actions have a rounder, more substantial contact.
+            Self::Action => HoverVoice::new(860.0, 0.43, 30, 0.094),
+            Self::Playback => HoverVoice::new(1_070.0, 0.24, 23, 0.076),
+            // Close and cancel stay low and soft, separate from the error cue.
+            Self::Dismiss => HoverVoice::new(740.0, 0.54, 28, 0.081),
+        }
+    }
+}
+
+struct HoverVoice {
+    hz: f32,
+    weight: f32,
+    duration_ms: u32,
+    peak: f32,
+}
+
+impl HoverVoice {
+    const fn new(hz: f32, weight: f32, duration_ms: u32, peak: f32) -> Self {
+        Self {
+            hz,
+            weight,
+            duration_ms,
+            peak,
+        }
+    }
+}
+
+const HOVER_PITCHES: [f32; 8] = [0.80, 0.87, 0.94, 1.00, 1.06, 1.13, 1.21, 1.30];
+const HOVER_TEXTURES: [TapShape; 4] = [
+    TapShape::new(0.92, 0.0016),
+    TapShape::new(1.28, 0.0011),
+    TapShape::new(0.65, 0.0023),
+    TapShape::new(1.52, 0.00095),
+];
+const HOVER_VARIANTS: usize = HOVER_PITCHES.len() * HOVER_TEXTURES.len() * 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HoverCue {
+    style: HoverStyle,
+    variant: u8,
+}
+
+impl HoverCue {
+    /// Assign a deliberate pitch and texture to a fixed control.
+    pub(crate) const fn with_variant(style: HoverStyle, variant: u8) -> Self {
+        Self {
+            style,
+            variant: variant % HOVER_VARIANTS as u8,
+        }
+    }
+
+    /// Keep a dynamic control's voice consistent across redraws and sessions.
+    pub(crate) fn for_control(style: HoverStyle, key: impl Hash) -> Self {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        Self::with_variant(style, hasher.finish() as u8)
+    }
+
+    fn wave(self) -> &'static [u8] {
+        // A finite, lazy bank keeps the PCM live for PlaySound's asynchronous
+        // read without holding on to an unbounded number of dynamic row IDs.
+        static WAVES: [OnceLock<Vec<u8>>; HoverStyle::COUNT * HOVER_VARIANTS] =
+            [const { OnceLock::new() }; HoverStyle::COUNT * HOVER_VARIANTS];
+        let index = self.style as usize * HOVER_VARIANTS + usize::from(self.variant);
+        WAVES[index].get_or_init(|| render_hover(self))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Tap {
@@ -37,6 +127,21 @@ const fn tap(at_ms: u32, hz: f32, level: f32, weight: f32) -> Tap {
         hz,
         level,
         weight,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TapShape {
+    contact_gain: f32,
+    attack_seconds: f32,
+}
+
+impl TapShape {
+    const fn new(contact_gain: f32, attack_seconds: f32) -> Self {
+        Self {
+            contact_gain,
+            attack_seconds,
+        }
     }
 }
 
@@ -139,7 +244,7 @@ pub(crate) fn set_haptics_enabled(enabled: bool) {
 /// A pointer transition is lower priority than a session or error cue. Native
 /// windows and desktop controls share this limit, so crossing a row can't make
 /// the same process play a burst of ticks.
-pub(crate) fn hover() {
+pub(crate) fn hover(cue: HoverCue) {
     if !HAPTICS_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -151,9 +256,7 @@ pub(crate) fn hover() {
     }
     drop(last);
 
-    static WAVE: OnceLock<Vec<u8>> = OnceLock::new();
-    let wave = WAVE.get_or_init(render_hover);
-    play_wave(wave, SND_NOSTOP);
+    play_wave(cue.wave(), SND_NOSTOP);
 }
 
 fn allow_hover(last: &mut Option<Instant>, now: Instant) -> bool {
@@ -184,21 +287,35 @@ fn samples_for_ms(ms: u32) -> usize {
 /// Mix the taps into a 16-bit mono cue. Each has a short, dry decay, so later
 /// contacts can start before earlier ones have finished without any echo.
 fn render(cue: Cue) -> Vec<u8> {
-    render_taps(cue.taps(), TAP_MS, cue.peak())
+    render_taps(cue.taps(), TAP_MS, cue.peak(), TapShape::new(1.0, 0.0015))
 }
 
-fn render_hover() -> Vec<u8> {
-    render_taps(&[tap(0, 1_090.0, 1.0, 0.08)], HOVER_MS, HOVER_PEAK)
+fn render_hover(cue: HoverCue) -> Vec<u8> {
+    let voice = cue.style.voice();
+    let variant = usize::from(cue.variant);
+    let pitch = HOVER_PITCHES[variant % HOVER_PITCHES.len()];
+    let texture = HOVER_TEXTURES[variant / HOVER_PITCHES.len() % HOVER_TEXTURES.len()];
+    let (extra_ms, extra_weight) = if variant < HOVER_VARIANTS / 2 {
+        (0, 0.0)
+    } else {
+        (6, 0.11)
+    };
+    render_taps(
+        &[tap(0, voice.hz * pitch, 1.0, voice.weight + extra_weight)],
+        voice.duration_ms + extra_ms,
+        voice.peak,
+        texture,
+    )
 }
 
-fn render_taps(taps: &[Tap], tap_ms: u32, target_peak: f32) -> Vec<u8> {
+fn render_taps(taps: &[Tap], tap_ms: u32, target_peak: f32, shape: TapShape) -> Vec<u8> {
     let tap_len = samples_for_ms(tap_ms);
     let last = taps.last().expect("every cue has at least one tap");
     let mut buffer = vec![0.0; samples_for_ms(last.at_ms) + tap_len];
     let mut seed = 0x5EED_1234u32;
     for tap in taps {
         let start = samples_for_ms(tap.at_ms);
-        mix_tap(&mut buffer[start..start + tap_len], tap, &mut seed);
+        mix_tap(&mut buffer[start..start + tap_len], tap, &mut seed, shape);
     }
 
     let peak = buffer
@@ -213,7 +330,7 @@ fn render_taps(taps: &[Tap], tap_ms: u32, target_peak: f32) -> Vec<u8> {
     wav(&buffer)
 }
 
-fn mix_tap(out: &mut [f32], tap: &Tap, seed: &mut u32) {
+fn mix_tap(out: &mut [f32], tap: &Tap, seed: &mut u32, shape: TapShape) {
     use std::f32::consts::TAU;
 
     // The difference between two low-pass filters gives the click a soft
@@ -239,9 +356,9 @@ fn mix_tap(out: &mut [f32], tap: &Tap, seed: &mut u32) {
         let contact =
             (0.50 - 0.29 * tap.weight) * (leading_edge - smoothed_edge) * (-t / 0.0045).exp();
 
-        let attack = (t / 0.0015).min(1.0);
+        let attack = (t / shape.attack_seconds).min(1.0);
         let tail = ((last - index) as f32 / (SAMPLE_RATE * 0.007)).min(1.0);
-        *sample += tap.level * attack * tail * (body + weight + contact);
+        *sample += tap.level * attack * tail * (body + weight + contact * shape.contact_gain);
     }
 }
 
@@ -286,6 +403,14 @@ mod tests {
         Cue::Left,
         Cue::FriendLive,
         Cue::Alert,
+    ];
+    const HOVER_STYLES: [HoverStyle; HoverStyle::COUNT] = [
+        HoverStyle::Control,
+        HoverStyle::Navigation,
+        HoverStyle::Choice,
+        HoverStyle::Action,
+        HoverStyle::Playback,
+        HoverStyle::Dismiss,
     ];
 
     fn samples(cue: Cue) -> Vec<i16> {
@@ -468,19 +593,38 @@ mod tests {
     }
 
     #[test]
-    fn the_hover_tick_is_short_quiet_and_click_free_at_the_edges() {
-        let wave = render_hover();
-        let samples: Vec<_> = wave[44..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| i16::from_le_bytes(*bytes))
-            .collect();
-        assert_eq!(samples.len(), samples_for_ms(HOVER_MS));
-        assert_eq!(samples[0], 0);
-        assert_eq!(samples.last(), Some(&0));
-        let peak = samples.into_iter().map(i16::saturating_abs).max().unwrap();
-        assert!((2_900..3_400).contains(&peak));
+    fn hover_variants_are_distinct_short_quiet_and_click_free_at_the_edges() {
+        let mut heard = std::collections::HashSet::new();
+        for style in HOVER_STYLES {
+            for variant in 0..HOVER_VARIANTS as u8 {
+                let cue = HoverCue::with_variant(style, variant);
+                let wave = cue.wave();
+                assert!(heard.insert(wave), "reused waveform for {cue:?}");
+                let samples = wave[44..].as_chunks::<2>().0;
+                assert!(
+                    (samples_for_ms(21)..=samples_for_ms(36)).contains(&samples.len()),
+                    "{cue:?} has {} samples",
+                    samples.len()
+                );
+                assert_eq!(samples[0], [0, 0]);
+                assert_eq!(samples.last(), Some(&[0, 0]));
+                let peak = samples
+                    .iter()
+                    .map(|bytes| i16::from_le_bytes(*bytes).saturating_abs())
+                    .max()
+                    .unwrap();
+                assert!((2_400..3_200).contains(&peak), "{cue:?} peaks at {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamically_created_controls_keep_their_voice_across_renders() {
+        let key = String::from("friend-join-123");
+        let cue = HoverCue::for_control(HoverStyle::Action, key.clone());
+        let after_render = HoverCue::for_control(HoverStyle::Action, key);
+        assert_eq!(cue, after_render);
+        assert!(std::ptr::eq(cue.wave(), after_render.wave()));
     }
 
     #[test]
@@ -500,8 +644,16 @@ mod tests {
             std::fs::write(&path, cue.wave()).unwrap();
             println!("{}", path.display());
         }
-        let hover = directory.join("hover.wav");
-        std::fs::write(&hover, render_hover()).unwrap();
-        println!("{}", hover.display());
+        for style in HOVER_STYLES {
+            for variant in 0..HOVER_VARIANTS as u8 {
+                let path =
+                    directory.join(format!("hover-{style:?}-{variant:02}.wav").to_lowercase());
+                std::fs::write(path, HoverCue::with_variant(style, variant).wave()).unwrap();
+            }
+        }
+        println!(
+            "{} (hover voices by style and variant)",
+            directory.display()
+        );
     }
 }

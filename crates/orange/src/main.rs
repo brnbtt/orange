@@ -400,7 +400,7 @@ fn run(cli: Cli) -> Result<()> {
             profile,
         } => {
             gst::init()?;
-            let (hover_tx, mut hover_rx) = tokio::sync::mpsc::channel::<std::time::Instant>(1);
+            let (hover_tx, mut hover_rx) = tokio::sync::mpsc::channel(1);
             // Only a desktop-supervised playback window has a consumer for UI cues.
             let hover = std::env::var_os("ORANGE_UI_PID")
                 .is_some()
@@ -427,9 +427,10 @@ fn run(cli: Cli) -> Result<()> {
                 // Read as soon as the window has a cue, including while it is
                 // still connecting. Pipe writes never run on the HWND thread.
                 let report_hovers = tokio::spawn(async move {
-                    while let Some(entered_at) = hover_rx.recv().await {
-                        if entered_at.elapsed() <= std::time::Duration::from_millis(100)
-                            && writeln!(io::stdout().lock(), "[watch-hover]").is_err()
+                    while let Some(entry) = hover_rx.recv().await {
+                        let target = entry.target.marker_key();
+                        if entry.entered_at.elapsed() <= std::time::Duration::from_millis(100)
+                            && writeln!(io::stdout().lock(), "[watch-hover] {target}").is_err()
                         {
                             break;
                         }
