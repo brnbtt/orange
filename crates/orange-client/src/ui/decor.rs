@@ -11,7 +11,7 @@ use gpui::{div, prelude::*, px, rgb};
 /// A hairline. Width or height of one, depending which way it runs.
 const HAIR: f32 = 1.0;
 
-pub(crate) fn ambient_field(moving: bool) -> impl IntoElement {
+pub(crate) fn ambient_field(active: bool) -> impl IntoElement {
     let warm: gpui::Hsla = rgb(ORANGE).into();
     div()
         .absolute()
@@ -23,7 +23,7 @@ pub(crate) fn ambient_field(moving: bool) -> impl IntoElement {
             gpui::linear_color_stop(warm.opacity(0.085), 0.0),
             gpui::linear_color_stop(warm.opacity(0.015), 0.85),
         ))
-        .child(field::GameField { moving })
+        .child(field::GameField { active })
 }
 
 /// One corner bracket, as two bars meeting at a right angle.

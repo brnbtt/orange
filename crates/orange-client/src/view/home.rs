@@ -223,24 +223,15 @@ impl Orange {
                         (Some(_), true) => label(copy.home.watching, FAINT)
                             .text_xs()
                             .into_any_element(),
-                        (Some(code), false) => div()
-                            .id(SharedString::from(format!("join-friend-{}", friend_id)))
-                            .px_3()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(rgb(ORANGE))
-                            .text_color(rgb(INK))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(ORANGE_HOT)))
-                            .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
-                            .child(copy.home.join)
-                            .on_activate(cx, None, move |this, _, _, cx| {
-                                this.join(code.clone());
-                                cx.notify();
-                            })
-                            .into_any_element(),
+                        (Some(code), false) => compact_primary(
+                            SharedString::from(format!("join-friend-{}", friend_id)),
+                            copy.home.join,
+                        )
+                        .on_activate(cx, None, move |this, _, _, cx| {
+                            this.join(code.clone());
+                            cx.notify();
+                        })
+                        .into_any_element(),
                         (None, _) => div().into_any_element(),
                     })
                     .child(
@@ -404,6 +395,7 @@ impl Orange {
         // silently keeping everyone who clicks it would hand strangers a
         // permanent view of when this user streams.
         self.pending_friend().map(|friend| {
+            let copy = self.copy();
             let name = friend.name.clone();
             let id = friend.id.clone();
             let busy = self.friend_sync.busy();
@@ -433,14 +425,11 @@ impl Orange {
                                         .text_ellipsis(),
                                 )
                                 .child(
-                                    label(
-                                        crate::i18n::fill(self.copy().home.discord_id, &id),
-                                        MUTED,
-                                    )
-                                    .text_xs()
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis(),
+                                    label(crate::i18n::fill(copy.home.discord_id, &id), MUTED)
+                                        .text_xs()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis(),
                                 ),
                         ),
                 )
@@ -451,36 +440,27 @@ impl Orange {
                         .gap_2()
                         .flex_shrink_0()
                         .child(
-                            div()
-                                .id("keep-friend")
-                                .px_3()
-                                .py_1p5()
-                                .rounded_md()
-                                .bg(rgb(ORANGE))
-                                .text_color(rgb(INK))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(ORANGE_HOT)))
-                                .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
-                                .child(stable_label(
+                            compact_primary(
+                                "keep-friend",
+                                stable_label(
                                     if busy {
-                                        self.copy().home.saving
+                                        copy.home.saving
                                     } else {
-                                        self.copy().home.send_request
+                                        copy.home.send_request
                                     },
-                                    &[self.copy().home.send_request, self.copy().home.saving],
-                                ))
-                                .on_activate(
-                                    cx,
-                                    (!busy).then_some(UiCue::Confirm),
-                                    move |this, _, _, cx| {
-                                        // Act on the person rendered, not whoever
-                                        // happens to lead the queue when clicked.
-                                        this.add_friend(friend.clone());
-                                        cx.notify();
-                                    },
+                                    &[copy.home.send_request, copy.home.saving],
                                 ),
+                            )
+                            .on_activate(
+                                cx,
+                                (!busy).then_some(UiCue::Confirm),
+                                move |this, _, _, cx| {
+                                    // Act on the person rendered, not whoever
+                                    // happens to lead the queue when clicked.
+                                    this.add_friend(friend.clone());
+                                    cx.notify();
+                                },
+                            ),
                         )
                         .child(
                             div()
@@ -492,7 +472,7 @@ impl Orange {
                                 .focus_ring(|style| {
                                     style.text_color(rgb(TEXT)).bg(rgb(SURFACE_HOVER))
                                 })
-                                .child(self.copy().home.dismiss)
+                                .child(copy.home.dismiss)
                                 .on_activate(cx, None, move |this, _, _, cx| {
                                     this.dismiss_friend_offer(&id);
                                     cx.notify();
@@ -625,13 +605,10 @@ impl Orange {
                         },
                     ))
                     .child(
-                        quiet("copy-friend", copy.home.copy_my_code)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(30.0))
-                            .px_3()
-                            .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+                        row_action("copy-friend", copy.home.copy_my_code).on_activate(
+                            cx,
+                            UiCue::Confirm,
+                            |this, _, _, cx| {
                                 match this.session.as_ref().map(|s| s.friend_code()) {
                                     Some(Ok(code)) => {
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -650,7 +627,8 @@ impl Orange {
                                     None => this.show_error(this.copy().notice.sign_in_share_code),
                                 }
                                 cx.notify();
-                            }),
+                            },
+                        ),
                     ),
             )
             .children(self.friend_code_help.then(|| {
@@ -991,7 +969,6 @@ impl Orange {
                         .px_3()
                         .border_1()
                         .border_color(rgb(ORANGE_HOT))
-                        .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
                         .flex_1()
                         .min_w(px(0.0))
                         .on_activate(cx, None, move |this, _, _, cx| {
@@ -1018,7 +995,6 @@ impl Orange {
                         .px_3()
                         .w(px(180.0))
                         .flex_shrink_0()
-                        .focus_ring(|style| style.border_color(rgb(ORANGE)))
                         .on_activate(cx, None, |this, _, _, cx| {
                             // A room code opens video; a personal code only adds a
                             // friend. Keep the clipboard actions distinct.

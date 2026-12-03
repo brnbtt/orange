@@ -59,8 +59,7 @@ impl Orange {
                     .children(actions.into_iter().map(|(action, text)| {
                         let id = id.clone();
                         let revision = revision.clone();
-                        quiet("request-action", text)
-                            .id(SharedString::from(format!("request-{id}-{action:?}")))
+                        quiet(SharedString::from(format!("request-{id}-{action:?}")), text)
                             .when(busy, |element| element.opacity(0.5).cursor_default())
                             .when(!busy, |button| {
                                 // Only accepting earns a sound: it is the one

@@ -26,7 +26,7 @@ impl Orange {
                     target.title.clone()
                 }
             })
-            .unwrap_or_else(|| self.copy().stream.selected_source.into());
+            .unwrap_or_else(|| copy.stream.selected_source.into());
         let stream_details = format!("{} · {} fps", quality.label, self.fps);
         let preview = self.active_preview.clone();
         let just_copied = self
@@ -61,9 +61,9 @@ impl Orange {
                             .child(
                                 label(
                                     if code.is_some() {
-                                        self.copy().stream.streaming
+                                        copy.stream.streaming
                                     } else {
-                                        self.copy().stream.starting
+                                        copy.stream.starting
                                     },
                                     TEXT,
                                 )

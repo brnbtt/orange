@@ -8,6 +8,7 @@
 //! - [`chrome`] — the titlebar and its window controls.
 //! - [`toast`] — the floating notice layer above every screen.
 //! - [`home`] — signed out, and home with the friends list.
+//! - [`requests`] — the friend-request inbox that shares Home's list.
 //! - [`pick`] — the share picker.
 //! - [`stream`] — hosting a stream, and watching one.
 //! - [`settings`] — the settings sections and cards.
@@ -101,9 +102,10 @@ impl Render for Orange {
         if window.focused(cx).is_none() {
             root_focus.focus(window);
         }
-        // Decoration runs only while this window is the one you are looking
-        // at. GPUI refreshes the window when activation changes, so reading it
-        // here is enough to start and stop the ambient layer.
+        // Decoration is awake only while this window is the one you are
+        // looking at. GPUI refreshes the window when activation changes, so
+        // reading it here is enough to wake the ambient field or let it
+        // settle, and to start or stop the breathing indicators.
         self.animate = window.is_window_active();
         let animate = self.animate;
         self.dismiss_friend_menu_for_state();
