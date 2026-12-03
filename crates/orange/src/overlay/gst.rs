@@ -50,6 +50,26 @@ fn draw_composition(
     .unwrap_or_else(|| fallback.clone())
 }
 
+/// Tell the overlay when `sink` first puts a frame on screen.
+///
+/// The joining dissolve must start when the picture is visible, not when the
+/// overlay first draws: the first frames can be drawn, then held through
+/// preroll and presented in a burst, which turned the dissolve into a cut.
+pub(crate) fn watch_presents(sink: &gst::Element, overlay: &super::SharedOverlay) {
+    if sink.find_property("emit-present").is_none() {
+        return;
+    }
+    let presented = match overlay.lock() {
+        Ok(state) => state.presented.clone(),
+        Err(_) => return,
+    };
+    sink.set_property("emit-present", true);
+    sink.connect("present", false, move |_| {
+        presented.store(true, std::sync::atomic::Ordering::Release);
+        None
+    });
+}
+
 /// Bind an `overlaycomposition` element to shared overlay state.
 ///
 /// Both the real viewer and the design harness call this, so what you see

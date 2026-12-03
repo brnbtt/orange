@@ -72,7 +72,7 @@ pub(crate) struct ConnectionCopy {
 }
 
 impl ConnectionStage {
-    const fn rank(self) -> Option<u8> {
+    pub(crate) const fn rank(self) -> Option<u8> {
         match self {
             Self::JoiningRoom => Some(0),
             Self::ExchangingStreamDetails => Some(1),
@@ -172,12 +172,16 @@ impl ConnectionStage {
 #[derive(Debug)]
 struct ConnectionModel {
     stage: ConnectionStage,
+    /// The furthest progressive stage, kept when a failure replaces `stage`
+    /// so the failure can say how far the attempt got.
+    reached: ConnectionStage,
 }
 
 impl Default for ConnectionModel {
     fn default() -> Self {
         Self {
             stage: ConnectionStage::JoiningRoom,
+            reached: ConnectionStage::JoiningRoom,
         }
     }
 }
@@ -185,6 +189,10 @@ impl Default for ConnectionModel {
 impl ConnectionModel {
     fn stage(&self) -> ConnectionStage {
         self.stage
+    }
+
+    fn reached(&self) -> ConnectionStage {
+        self.reached
     }
 
     fn advance(&mut self, event: ConnectionEvent) -> bool {
@@ -213,6 +221,9 @@ impl ConnectionModel {
             return false;
         }
         self.stage = next;
+        if next.rank().is_some() {
+            self.reached = next;
+        }
         true
     }
 }
@@ -290,6 +301,18 @@ impl ConnectionTracker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.active.then(|| state.model.stage())
+    }
+
+    /// The visible stage together with the furthest progressive stage, which
+    /// differs from it only after a failure.
+    pub(crate) fn progress(&self) -> Option<(ConnectionStage, ConnectionStage)> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .active
+            .then(|| (state.model.stage(), state.model.reached()))
     }
 }
 
@@ -378,6 +401,25 @@ mod tests {
                 ConnectionStage::Failed(ConnectionFailure::Network)
             );
         }
+    }
+
+    #[test]
+    fn a_failure_remembers_how_far_the_attempt_got() {
+        // The failure surface marks the step that stopped. Mapping the
+        // failure kind to a step would guess; Playback can fail at any point.
+        let tracker = ConnectionTracker::default();
+        assert_eq!(tracker.progress(), None);
+        tracker.begin();
+        tracker.advance(ConnectionEvent::StreamInfo);
+        tracker.advance(ConnectionEvent::IceConnected);
+        tracker.advance(ConnectionEvent::Failed(ConnectionFailure::Playback));
+        assert_eq!(
+            tracker.progress(),
+            Some((
+                ConnectionStage::Failed(ConnectionFailure::Playback),
+                ConnectionStage::SecuringConnection
+            ))
+        );
     }
 
     #[test]

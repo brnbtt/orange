@@ -6,8 +6,11 @@ use super::{Control, Hit, OverlayState};
 use crate::connection::ConnectionStage;
 use crate::text::{self, Weight};
 
+mod reveal;
 mod roster;
 mod vignette;
+
+pub(super) use reveal::RevealArt;
 
 use vignette::Corner;
 pub(super) use vignette::ScrimCache;
@@ -393,8 +396,18 @@ fn hot_alpha(state: &OverlayState, control: Control) -> f32 {
 /// Rasterise the controls and wrap them as an overlay composition.
 ///
 /// Hidden controls become one transparent pixel. The element's `draw` signal
-/// requires a composition object even when there is nothing visible.
+/// requires a composition object even when there is nothing visible. For the
+/// first moments of video, the joining surface dissolves on top of it all.
 pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlayComposition> {
+    let reveal = state.reveal_phase(std::time::Instant::now());
+    let controls = render_controls(state)?;
+    match reveal {
+        Some(t) => reveal::compose(state, t, &controls).or(Some(controls)),
+        None => Some(controls),
+    }
+}
+
+fn render_controls(state: &mut OverlayState) -> Option<gst_video::VideoOverlayComposition> {
     let (vw, vh) = state.display_size();
     if vw == 0 || vh == 0 {
         state.hits.clear();

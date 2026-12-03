@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use std::io::Write;
 use std::sync::{atomic::Ordering, mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, SetLastError, COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
@@ -25,7 +26,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_F11};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_F11,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Cosmetic only: the frame behind the video, visible for an instant before
@@ -43,11 +46,18 @@ static VIEWER_CLASS_RESULT: OnceLock<ClassResult> = OnceLock::new();
 /// Drives cursor hiding. Windows only asks about the cursor when the mouse
 /// moves, and the point is to hide it when the mouse has stopped.
 const CURSOR_TIMER: usize = 1;
+/// Frames for the connection surface's motion. Only runs while that surface
+/// is on screen and something on it is actually moving.
+const SURFACE_TIMER: usize = 2;
+const FRAME_MS: u32 = 16;
 const REVEAL_MS: u32 = 180;
 const WINDOW_WAIT_MS: u32 = 100;
 const MESSAGE_BATCH_LIMIT: usize = 64;
 const DESTROY_ATTEMPTS: usize = 3;
 const WAIT_FOR_MESSAGES: u32 = WAIT_OBJECT_0.0 + 1;
+/// `WM_MOUSELEAVE`, which the `windows` crate files under a feature this
+/// crate does not otherwise need.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub(super) fn animations_enabled() -> bool {
     let mut enabled = BOOL(0);
@@ -161,6 +171,11 @@ struct WindowContext {
     /// Style and bounds to put back when leaving fullscreen. `Some` means we
     /// are currently fullscreen.
     restore: std::cell::Cell<Option<(WINDOW_STYLE, RECT)>>,
+    /// The connection surface's clock, and whether its frame timer runs.
+    surface: std::cell::RefCell<connection_surface::Timeline>,
+    surface_frames: std::cell::Cell<bool>,
+    /// The surface's glow, rendered once per size and tone.
+    backdrop: std::cell::RefCell<Option<connection_surface::Backdrop>>,
 }
 
 fn mouse_point(lparam: LPARAM) -> POINT {
@@ -671,6 +686,9 @@ unsafe fn create_window(
         source: std::cell::Cell::new((0, 0)),
         size_move_start: std::cell::Cell::new((0, 0)),
         restore: std::cell::Cell::new(None),
+        surface: std::cell::RefCell::new(connection_surface::Timeline::new(Instant::now())),
+        surface_frames: std::cell::Cell::new(false),
+        backdrop: std::cell::RefCell::new(None),
     }));
     SetLastError(ERROR_SUCCESS);
     let previous = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx as isize);
@@ -698,15 +716,141 @@ unsafe fn create_window(
     Ok(hwnd)
 }
 
-unsafe fn paint_connection_surface(hwnd: HWND, stage: crate::connection::ConnectionStage) {
+/// Bring the surface's clock up to date with the tracker and the overlay.
+/// Returns true when copy or tone changed and the whole window needs paint.
+unsafe fn observe_connection(hwnd: HWND) -> bool {
+    let now = Instant::now();
+    with_context(hwnd, |ctx| {
+        let (stage, reached) = ctx.connection.progress()?;
+        // The host's name arrives with StreamInfo and lands in the overlay,
+        // which is also where the animation-effects preference is kept.
+        let (host, animate) = ctx
+            .overlay
+            .lock()
+            .map(|overlay| (overlay.host.clone(), overlay.animations_enabled))
+            .unwrap_or((None, true));
+        Some(
+            ctx.surface
+                .borrow_mut()
+                .observe(stage, reached, host.as_deref(), animate, now),
+        )
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
+unsafe fn client_size(hwnd: HWND) -> Option<(u32, u32, f32)> {
+    let mut bounds = RECT::default();
+    GetClientRect(hwnd, &mut bounds).ok()?;
+    let width = (bounds.right - bounds.left).max(0) as u32;
+    let height = (bounds.bottom - bounds.top).max(0) as u32;
+    let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+    Some((width, height, dpi))
+}
+
+/// Repaint what moved: the composition, plus the close button while its
+/// hover eases. A stage or host change repaints everything instead.
+unsafe fn invalidate_surface(hwnd: HWND, everything: bool) {
+    let Some((width, height, dpi)) = client_size(hwnd) else {
+        return;
+    };
+    if everything {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
+    let geometry = connection_surface::Geometry::new(width, height, dpi);
+    let (x, y, w, h) = geometry.content_bounds();
+    let content = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let _ = InvalidateRect(Some(hwnd), Some(&content), false);
+    let chrome = with_context(hwnd, |ctx| {
+        ctx.surface.borrow().chrome_moving(Instant::now())
+    });
+    if chrome == Some(true) {
+        let reach = ((18.0 + 40.0 + 2.0) * dpi).ceil() as i32;
+        let close = RECT {
+            left: width as i32 - reach,
+            top: 0,
+            right: width as i32,
+            bottom: reach,
+        };
+        let _ = InvalidateRect(Some(hwnd), Some(&close), false);
+    }
+}
+
+/// Run the frame timer exactly while the surface is visible and moving.
+unsafe fn schedule_surface_frames(hwnd: HWND) {
+    let shown = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+    let wanted = shown
+        && connecting_stage(hwnd).is_some()
+        && with_context(hwnd, |ctx| {
+            ctx.surface.borrow().needs_frames(Instant::now())
+        }) == Some(true);
+    let running = with_context(hwnd, |ctx| ctx.surface_frames.get()).unwrap_or(false);
+    if wanted && !running {
+        if SetTimer(Some(hwnd), SURFACE_TIMER, FRAME_MS, None) != 0 {
+            let _ = with_context(hwnd, |ctx| ctx.surface_frames.set(true));
+        }
+    } else if !wanted && running {
+        let _ = KillTimer(Some(hwnd), SURFACE_TIMER);
+        let _ = with_context(hwnd, |ctx| ctx.surface_frames.set(false));
+    }
+}
+
+unsafe fn set_surface_hover(hwnd: HWND, hover: connection_surface::Hover) {
+    let changed = with_context(hwnd, |ctx| {
+        ctx.surface.borrow_mut().hover(hover, Instant::now())
+    });
+    if changed != Some(true) {
+        return;
+    }
+    if hover != connection_surface::Hover::None {
+        // Hover targets are client area, so leaving them reports here.
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        let _ = TrackMouseEvent(&mut track);
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    schedule_surface_frames(hwnd);
+}
+
+unsafe fn paint_connection_surface(hwnd: HWND) {
     let mut paint = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut paint);
-    let mut bounds = RECT::default();
-    if GetClientRect(hwnd, &mut bounds).is_ok() {
-        let width = (bounds.right - bounds.left).max(0) as u32;
-        let height = (bounds.bottom - bounds.top).max(0) as u32;
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        if let Some(pixmap) = connection_surface::render(width, height, dpi, stage) {
+    let scene = with_context(hwnd, |ctx| ctx.surface.borrow().scene(Instant::now())).flatten();
+    if let (Some((width, height, dpi)), Some(scene)) = (client_size(hwnd), scene) {
+        // Only the invalid region is rendered: steady motion repaints the
+        // composition, not a whole 4K client, sixty times a second.
+        let left = paint.rcPaint.left.clamp(0, width as i32);
+        let top = paint.rcPaint.top.clamp(0, height as i32);
+        let right = paint.rcPaint.right.clamp(left, width as i32);
+        let bottom = paint.rcPaint.bottom.clamp(top, height as i32);
+        let (region_w, region_h) = ((right - left) as u32, (bottom - top) as u32);
+        if let Some(mut pixmap) = tiny_skia::Pixmap::new(region_w, region_h) {
+            let geometry = connection_surface::Geometry::new(width, height, dpi);
+            let failed = matches!(scene.stage, crate::connection::ConnectionStage::Failed(_));
+            let backdrop = with_context(hwnd, |ctx| ctx.backdrop.borrow_mut().take())
+                .flatten()
+                .filter(|backdrop| backdrop.matches(width, height, dpi, failed))
+                .or_else(|| connection_surface::Backdrop::new(width, height, dpi, failed));
+            {
+                let mut canvas = connection_surface::Canvas::new(&mut pixmap, (left, top));
+                match &backdrop {
+                    Some(backdrop) => backdrop.paint(&mut canvas),
+                    None => connection_surface::paint_background(&mut canvas, &geometry, failed),
+                }
+                connection_surface::paint_content(&mut canvas, &geometry, &scene);
+                connection_surface::paint_chrome(&mut canvas, &geometry, &scene);
+            }
+            let _ = with_context(hwnd, |ctx| *ctx.backdrop.borrow_mut() = backdrop);
             let mut pixels = pixmap.take();
             for pixel in pixels.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
@@ -714,8 +858,8 @@ unsafe fn paint_connection_surface(hwnd: HWND, stage: crate::connection::Connect
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    biHeight: -(height as i32),
+                    biWidth: region_w as i32,
+                    biHeight: -(region_h as i32),
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -726,14 +870,14 @@ unsafe fn paint_connection_surface(hwnd: HWND, stage: crate::connection::Connect
             SetLastError(ERROR_SUCCESS);
             let lines = SetDIBitsToDevice(
                 dc,
+                left,
+                top,
+                region_w,
+                region_h,
                 0,
                 0,
-                width,
-                height,
                 0,
-                0,
-                0,
-                height,
+                region_h,
                 pixels.as_ptr().cast(),
                 &info,
                 DIB_RGB_COLORS,
@@ -743,6 +887,12 @@ unsafe fn paint_connection_surface(hwnd: HWND, stage: crate::connection::Connect
                     "[window] connection surface blit failed (Win32 error {})",
                     GetLastError().0
                 );
+            }
+        }
+        // The overlay continues the ring from here over the first frames.
+        if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+            if let Ok(mut overlay) = overlay.lock() {
+                overlay.joining_progress = scene.progress;
             }
         }
     }
@@ -792,14 +942,20 @@ unsafe fn connection_close_hit_test(hwnd: HWND, x: f32, y: f32) -> bool {
     if connecting_stage(hwnd).is_none() {
         return false;
     }
-    let mut rect = RECT::default();
-    if GetClientRect(hwnd, &mut rect).is_err() {
+    let Some((width, height, dpi)) = client_size(hwnd) else {
         return false;
-    }
-    let width = (rect.right - rect.left).max(0) as u32;
-    let height = (rect.bottom - rect.top).max(0) as u32;
-    let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+    };
     connection_surface::close_hit_test(x, y, width, height, dpi)
+}
+
+unsafe fn connection_action_hit_test(hwnd: HWND, x: f32, y: f32) -> bool {
+    let Some(stage) = connecting_stage(hwnd) else {
+        return false;
+    };
+    let Some((width, height, dpi)) = client_size(hwnd) else {
+        return false;
+    };
+    connection_surface::action_hit_test(x, y, width, height, dpi, stage)
 }
 
 unsafe fn close_from_input(hwnd: HWND) {
@@ -810,7 +966,7 @@ unsafe fn close_from_input(hwnd: HWND) {
 
 unsafe fn handle_click(hwnd: HWND, point: POINT) {
     let (x, y) = (point.x as f32, point.y as f32);
-    if connection_close_hit_test(hwnd, x, y) {
+    if connection_close_hit_test(hwnd, x, y) || connection_action_hit_test(hwnd, x, y) {
         close_from_input(hwnd);
         return;
     }
@@ -1053,9 +1209,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         match msg {
             CONNECTION_MESSAGE => {
                 if connecting_stage(hwnd).is_some() {
+                    observe_connection(hwnd);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);
+                } else {
+                    let _ = with_context(hwnd, |ctx| ctx.backdrop.borrow_mut().take());
                 }
+                schedule_surface_frames(hwnd);
                 LRESULT(0)
             }
             PIN_MESSAGE => {
@@ -1063,12 +1223,30 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_PAINT => {
-                if let Some(stage) = connecting_stage(hwnd) {
-                    paint_connection_surface(hwnd, stage);
+                if connecting_stage(hwnd).is_some() {
+                    // Picks up a host name that arrived without its own
+                    // stage change, so the very next frame shows it.
+                    let everything = observe_connection(hwnd);
+                    paint_connection_surface(hwnd);
+                    if everything {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                     LRESULT(0)
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
+            }
+            WM_TIMER if wparam.0 == SURFACE_TIMER => {
+                if connecting_stage(hwnd).is_some() {
+                    let everything = observe_connection(hwnd);
+                    invalidate_surface(hwnd, everything);
+                }
+                schedule_surface_frames(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                set_surface_hover(hwnd, connection_surface::Hover::None);
+                LRESULT(0)
             }
             ASPECT_MESSAGE => {
                 resize_to_video_aspect(hwnd, wparam.0 as u32, lparam.0 as u32);
@@ -1101,6 +1279,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         let _ = InvalidateRect(Some(hwnd), None, false);
                         let _ = UpdateWindow(hwnd);
                     }
+                    schedule_surface_frames(hwnd);
                 }
                 LRESULT(0)
             }
@@ -1146,8 +1325,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 }
                 let mut point = screen;
                 let _ = ScreenToClient(hwnd, &mut point);
-                if connection_close_hit_test(hwnd, point.x as f32, point.y as f32) {
-                    return LRESULT(HTCLIENT as isize);
+                if connecting_stage(hwnd).is_some() {
+                    let (x, y) = (point.x as f32, point.y as f32);
+                    let hover = if connection_close_hit_test(hwnd, x, y) {
+                        connection_surface::Hover::Close
+                    } else if connection_action_hit_test(hwnd, x, y) {
+                        connection_surface::Hover::Action
+                    } else {
+                        connection_surface::Hover::None
+                    };
+                    set_surface_hover(hwnd, hover);
+                    if hover != connection_surface::Hover::None {
+                        return LRESULT(HTCLIENT as isize);
+                    }
                 }
 
                 let hot = with_context(hwnd, |ctx| ctx.overlay.clone())
@@ -1222,6 +1412,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 if connecting_stage(hwnd).is_some() {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
+                schedule_surface_frames(hwnd);
                 LRESULT(0)
             }
             WM_KEYDOWN if wparam.0 == VK_F11.0 as usize => {
@@ -1246,6 +1437,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         overlay.animations_enabled = enabled;
                     }
                 }
+                if connecting_stage(hwnd).is_some() {
+                    observe_connection(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                schedule_surface_frames(hwnd);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             // Escape leaves fullscreen if we are in it, and only closes the
@@ -1331,6 +1527,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     native.invalidate(hwnd.0 as isize);
                 }
                 let _ = KillTimer(Some(hwnd), CURSOR_TIMER);
+                let _ = KillTimer(Some(hwnd), SURFACE_TIMER);
                 SetLastError(ERROR_SUCCESS);
                 let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WindowContext;
                 if ptr.is_null() {

@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::connection::{ConnectionEvent, ConnectionTracker, ConnectionTransition};
 
-mod connection_surface;
+pub(crate) mod connection_surface;
 mod native;
 
 const APP_USER_MODEL_ID: &str = "brnbtt.orange";

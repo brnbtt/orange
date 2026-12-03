@@ -32,7 +32,7 @@ use crate::connection::ConnectionStage;
 mod gst;
 mod raster;
 
-pub(crate) use gst::{attach, is_local_redraw, OverlayRefresh};
+pub(crate) use gst::{attach, is_local_redraw, watch_presents, OverlayRefresh};
 pub(crate) use raster::VignetteTint;
 
 #[cfg(test)]
@@ -140,7 +140,33 @@ pub struct OverlayState {
     /// sets this; chasing a fading overlay with the mouse makes layout work
     /// impossible.
     pub pinned: bool,
+    /// The joining ring's fill at the native surface's last paint, so the
+    /// reveal over the first frames continues it instead of restarting.
+    pub(crate) joining_progress: f32,
+    /// Set by the sink's first present; see `watch_presents`.
+    presented: Arc<std::sync::atomic::AtomicBool>,
+    reveal: Reveal,
 }
+
+/// The dissolve from the joining surface into the first video frames.
+#[derive(Default)]
+struct Reveal {
+    /// `0..=1` through `motion::REVEAL`.
+    progress: f32,
+    first_draw: Option<Instant>,
+    last: Option<Instant>,
+    finished: bool,
+    /// The two compositions the dissolve fades between, painted once.
+    art: Option<raster::RevealArt>,
+}
+
+/// The most one drawn frame may advance the dissolve. The first frames after
+/// joining often arrive in a burst after a pause (preroll, the jitter
+/// buffer); timed purely by the clock, the whole dissolve could elapse
+/// between two frames and reach the screen as a cut.
+const REVEAL_STEP: f32 = 1.0 / 12.0;
+/// How long the dissolve holds for a sink that never reports a present.
+const REVEAL_PRESENT_WAIT: Duration = Duration::from_secs(1);
 
 impl OverlayState {
     #[cfg(test)]
@@ -188,7 +214,54 @@ impl OverlayState {
             hits: Vec::new(),
             cache: None,
             pinned: false,
+            joining_progress: 0.0,
+            presented: Arc::default(),
+            reveal: Reveal::default(),
         }
+    }
+
+    /// Progress through the reveal, or `None` when there is none to show.
+    ///
+    /// Clocked from the first frame drawn after the first decoded frame, not
+    /// from the tracker's transition: the sink can hold that frame for its
+    /// presentation time, and a dissolve timed from the event would be half
+    /// over before anything was on screen. Video that never had a joining
+    /// surface (the plain preview, the host's monitor) never starts one.
+    fn reveal_phase(&mut self, now: Instant) -> Option<f32> {
+        if self.reveal.finished || self.connection.snapshot() != Some(ConnectionStage::Connected) {
+            return None;
+        }
+        if !self.animations_enabled {
+            self.reveal.finished = true;
+            return None;
+        }
+        let first_draw = *self.reveal.first_draw.get_or_insert(now);
+        let on_screen = self.presented.load(std::sync::atomic::Ordering::Acquire)
+            || now.saturating_duration_since(first_draw) >= REVEAL_PRESENT_WAIT;
+        if !on_screen {
+            // Hold the handed-over surface until the picture is visible.
+            return Some(0.0);
+        }
+        if let Some(last) = self.reveal.last {
+            let elapsed =
+                crate::motion::progress(now.saturating_duration_since(last), crate::motion::REVEAL);
+            self.reveal.progress += elapsed.min(REVEAL_STEP);
+        }
+        self.reveal.last = Some(now);
+        if self.reveal.progress >= 1.0 {
+            self.reveal.finished = true;
+            self.reveal.art = None;
+            // The controls woke when the source size arrived, underneath the
+            // dissolve. Restart their idle clock so they stay a full beat
+            // once the picture is actually visible.
+            self.wake_at(now);
+            return None;
+        }
+        Some(self.reveal.progress)
+    }
+
+    fn revealing(&self) -> bool {
+        self.reveal.first_draw.is_some() && !self.reveal.finished
     }
 
     pub fn visible(&self) -> bool {
@@ -579,9 +652,10 @@ impl OverlayState {
     }
 
     fn needs_idle_redraw(&self) -> bool {
-        self.cache.as_ref().is_none_or(|cached| {
-            cached.key != self.render_key(self.connection_stage(), self.opacity())
-        })
+        self.revealing()
+            || self.cache.as_ref().is_none_or(|cached| {
+                cached.key != self.render_key(self.connection_stage(), self.opacity())
+            })
     }
 }
 
