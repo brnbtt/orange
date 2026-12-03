@@ -2848,7 +2848,11 @@ mod tests {
     }
 
     #[test]
-    fn app_icon_keeps_a_bold_open_mark_across_windows_sizes() {
+    fn app_icon_is_a_bold_tile_with_a_light_mark_at_every_windows_size() {
+        // The 1.3.1 icon was a dark tile with thin scanlines that faded next to
+        // the taskbar's bright neighbours, and its 1.3.2 replacement was a
+        // bare crescent with no silhouette. This holds the current design to
+        // what fixed both: a filled orange tile with a clear light mark.
         for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
             let frame = icon_frame(size);
             let size = u32::from(size);
@@ -2858,26 +2862,26 @@ mod tests {
             assert!(
                 [(0, 0), (0, edge), (edge, 0), (edge, edge)]
                     .into_iter()
-                    .all(|(x, y)| frame.get_pixel(x, y).0[3] == 0),
-                "{size}px frame should have transparent corners"
-            );
-            assert!(
-                (size / 2..size).all(|x| frame.get_pixel(x, size / 2).0[3] == 0),
-                "{size}px frame should open through to its right edge"
+                    .all(|(x, y)| frame.get_pixel(x, y).0[3] < 64),
+                "{size}px frame should have rounded, transparent corners"
             );
 
-            // Count the bright, mostly opaque artwork. The old thin lines
-            // occupied less than 8% of the frame and faded on the taskbar.
-            let orange_pixels = frame
-                .pixels()
-                .filter(|pixel| {
-                    let [red, green, blue, alpha] = pixel.0;
-                    alpha >= 224 && red >= 200 && green >= 60 && red > green && green > blue
-                })
-                .count() as u32;
+            let count = |keep: fn([u8; 4]) -> bool| {
+                frame.pixels().filter(|pixel| keep(pixel.0)).count() as u32
+            };
+            let orange = count(|[red, green, blue, alpha]| {
+                alpha >= 224 && red >= 200 && green >= 50 && red > green && green > blue
+            });
+            let light = count(|[red, green, blue, alpha]| {
+                alpha >= 224 && red >= 235 && green >= 210 && blue >= 180
+            });
             assert!(
-                orange_pixels >= size * size / 3,
-                "{size}px mark is too sparse ({orange_pixels} bright orange pixels)"
+                orange >= size * size / 3,
+                "{size}px tile is too sparse ({orange} orange pixels)"
+            );
+            assert!(
+                light >= size * size / 10,
+                "{size}px mark is too faint ({light} light pixels)"
             );
         }
     }
