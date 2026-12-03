@@ -17,6 +17,7 @@ mod relay;
 mod server;
 mod social;
 mod store;
+mod usage;
 
 pub use client::{connect, SignalClient};
 pub use protocol::Signal;

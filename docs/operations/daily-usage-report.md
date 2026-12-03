@@ -1,43 +1,55 @@
 # Daily Discord usage report
 
-The repository contains a scheduled GitHub Actions workflow at
-`.github/workflows/daily-usage-report.yml`. It runs at 12:00 UTC (normally
-09:00 in Brazil) and sends a compact orange embed card to the configured
-Discord webhook.
-The workflow can also be started manually with `dry_run=true`; that collects
-and prints the message without sending it.
+The scheduled GitHub Actions workflow at `.github/workflows/daily-usage-report.yml`
+sends the Orange Daily card to the configured Discord webhook. The card covers
+the previously completed Curitiba calendar day: midnight inclusive to the
+following midnight exclusive, BRT (UTC−3). Accounts and the current beta are
+snapshots taken when the job collects them. A delayed job on the same Curitiba
+date still reports the same calendar day.
+
+Run the workflow manually with `dry_run=true` to collect and print the card
+without sending it. A normal run asks Discord to confirm that it created the
+message. Re-running a sending job can create a second message for the same
+day; the workflow has no delivery ledger.
 
 ## What the report measures
 
-The report deliberately uses facts the current Orange deployment already
-stores:
-
-- **Accounts with a valid session (30d)**: distinct account IDs in session rows
-  that have not passed the relay's existing 30-day session lifetime. This is a
-  count of valid authenticated accounts, not a count of people currently using
-  the app.
-- **Registered Discord profiles**: distinct rows in the `profile` partition of
-  the durable `sessions` table. This is the set of accounts that have reached a
-  profile-backed Orange feature, not anonymous installations.
-- **Login activity**: session rows and distinct account IDs created during the
-  preceding 24 hours. This is login activity, not a claim that each row is a
-  new person.
-- **Successful Blob GETs**: Azure Monitor Storage transaction metrics for
-  successful `GetBlob` operations during the preceding 24 hours. They include
-  the public website, manifest, installer, and other public blobs in the
-  account.
-- **Current beta**: the public `orange-beta.json` release manifest.
-
-Azure static Blob hosting does not expose a person or device identity to this
-job. Therefore the report says **unique downloaders: unavailable** instead of
-pretending that Blob GETs are the number of people who downloaded the
-installer. The current metrics also cannot distinguish installer GETs from
-website asset GETs. Add a first-party, privacy-reviewed download counter if
-exact unique installer downloads are required.
-
-Anonymous launches and stream minutes are not collected by the current Orange
-relay, so the card omits them rather than inferring usage from storage or
-authentication traffic.
+- **Hosted time** is sampled relay room time, including rooms without viewers.
+  **Viewer time** sums time per attached viewer: two simultaneous viewers for
+  one hour contribute two viewer-hours. **Hosted with a viewer** counts each
+  room only once while it has at least one viewer. The card also shows observed
+  room openings, viewer joins (including rejoins), and sampled concurrent peaks.
+  Authenticated and anonymous rooms and viewer connections are included. These
+  figures measure relay signalling; they do not establish that media reached
+  a player or played successfully.
+- **Stream coverage** shows how much of yesterday the samples represent. A
+  partially covered day reports observed activity over that coverage; missing
+  time is neither extrapolated nor filled with zero. When there are no usable
+  samples, the card says telemetry is still collecting. A missing workspace or
+  failed query shows telemetry as unavailable. A covered, idle day can show
+  measured zeros.
+- **Saved profiles** counts distinct Discord IDs in the `profile` partition of
+  the durable `sessions` table. It reflects accounts with a persisted social
+  profile, which can be created by an already signed-in client. It is not a
+  count of sign-ins, downloads, installations, or people currently using Orange.
+- **Accounts with an unexpired saved session** counts distinct Discord IDs on
+  session rows younger than the relay's 30-day lifetime at collection time.
+  Local sign-out does not remove a persisted row, storage failures can leave a
+  login in relay memory only, and the count does not measure activity.
+- **Yesterday’s sign-ins** counts persisted OAuth session creations during the
+  report day and the distinct Discord accounts on those rows. Repeat sign-ins
+  can generate multiple rows; a row can be persisted before the desktop
+  retrieves its login. Account counts use only valid Discord IDs, never the
+  session row key, which identifies a token. Counts exclude anonymous launches.
+- **Public storage traffic** shows Azure Monitor `Transactions` scoped to the
+  Blob service, filtered to successful anonymous `GetBlob` requests, with all
+  24 hourly totals required. It covers the storage account's public blobs,
+  including the manifest and installers. Static-site requests can instead appear
+  as `GetWebContent`. Retries, range requests and repeat requests can each
+  count, and Azure does not identify the installer path or unique downloaders in
+  this metric. The card omits it if the query fails or hourly data are incomplete.
+- **Current beta** is the version advertised by the public `orange-beta.json`
+  manifest at collection time. It does not measure which versions people use.
 
 ## One-time Azure setup
 
@@ -84,6 +96,14 @@ environment or a different branch trust. OIDC setup is intentionally left as
 an Azure identity-administration step rather than creating credentials from a
 workflow run.
 
+For stream telemetry, set the GitHub repository variable
+`ORANGE_USAGE_WORKSPACE_ID` to the Container Apps Log Analytics workspace ID
+(`customerId`). The workflow passes the variable to the reporter. Grant
+the workflow identity query access to that workspace, for example **Log
+Analytics Reader** scoped to the workspace. The report queries `orange-relay` by
+default. The account and storage portions still run if stream telemetry is not
+configured or cannot be queried.
+
 ## GitHub secrets
 
 Set these four repository secrets. The webhook is entered interactively so it
@@ -109,8 +129,13 @@ gh workflow run daily-usage-report.yml --repo brnbtt/orange -f dry_run=true
 gh run watch --repo brnbtt/orange
 ```
 
-The workflow's Azure CLI commands set `AZURE_CORE_OUTPUT=none`; only the
-specific JSON responses consumed by the Node script are captured, and table
-rows are never printed. A normal run fails rather than sending a misleading
-report if the table query or Azure login fails. Optional metrics that are
-unavailable are omitted from the card.
+The workflow sets `AZURE_CORE_OUTPUT=none`; the reporter explicitly captures
+JSON from its queries without printing table rows or individual relay log
+records. A normal run fails if Azure login or a required Table query fails,
+including an invalid page, looping marker, or pagination limit. Storage traffic
+is optional; the card reports stream and beta availability separately.
+
+Check the workflow's **state** as well as its run history if no card arrives.
+GitHub can disable public-repository schedules after prolonged inactivity, and
+can delay scheduled jobs. Inspect the state with `gh api
+repos/brnbtt/orange/actions/workflows/daily-usage-report.yml --jq .state`.

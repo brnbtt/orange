@@ -63,6 +63,12 @@ pub async fn serve(addr: &str) -> Result<()> {
     };
 
     let app = router(state);
+    let app = if let Some(usage) = crate::usage::Meter::from_env() {
+        tokio::spawn(usage.clone().flush_completed_minutes());
+        app.layer(axum::Extension(usage))
+    } else {
+        app
+    };
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -699,14 +705,19 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, State(app): State<AppState>) -> impl IntoResponse {
-    ws_upgrade_with_limit(ws, app, CONNECTIONS.clone())
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    State(app): State<AppState>,
+    usage: Option<axum::Extension<Arc<crate::usage::Meter>>>,
+) -> impl IntoResponse {
+    ws_upgrade_with_limit(ws, app, CONNECTIONS.clone(), usage.map(|usage| usage.0))
 }
 
 fn ws_upgrade_with_limit(
     ws: WebSocketUpgrade,
     app: AppState,
     connections: Arc<Semaphore>,
+    usage: Option<Arc<crate::usage::Meter>>,
 ) -> Response {
     let Ok(permit) = connections.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -714,13 +725,13 @@ fn ws_upgrade_with_limit(
     ws.max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            handle_socket(socket, app).await;
+            handle_socket(socket, app, usage).await;
         })
         .into_response()
 }
 
-async fn handle_socket(socket: WebSocket, app: AppState) {
-    if let Err(err) = handle_peer(socket, app.rooms, app.auth).await {
+async fn handle_socket(socket: WebSocket, app: AppState, usage: Option<Arc<crate::usage::Meter>>) {
+    if let Err(err) = handle_peer(socket, app.rooms, app.auth, usage).await {
         eprintln!("[signal] peer disconnected: {err}");
     }
 }
@@ -854,7 +865,7 @@ mod tests {
         ws: WebSocketUpgrade,
         State((app, connections)): State<(AppState, Arc<tokio::sync::Semaphore>)>,
     ) -> Response {
-        ws_upgrade_with_limit(ws, app, connections)
+        ws_upgrade_with_limit(ws, app, connections, None)
     }
 
     #[tokio::test]

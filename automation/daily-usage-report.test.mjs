@@ -6,57 +6,171 @@ import { fileURLToPath } from 'node:url';
 import {
   buildCard,
   collectUsage,
-  normalizeRows,
   postWebhook,
-  sumMetric,
+  queryTableRows,
+  sumBlobGets,
   validateWebhookUrl,
 } from './daily-usage-report.mjs';
 
-test('normalizes Azure CLI table results', () => {
-  assert.deepEqual(normalizeRows({ items: [{ RowKey: 'one' }] }), [{ RowKey: 'one' }]);
-  assert.deepEqual(normalizeRows([{ RowKey: 'two' }]), [{ RowKey: 'two' }]);
-  assert.deepEqual(normalizeRows({ value: [{ RowKey: 'three' }] }), [{ RowKey: 'three' }]);
+const start = new Date('2026-09-06T03:00:00Z');
+const end = new Date('2026-09-07T03:00:00Z');
+// It is still September 7 in Curitiba, despite the UTC date having advanced.
+const now = new Date('2026-09-08T02:59:59Z');
+const config = {
+  account: 'orange',
+  resourceGroup: 'orange-rg',
+  table: 'sessions',
+  subscriptionId: 'test-subscription',
+  manifestUrl: 'https://example.invalid/manifest.json',
+  workspace: 'test-workspace',
+};
+const emptyPage = { items: [], nextMarker: {} };
+const fetchRelease = async () => ({
+  ok: true,
+  json: async () => ({ schema: 1, channel: 'beta', version: '1.1.0' }),
 });
 
-test('sums Azure Monitor totals without treating missing data as an error', () => {
-  assert.equal(
-    sumMetric({
-      timeseries: [{ data: [{ total: 2 }, { total: 3 }] }],
-    }),
-    5,
+function blobMetric(total = 0) {
+  return { value: [{
+    name: { value: 'Transactions' },
+    errorCode: 'Success',
+    timeseries: [{ data: Array.from({ length: 24 }, (_, hour) => ({
+      timeStamp: new Date(start.getTime() + hour * 3_600_000).toISOString(),
+      total: hour === 0 ? total : 0,
+    })) }],
+  }] };
+}
+
+test('requires a complete set of Azure Monitor buckets and preserves measured zero', () => {
+  assert.equal(sumBlobGets(blobMetric(17), start, end), 17);
+  assert.equal(sumBlobGets(blobMetric(), start, end), 0);
+  assert.equal(sumBlobGets(null, start, end), null);
+  const sparse = blobMetric();
+  sparse.value[0].timeseries[0].data.pop();
+  assert.equal(sumBlobGets(sparse, start, end), null);
+  const duplicate = blobMetric();
+  duplicate.value[0].timeseries[0].data[1].timeStamp = start.toISOString();
+  assert.equal(sumBlobGets(duplicate, start, end), null);
+  const missing = blobMetric();
+  missing.value[0].timeseries[0].data[23].total = null;
+  assert.equal(sumBlobGets(missing, start, end), null);
+  const failed = blobMetric();
+  failed.value[0].errorCode = 'Failure';
+  assert.equal(sumBlobGets(failed, start, end), null);
+});
+
+test('fails on malformed or looping Table pagination instead of posting partial counts', () => {
+  const query = (runAz) => queryTableRows({
+    account: config.account,
+    table: config.table,
+    filter: "PartitionKey eq 'profile'",
+    select: ['RowKey'],
+    runAz,
+  });
+  for (const payload of [null, [], { items: [] }, { items: [{ RowKey: '1' }], nextMarker: 'next' }]) {
+    assert.throws(() => query(() => payload), /invalid page/);
+  }
+  assert.throws(
+    () => query(() => ({ items: [], nextMarker: { PartitionKey: 'profile' } })),
+    /invalid continuation marker/,
   );
-  assert.equal(sumMetric({ timeseries: [] }), 0);
-  assert.equal(sumMetric(null), 0);
+  const markers = ['a', 'b', 'a'];
+  assert.throws(() => query(() => ({
+    items: [{ RowKey: '1' }], nextMarker: { nextrowkey: markers.shift() },
+  })), /repeated a continuation marker/);
 });
 
-test('builds a compact orange Discord card from available data', () => {
-  const card = buildCard({
-    asOf: new Date('2026-09-07T12:00:00Z'),
-    validSessionAccounts: 12,
-    loginAccounts: 2,
-    blobGets: 17,
-    release: { version: '1.0.9' },
+test('uses the completed Curitiba day, real pagination, and canonical distinct Discord IDs', async () => {
+  const timestamp = (value) => String(Date.parse(value) / 1000);
+  const session = (Id, time) => ({ Id, RowKey: 'not-an-account', CreatedAt: timestamp(time) });
+  const id = '9007199254740992';
+  const otherId = '9007199254740993';
+  const calls = [];
+  const runAz = (args) => {
+    calls.push(args);
+    if (args[0] === 'monitor') return blobMetric(17);
+    if (args.includes("PartitionKey eq 'profile'")) {
+      return args.includes('--marker')
+        ? { items: [{ RowKey: id }, { RowKey: otherId }, { RowKey: 'invalid' }], nextMarker: {} }
+        : { items: [], nextMarker: { nextpartitionkey: 'profile', nextrowkey: 'continuation=' } };
+    }
+    return { items: [
+      session(id, '2026-09-06T03:00:00Z'),
+      session(id, '2026-09-06T03:00:01Z'),
+      session(otherId, '2026-09-07T02:59:59Z'),
+      session(undefined, '2026-09-07T02:59:59Z'),
+      session('00042', '2026-09-07T02:59:59Z'),
+      session('3', '2026-09-07T03:00:00Z'),
+      session('4', '2026-09-06T02:59:59Z'),
+      session('5', '2026-08-09T02:59:59Z'),
+      session('6', '2026-08-09T03:00:00Z'),
+      session('7', '2026-09-08T03:00:00Z'),
+      { Id: '8', CreatedAt: '20260907' + 'x' },
+    ], nextMarker: {} };
+  };
+  const data = await collectUsage({
+    now, config, runAz, fetchImpl: fetchRelease,
+    collectStreamUsage: async (request) => {
+      assert.deepEqual(request, { workspace: config.workspace, appName: 'orange-relay', start, end, runAz });
+      return {
+        roomMs: 4_680_000, viewerMs: 5_400_000, watchedRoomMs: 2_400_000,
+        streamsStarted: 2, viewerJoins: 4, peakRooms: 1, peakViewers: 3, coverageMs: 64_800_000,
+      };
+    },
   });
-  assert.equal(card.embeds[0].color, 0xff5a1f);
-  assert.deepEqual(card.embeds[0].fields.map(({ name }) => name), [
-    '👤 Users',
-    '⬇️ Download activity',
-    '🚀 Release',
-  ]);
-  assert.match(card.embeds[0].fields[0].value, /12.*valid accounts/);
-  assert.match(card.embeds[0].fields[2].value, /v1\.0\.9/);
+  assert.deepEqual(data.start, start);
+  assert.deepEqual(data.end, end);
+  assert.deepEqual(calls[1].slice(-3), ['--marker', 'nextpartitionkey=profile', 'nextrowkey=continuation=']);
+  assert.deepEqual(calls[2].slice(calls[2].indexOf('--select') + 1, -2), ['PartitionKey', 'Id', 'CreatedAt']);
+  const metric = calls[3];
+  assert.match(metric[metric.indexOf('--resource') + 1], /\/blobServices\/default$/);
+  assert.equal(metric[metric.indexOf('--start-time') + 1], start.toISOString());
+  assert.equal(metric[metric.indexOf('--end-time') + 1], end.toISOString());
+  assert.equal(metric[metric.indexOf('--filter') + 1], "ApiName eq 'GetBlob' and ResponseType eq 'Success' and Authentication eq 'Anonymous'");
+  assert.equal(data.registeredProfiles, 2);
+  assert.equal(data.validSessionAccounts, 5);
+  assert.equal(data.loginAccounts, 2);
+  assert.equal(data.loginSessions, 5);
+  const [embed] = buildCard(data).embeds;
+  assert.equal(embed.color, 0xff5a1f);
+  assert.match(embed.description, /Yesterday in Curitiba — September 6, 2026.*\nSep 6, 00:00 → Sep 7, 00:00 BRT \(UTC−3\)/);
+  assert.match(embed.fields[0].value, /1h 18m.*hosted.*1h 30m.*viewer time/);
+  assert.match(embed.fields[0].value, /40m.*at least one viewer/);
+  assert.match(embed.fields[0].value, /18h of 24h.*sampled/);
+  assert.match(embed.fields[1].value, /2.*saved profiles\n.*5.*unexpired saved session/);
+  assert.match(embed.fields[2].value, /2.*Discord accounts\n.*5.*saved sign-in sessions/);
+  assert.equal(embed.fields[3].value, '**v1.1.0**');
+  assert.match(embed.fields[4].value, /17.*successful anonymous Blob GET requests/);
 });
 
-test('omits unavailable metrics instead of rendering unavailable card fields', () => {
-  const card = buildCard({
-    asOf: new Date('2026-09-07T12:00:00Z'),
-    validSessionAccounts: 2,
-    loginAccounts: 1,
-    blobGets: null,
-    release: null,
+test('separates unavailable streams, collecting, and a sampled day with no streams', async () => {
+  const runAz = (args) => {
+    if (args[0] === 'monitor') throw new Error('test metric error');
+    return emptyPage;
+  };
+  const getCard = async (result, workspace = config.workspace) => buildCard(await collectUsage({
+    now, config: { ...config, workspace }, runAz, fetchImpl: async () => ({ ok: false }),
+    collectStreamUsage: async () => {
+      if (result instanceof Error) throw result;
+      return result;
+    },
+  })).embeds[0];
+  const unavailable = await getCard(new Error('test workspace error'));
+  const unconfigured = await getCard(null, '');
+  const collecting = await getCard(null);
+  const invalid = await getCard({ coverageMs: 900 });
+  const idle = await getCard({
+    roomMs: 0, viewerMs: 0, watchedRoomMs: 0, streamsStarted: 0,
+    viewerJoins: 0, peakRooms: 0, peakViewers: 0, coverageMs: 86_400_000,
   });
-  assert.deepEqual(card.embeds[0].fields.map(({ name }) => name), ['👤 Users']);
-  assert.doesNotMatch(JSON.stringify(card), /unavailable|egress/i);
+  assert.match(unavailable.fields[0].value, /unavailable/);
+  assert.match(unconfigured.fields[0].value, /unavailable/);
+  assert.match(collecting.fields[0].value, /collecting.*no usable samples/);
+  assert.match(invalid.fields[0].value, /collecting.*no usable samples/);
+  assert.match(idle.fields[0].value, /0m.*hosted.*0m.*viewer time/);
+  assert.match(idle.fields[0].value, /Coverage: \*\*24h\*\*/);
+  assert.equal(unavailable.fields.length, 4);
+  assert.equal(unavailable.fields[3].value, 'Version unavailable');
 });
 
 test('rejects non-Discord webhook URLs', () => {
@@ -64,87 +178,25 @@ test('rejects non-Discord webhook URLs', () => {
   assert.throws(() => validateWebhookUrl('http://discord.com/api/webhooks/1/token'), /HTTPS/);
 });
 
-test('collects paginated account/session rows and filtered storage metrics', async () => {
-  const now = new Date('2026-09-07T12:00:00Z');
-  const seconds = (value) => Math.floor(new Date(value).getTime() / 1000);
-  const azCalls = [];
-  const pages = new Map();
-  const runAz = (args) => {
-    azCalls.push(args);
-    if (args[0] === 'storage' && args[1] === 'entity') {
-      const filter = args[args.indexOf('--filter') + 1];
-      const key = filter.includes('profile') ? 'profile' : 'session';
-      const page = pages.get(key) || 0;
-      pages.set(key, page + 1);
-      if (key === 'profile') {
-        return page === 0
-          ? { items: [{ RowKey: '1' }], nextMarker: { nextpartitionkey: 'profile', nextrowkey: 'next' } }
-          : { items: [{ RowKey: '2' }] };
-      }
-      const values = [
-        { RowKey: 'a', Id: '10', CreatedAt: String(seconds('2026-09-07T11:00:00Z')) },
-        { RowKey: 'b', Id: '10', CreatedAt: String(seconds('2026-09-06T13:00:00Z')) },
-      ];
-      return page === 0
-        ? { items: values.slice(0, 1), nextMarker: { nextpartitionkey: 'session', nextrowkey: 'next' } }
-        : { items: values.slice(1) };
-    }
-    if (args[0] === 'monitor' && args[args.indexOf('--metrics') + 1] === 'Transactions') {
-      return [{ timeseries: [{ data: [{ total: 7 }] }] }];
-    }
-    throw new Error(`unexpected az call: ${args.join(' ')}`);
-  };
-  const fetchImpl = async () => ({
-    ok: true,
-    json: async () => ({ schema: 1, channel: 'beta', version: '1.0.9' }),
-  });
-
-  const data = await collectUsage({
-    now,
-    runAz,
-    fetchImpl,
-    config: {
-      account: 'orange',
-      resourceGroup: 'orange-rg',
-      table: 'sessions',
-      subscriptionId: 'test-subscription',
-      manifestUrl: 'https://example.invalid/manifest.json',
-    },
-  });
-
-  assert.equal(data.validSessionAccounts, 1);
-  assert.equal(data.registeredProfiles, 2);
-  assert.equal(data.durableSessions, 2);
-  assert.equal(data.loginSessions, 2);
-  assert.equal(data.loginAccounts, 1);
-  assert.equal(data.blobGets, 7);
-  const sessionFilter = azCalls.find(
-    (args) => args.includes("PartitionKey eq 'session'") && args.includes('--marker'),
-  );
-  assert.ok(sessionFilter);
-  const metricFilters = azCalls
-    .filter((args) => args[0] === 'monitor')
-    .map((args) => args[args.indexOf('--filter') + 1]);
-  assert.deepEqual(metricFilters, ["ApiName eq 'GetBlob' and ResponseType eq 'Success'"]);
-});
-
-test('posts only the Discord card payload to a webhook', async () => {
+test('requests a confirmed Discord message and avoids disclosing transport errors', async () => {
   let request;
-  const payload = buildCard({
-    asOf: new Date('2026-09-07T12:00:00Z'),
-    validSessionAccounts: 2,
-    loginAccounts: 1,
-  });
+  const payload = { embeds: [{ title: 'test' }] };
   await postWebhook(
-    'https://discord.com/api/webhooks/123/token',
+    'https://discord.com/api/webhooks/123/token?thread_id=456&wait=false',
     payload,
     async (url, options) => {
       request = { url, options };
-      return { ok: true, status: 204 };
+      return { ok: true, status: 200 };
     },
   );
   assert.equal(request.url.hostname, 'discord.com');
+  assert.equal(request.url.searchParams.get('wait'), 'true');
+  assert.equal(request.url.searchParams.get('thread_id'), '456');
+  assert.equal(request.options.redirect, 'error');
   assert.deepEqual(JSON.parse(request.options.body), payload);
+  await assert.rejects(postWebhook('https://discord.com/api/webhooks/123/token', payload, async () => {
+    throw new Error('test transport error with credential');
+  }), { message: 'Discord webhook request failed' });
 });
 
 test('workflow schedules the report without embedding credentials', () => {

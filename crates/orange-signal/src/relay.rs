@@ -3,6 +3,7 @@ use crate::server;
 use crate::{
     auth::{self, Identity},
     protocol::Signal,
+    usage::{Change, Meter},
 };
 use anyhow::{bail, Result};
 use axum::extract::ws::{Message, WebSocket};
@@ -531,7 +532,12 @@ mod presence_tests {
 }
 
 /// Serve one connected peer for its lifetime.
-pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Auth) -> Result<()> {
+pub(crate) async fn handle_peer(
+    socket: WebSocket,
+    rooms: Rooms,
+    auth: auth::Auth,
+    usage: Option<Arc<Meter>>,
+) -> Result<()> {
     let (mut sink, mut source) = socket.split();
     let (messages, mut rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAPACITY);
     let (disconnect, mut disconnect_rx) = tokio::sync::watch::channel(false);
@@ -616,7 +622,7 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
                     let host_avatar = identity.as_ref().and_then(|i| i.avatar_url.clone());
                     let code = {
                         let mut rooms = rooms.lock().await;
-                        insert_room_with_code(
+                        let code = insert_room_with_code(
                             &mut rooms,
                             Room {
                                 host: Some(tx.clone()),
@@ -628,7 +634,11 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
                                 viewers: HashMap::new(),
                             },
                             generate_code,
-                        )
+                        );
+                        if let Some(usage) = &usage {
+                            usage.record(Change::RoomOpened);
+                        }
+                        code
                     };
                     joined = Some((code.clone(), Role::Host));
                     tx.try_send(Message::Text(
@@ -676,8 +686,12 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
                             }
                             // Keep the room lock through insertion so the host
                             // cannot route its first reply before we attach.
+                            let first = room.viewers.is_empty();
                             room.viewers
                                 .insert(peer.clone(), Viewer { tx: tx.clone(), id });
+                            if let Some(usage) = &usage {
+                                usage.record(Change::ViewerJoined { first });
+                            }
                             joined = Some((code, Role::Viewer(peer)));
                             tx.try_send(Message::Text(
                                 Signal::StreamInfo {
@@ -741,7 +755,16 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
 
     match joined {
         Some((code, Role::Host)) => {
-            let room = rooms.lock().await.remove(&code);
+            let room = {
+                let mut rooms = rooms.lock().await;
+                let room = rooms.remove(&code);
+                if let (Some(usage), Some(room)) = (&usage, &room) {
+                    usage.record(Change::RoomClosed {
+                        viewers: room.viewers.len() as u64,
+                    });
+                }
+                room
+            };
             if let Some(room) = room {
                 for viewer in room.viewers.into_values() {
                     let _ = viewer.tx.try_send(Message::Text(
@@ -757,7 +780,12 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
         Some((code, Role::Viewer(peer))) => {
             let mut rooms = rooms.lock().await;
             if let Some(room) = rooms.get_mut(&code) {
-                room.viewers.remove(&peer);
+                let removed = room.viewers.remove(&peer);
+                if let (Some(usage), Some(_)) = (&usage, removed) {
+                    usage.record(Change::ViewerLeft {
+                        last: room.viewers.is_empty(),
+                    });
+                }
                 if let Some(host) = &room.host {
                     let _ =
                         host.try_send_to_host(Message::Text(Signal::ViewerLeft { peer }.to_json()));

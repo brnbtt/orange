@@ -20,6 +20,7 @@ COPY --from=build /app/target/release/orange-relay /usr/local/bin/orange-relay
 
 # Container Apps injects PORT; the default matches local runs.
 ENV PORT=9000
+ENV ORANGE_USAGE_LOGS=1
 EXPOSE 9000
 
 # Unprivileged: the relay needs nothing from the host.
