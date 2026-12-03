@@ -1,1 +1,33 @@
-1 ICON "../../assets/icon.ico"
+// Resource ID 1 is the icon Explorer shows for the media executable.
+1 ICON "@ICON@"
+
+// Windows Firewall reads FileDescription to give the media child a friendly
+// name. These descriptive fields are not a verified publisher identity; that
+// still requires a valid Authenticode signature.
+// The build script fills these placeholders from Cargo package metadata.
+1 VERSIONINFO
+FILEVERSION     @VERSION_COMMAS@
+PRODUCTVERSION  @VERSION_COMMAS@
+FILEOS          0x4L
+FILETYPE        0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Bruno Bett"
+            VALUE "FileDescription",  "orange"
+            VALUE "FileVersion",      "@VERSION@"
+            VALUE "InternalName",     "orange"
+            VALUE "OriginalFilename", "@ORIGINAL_FILENAME@"
+            VALUE "ProductName",      "orange"
+            VALUE "ProductVersion",   "@VERSION@"
+            VALUE "LegalCopyright",   "MIT licensed"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        // US English, Unicode.
+        VALUE "Translation", 0x409, 1200
+    END
+END
