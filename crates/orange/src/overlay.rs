@@ -16,6 +16,14 @@
 //! space at the last moment. D3D11 uses PAR-corrected dimensions for overlay
 //! rectangles, then scales them to the window. Authoring in video pixels would
 //! make the controls shrink on a 4K stream and swell on a 720p one.
+//! `OverlayState::ui_scale` is the one place that size is decided, from the
+//! display scaling and the visible picture's size only.
+//!
+//! Controls anchor to the visible picture, not the window. The sink only
+//! composites overlay rectangles inside the picture's own viewport, so a
+//! control anchored to a letterboxed window's edge would be cut off in the
+//! black bars; anchored to the picture, every corner control is always drawn,
+//! and it stays the same distance from the picture's edges for any stream.
 //!
 //! Each cluster is composited as its own rectangle. Nothing rasterises a
 //! full-frame pixmap: soft corner shading uses separate fixed-size textures
@@ -57,6 +65,28 @@ const STATUS_IDLE: f32 = 0.45;
 const STATUS_IDLE_UNFOCUSED: f32 = 0.36;
 /// One breath of the live dot.
 const BREATH: Duration = crate::motion::BREATH;
+
+/// The overlay's size relative to the client app's type scale. Viewers found
+/// the 1:1 controls small on a picture they watch from further away.
+pub(crate) const OVERLAY_SCALE: f32 = 1.22;
+/// The logical room the full layout wants: two control rows, the status pill
+/// beside the close button, and a usable volume slider. Smaller visible
+/// pictures shrink the overlay toward it rather than crowding or clipping.
+const ROOMY: (f32, f32) = (360.0, 200.0);
+/// The furthest that shrinking goes; below this the layout drops pieces
+/// (the co-viewer list, the slider) instead of becoming unreadable.
+const MIN_SHRINK: f32 = 0.62;
+
+/// Physical pixels per logical overlay unit for a visible picture of
+/// `visible` physical pixels on a display at `dpi` scaling.
+///
+/// Shared by the overlay and the joining surface's window chrome, so the
+/// close button sits in exactly the same place before and after video.
+pub(crate) fn ui_scale_for(visible: (f32, f32), dpi: f32) -> f32 {
+    let base = dpi.max(0.5) * OVERLAY_SCALE;
+    let room = (visible.0 / base / ROOMY.0).min(visible.1 / base / ROOMY.1);
+    base * room.clamp(MIN_SHRINK, 1.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -518,31 +548,51 @@ impl OverlayState {
         self.display.unwrap_or(self.video)
     }
 
-    /// Display-space pixels per unit of design.
+    /// Physical pixels per logical overlay unit.
     ///
-    /// Two conversions. The sink letterboxes to preserve aspect, so the
-    /// picture is scaled by `min(cw/vw, ch/vh)` on its way to the window;
-    /// dividing by that cancels it out. And client sizes are physical pixels,
-    /// so display scaling has to be applied on top or the controls come out
-    /// smaller the more zoomed-in the desktop is.
-    fn scale(&self) -> f32 {
+    /// The one place the overlay's size is decided: display scaling times the
+    /// overlay's own size, eased down only when the visible picture is too
+    /// small to hold the layout. It depends on the window and the monitor,
+    /// never on the stream's resolution; the stream only decides how big the
+    /// visible picture is inside the window.
+    pub(crate) fn ui_scale(&self) -> f32 {
+        let dpi = if self.dpi > 0.0 { self.dpi } else { 1.0 };
+        match self.fit() {
+            Some(fit) => {
+                let (vw, vh) = self.display_size();
+                ui_scale_for((vw as f32 * fit, vh as f32 * fit), dpi)
+            }
+            None => dpi * OVERLAY_SCALE,
+        }
+    }
+
+    /// How the sink scales the picture into the window: `min(cw/vw, ch/vh)`.
+    fn fit(&self) -> Option<f32> {
         let (vw, vh) = self.display_size();
         let (cw, ch) = self.client;
-        let dpi = if self.dpi > 0.0 { self.dpi } else { 1.0 };
-        if vw == 0 || vh == 0 {
-            return dpi;
+        if vw == 0 || vh == 0 || cw == 0 || ch == 0 {
+            return None;
         }
-        if cw == 0 || ch == 0 {
+        Some((cw as f32 / vw as f32).min(ch as f32 / vh as f32)).filter(|fit| *fit > 0.0)
+    }
+
+    /// Display-space pixels per logical overlay unit.
+    ///
+    /// The sink letterboxes to preserve aspect, so the picture is scaled by
+    /// `fit` on its way to the window; dividing by it cancels that out, so a
+    /// control is the same number of screen pixels whatever the stream's
+    /// resolution or pixel aspect.
+    fn scale(&self) -> f32 {
+        let (vw, vh) = self.display_size();
+        if vw == 0 || vh == 0 {
+            return self.ui_scale();
+        }
+        match self.fit() {
+            Some(fit) => self.ui_scale() / fit,
             // The window has not reported a size yet. Assume a roughly 1080p
             // display rather than 1:1, which would make 4K controls unusably
             // small for the frame or two before WM_SIZE arrives.
-            return dpi * (vh as f32 / 1080.0).max(1.0);
-        }
-        let fit = (cw as f32 / vw as f32).min(ch as f32 / vh as f32);
-        if fit > 0.0 {
-            dpi / fit
-        } else {
-            dpi
+            None => self.ui_scale() * (vh as f32 / 1080.0).max(1.0),
         }
     }
 

@@ -194,24 +194,30 @@ mod tests {
             state.dpi = 1.0;
             state.pinned = true;
             let composition = render(&mut state).unwrap();
-            // Independent screen projection: the close artwork must be 18px
-            // from the picture's right/top edges and remain 40px square,
-            // even though its decorative scrim reaches farther.
+            // Independent screen projection: the close artwork must sit 18
+            // logical px from the picture's right/top edges and stay 40
+            // square, both at the overlay's scale (22% larger since viewers
+            // asked for bigger controls), even though its scrim reaches
+            // farther.
             let fit = (1280.0 / display.0 as f32).min(720.0 / display.1 as f32);
+            let (side, margin) = (
+                40.0 * crate::overlay::OVERLAY_SCALE,
+                18.0 * crate::overlay::OVERLAY_SCALE,
+            );
             let (x, y, w, h) = composition
                 .iter()
                 .map(|rectangle| rectangle.render_rectangle())
                 .find(|&(x, y, w, h)| {
                     x as u32 > display.0 / 2
                         && y > 0
-                        && (w as f32 * fit - 40.0).abs() <= 1.0
-                        && (h as f32 * fit - 40.0).abs() <= 1.0
+                        && (w as f32 * fit - side).abs() <= 1.0
+                        && (h as f32 * fit - side).abs() <= 1.0
                 })
                 .unwrap();
-            assert!(((display.0 as f32 - (x as f32 + w as f32)) * fit - 18.0).abs() <= 1.0);
-            assert!((y as f32 * fit - 18.0).abs() <= 1.0);
-            assert!((w as f32 * fit - 40.0).abs() <= 1.0);
-            assert!((h as f32 * fit - 40.0).abs() <= 1.0);
+            assert!(((display.0 as f32 - (x as f32 + w as f32)) * fit - margin).abs() <= 1.0);
+            assert!((y as f32 * fit - margin).abs() <= 1.0);
+            assert!((w as f32 * fit - side).abs() <= 1.0);
+            assert!((h as f32 * fit - side).abs() <= 1.0);
             assert_eq!(state.quality_label(None), "1080p60");
         }
     }

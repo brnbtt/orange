@@ -773,7 +773,7 @@ unsafe fn invalidate_surface(hwnd: HWND, everything: bool) {
         ctx.surface.borrow().chrome_moving(Instant::now())
     });
     if chrome == Some(true) {
-        let reach = ((18.0 + 40.0 + 2.0) * dpi).ceil() as i32;
+        let reach = connection_surface::chrome_reach(width, height, dpi).ceil() as i32;
         let close = RECT {
             left: width as i32 - reach,
             top: 0,

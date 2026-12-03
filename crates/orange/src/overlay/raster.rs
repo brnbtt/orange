@@ -489,7 +489,7 @@ fn render_controls(state: &mut OverlayState) -> Option<gst_video::VideoOverlayCo
     let layout = Layout {
         frame: (vw as f32, vh as f32),
         render_scale: state.scale(),
-        raster_scale: state.dpi.max(1.0),
+        raster_scale: state.ui_scale(),
         alpha,
         now,
     };
@@ -1731,6 +1731,286 @@ mod tests {
         assert!(!state.hits.is_empty());
     }
 
+    /// Stream shapes the viewer meets: common resolutions of one aspect, the
+    /// square, ultrawide, 16:10 and 4:3 cases, and two whose pixels are not
+    /// square (a GPU-scaled ultrawide sent as 1920x1080 at 4:3 pixels, and
+    /// PAL 4:3 sent as 720x576), given as (encoded size, display size).
+    const STREAMS: [((u32, u32), (u32, u32)); 11] = [
+        ((1280, 720), (1280, 720)),
+        ((1920, 1080), (1920, 1080)),
+        ((2560, 1440), (2560, 1440)),
+        ((3840, 2160), (3840, 2160)),
+        ((1080, 1080), (1080, 1080)),
+        ((3440, 1440), (3440, 1440)),
+        ((2560, 1080), (2560, 1080)),
+        ((1920, 1200), (1920, 1200)),
+        ((1600, 1200), (1600, 1200)),
+        ((1920, 1080), (2560, 1080)),
+        ((720, 576), (768, 576)),
+    ];
+
+    /// Rendered layout for one stream in one window, with every control's
+    /// rectangle in window pixels.
+    struct Placed {
+        state: OverlayState,
+        composition: gst_video::VideoOverlayComposition,
+        visible: (f32, f32, f32, f32),
+        fit: f32,
+        ui: f32,
+        controls: Vec<(Control, (f32, f32, f32, f32))>,
+    }
+
+    fn place_in_window(
+        (video, display): ((u32, u32), (u32, u32)),
+        window: (u32, u32),
+        dpi: f32,
+    ) -> Placed {
+        use orange_signal::{WatchProfile, WatchRoster};
+        let mut state = populated_state();
+        state.video = video;
+        state.display = Some(display);
+        state.client = window;
+        state.dpi = dpi;
+        state.pinned = true;
+        state.animations_enabled = false;
+        state.set_watch_roster(Some(WatchRoster {
+            others: vec![Some(WatchProfile {
+                name: "Ana".into(),
+                avatar: None,
+            })],
+            can_share_profile: true,
+            sharing_profile: false,
+        }));
+        let composition = render(&mut state).unwrap();
+        let (dw, dh) = (display.0 as f32, display.1 as f32);
+        let fit = (window.0 as f32 / dw).min(window.1 as f32 / dh);
+        let (ox, oy) = (
+            (window.0 as f32 - dw * fit) / 2.0,
+            (window.1 as f32 - dh * fit) / 2.0,
+        );
+        let controls = state
+            .hits
+            .iter()
+            .filter(|hit| hit.control != Control::AudioGap)
+            .map(|hit| {
+                (
+                    hit.control,
+                    (hit.x * fit + ox, hit.y * fit + oy, hit.w * fit, hit.h * fit),
+                )
+            })
+            .collect();
+        let ui = state.ui_scale();
+        Placed {
+            state,
+            composition,
+            visible: (ox, oy, dw * fit, dh * fit),
+            fit,
+            ui,
+            controls,
+        }
+    }
+
+    impl Placed {
+        fn rect(&self, control: Control) -> Option<(f32, f32, f32, f32)> {
+            self.controls
+                .iter()
+                .find(|(c, _)| *c == control)
+                .map(|(_, r)| *r)
+        }
+
+        /// Distance from the visible picture's nearest edges, in logical
+        /// overlay units: what the layout promises to keep constant.
+        fn anchoring(&self, control: Control) -> Option<(f32, f32, f32, f32)> {
+            let (x, y, w, h) = self.rect(control)?;
+            let (vx, vy, vw, vh) = self.visible;
+            let left = x - vx;
+            let right = vx + vw - (x + w);
+            let top = y - vy;
+            let bottom = vy + vh - (y + h);
+            let horizontal = if left < right { left } else { -right };
+            let vertical = if top < bottom { top } else { -bottom };
+            Some((
+                horizontal / self.ui,
+                vertical / self.ui,
+                w / self.ui,
+                h / self.ui,
+            ))
+        }
+    }
+
+    #[test]
+    fn controls_keep_one_on_screen_size_and_place_whatever_the_stream() {
+        // The same viewer window on the same monitor must show the same
+        // controls, the same size and the same distance from the picture's
+        // edges, whatever resolution, aspect or pixel shape is streamed; and
+        // every control must sit inside the visible picture (the only area
+        // the sink composites the overlay into) and take its own clicks.
+        gst::init().unwrap();
+        let mut roomy_pill: Option<f32> = None;
+        let anchored = [
+            Control::Close,
+            Control::Mute,
+            Control::Pin,
+            Control::Fullscreen,
+        ];
+        for window in [
+            (640, 360),
+            (960, 540),
+            (1280, 720),
+            (1920, 1200),
+            (3840, 2160),
+        ] {
+            for dpi in [1.0_f32, 1.25, 1.5, 2.0] {
+                let placed: Vec<_> = STREAMS
+                    .iter()
+                    .map(|stream| place_in_window(*stream, window, dpi))
+                    .collect();
+                let reference = &placed[1];
+                for (stream, layout) in STREAMS.iter().zip(&placed) {
+                    let case = format!("window {window:?} at {dpi}x, stream {stream:?}");
+                    let (vx, vy, vw, vh) = layout.visible;
+                    // Size comes from the display and the visible picture
+                    // only, and never shrinks below readable.
+                    let base = dpi * crate::overlay::OVERLAY_SCALE;
+                    assert!(
+                        layout.ui <= base + 1e-4 && layout.ui >= base * 0.62 - 1e-4,
+                        "{case}"
+                    );
+                    for (control, (x, y, w, h)) in &layout.controls {
+                        assert!(
+                            *x >= vx - 0.01
+                                && *y >= vy - 0.01
+                                && x + w <= vx + vw + 0.01
+                                && y + h <= vy + vh + 0.01,
+                            "{case}: {control:?} leaves the picture"
+                        );
+                        // Clicking its centre (mapped back as native input
+                        // is) lands on that control.
+                        let centre = (
+                            (x + w / 2.0 - vx) / layout.fit,
+                            (y + h / 2.0 - vy) / layout.fit,
+                        );
+                        let hit = layout.state.hit_at(centre.0, centre.1, true).unwrap();
+                        assert_eq!(hit.control, *control, "{case}");
+                    }
+                    for control in anchored {
+                        let ours = layout.anchoring(control).unwrap();
+                        let theirs = reference.anchoring(control).unwrap();
+                        for (a, b) in [
+                            (ours.0, theirs.0),
+                            (ours.1, theirs.1),
+                            (ours.2, theirs.2),
+                            (ours.3, theirs.3),
+                        ] {
+                            assert!(
+                                (a - b).abs() < 1e-3,
+                                "{case}: {control:?} {ours:?} vs {theirs:?}"
+                            );
+                        }
+                    }
+                    // The status pill keeps its corner and height, and is never
+                    // squeezed narrower than its contents, even for a square
+                    // stream in a small window on a 200% display.
+                    let full = roomy_pill.get_or_insert_with(|| {
+                        let roomy = place_in_window(STREAMS[1], (1920, 1080), 1.0);
+                        roomy.rect(Control::Stats).unwrap().2 / roomy.ui
+                    });
+                    let pill = layout.rect(Control::Stats).unwrap().2 / layout.ui;
+                    assert!((pill - *full).abs() < 0.01, "{case}: pill {pill} of {full}");
+                    let ours = layout.anchoring(Control::Stats).unwrap();
+                    let theirs = reference.anchoring(Control::Stats).unwrap();
+                    assert!(
+                        (ours.0 - theirs.0).abs() < 1e-3 && (ours.1 - theirs.1).abs() < 1e-3,
+                        "{case}"
+                    );
+                    assert!((ours.3 - theirs.3).abs() < 1e-3, "{case}");
+                    // The same visible picture means the very same pixels.
+                    if layout.visible == reference.visible {
+                        for control in anchored.iter().chain([&Control::Stats]) {
+                            let (a, b) = (
+                                layout.rect(*control).unwrap(),
+                                reference.rect(*control).unwrap(),
+                            );
+                            assert!(
+                                (a.0 - b.0).abs() < 0.01
+                                    && (a.1 - b.1).abs() < 0.01
+                                    && (a.2 - b.2).abs() < 0.01
+                                    && (a.3 - b.3).abs() < 0.01,
+                                "{case}: {control:?} {a:?} vs {b:?}"
+                            );
+                        }
+                    }
+                    // What is drawn is where it is hit: the close button's
+                    // texture lands on its hit rectangle, give or take the
+                    // whole display pixel the sink positions it by.
+                    let close = layout
+                        .state
+                        .hits
+                        .iter()
+                        .find(|hit| hit.control == Control::Close)
+                        .unwrap();
+                    assert!(
+                        layout.composition.iter().any(|rect| {
+                            let (x, y, w, h) = rect.render_rectangle();
+                            (x as f32 - close.x).abs() <= 1.0
+                                && (y as f32 - close.y).abs() <= 1.0
+                                && (w as f32 - close.w).abs() <= 1.0
+                                && (h as f32 - close.h).abs() <= 1.0
+                        }),
+                        "{case}: no drawn close button at its hit rectangle"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_overlay_is_a_fifth_larger_and_shrinks_only_for_a_cramped_picture() {
+        // Viewers asked for bigger controls. At 100% a 40px button is now
+        // about 49px; a picture too small for the layout eases it down, but
+        // never below readable, and never because of the stream itself.
+        gst::init().unwrap();
+        let roomy = place_in_window(STREAMS[1], (1280, 720), 1.0);
+        let (_, _, w, h) = roomy.rect(Control::Close).unwrap();
+        assert!((w - 40.0 * crate::overlay::OVERLAY_SCALE).abs() < 0.01 && (w - h).abs() < 0.01);
+        assert!((48.0..=50.0).contains(&w));
+        let cramped = place_in_window(STREAMS[1], (640, 360), 2.0);
+        let (_, _, w, _) = cramped.rect(Control::Close).unwrap();
+        assert!((40.0 * 2.0 * 0.62 * 1.2..40.0 * 2.0 * crate::overlay::OVERLAY_SCALE).contains(&w));
+        // The pill's contents are not clipped in the cramped picture: it is
+        // as wide, in its own units, as in a roomy one.
+        let (x, _, pill, _) = cramped.rect(Control::Stats).unwrap();
+        let (close_x, _, _, _) = cramped.rect(Control::Close).unwrap();
+        assert!(x + pill < close_x);
+        let roomy_pill = roomy.rect(Control::Stats).unwrap().2 / roomy.ui;
+        assert!((pill / cramped.ui - roomy_pill).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_joining_close_button_is_where_the_overlay_close_button_will_be() {
+        // The native surface is replaced by video under the pointer; its
+        // close button must not jump when the overlay's takes over.
+        gst::init().unwrap();
+        for window in [(640, 360), (1280, 720), (1920, 1080)] {
+            for dpi in [1.0_f32, 1.5, 2.0] {
+                let layout = place_in_window(STREAMS[1], window, dpi);
+                let (x, y, w, h) = layout.rect(Control::Close).unwrap();
+                let inside = |px: f32, py: f32| {
+                    crate::window::connection_surface::close_hit_test_for_tests(
+                        px, py, window.0, window.1, dpi,
+                    )
+                };
+                assert!(
+                    inside(x + 1.0, y + 1.0) && inside(x + w - 1.0, y + h - 1.0),
+                    "{window:?} {dpi}"
+                );
+                assert!(
+                    !inside(x - 2.0, y + h / 2.0) && !inside(x + w / 2.0, y + h + 2.0),
+                    "{window:?} {dpi}"
+                );
+            }
+        }
+    }
     #[test]
     fn live_status_expands_on_hover() {
         assert!(status_expanded(true));
