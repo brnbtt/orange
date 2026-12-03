@@ -6,6 +6,11 @@ use super::{Control, Hit, OverlayState};
 use crate::text::{self, Weight};
 
 mod roster;
+mod vignette;
+
+use vignette::Corner;
+pub(super) use vignette::ScrimCache;
+pub(crate) use vignette::VignetteTint;
 
 // Design tokens, in logical pixels: what they measure on screen at 100%
 // display scaling, whatever the stream resolution.
@@ -24,18 +29,11 @@ const DOT: f32 = 3.5;
 const TRACK_HEIGHT: f32 = 6.0;
 const KNOB: f32 = 9.0;
 
-// The app's palette, matching the client. Kept as floats because tiny-skia wants
-// them that way; the hex on the right is the value on the identity board.
-//
-// The panel is darker than the client's card surface and very nearly opaque. A
-// control panel has to read the same over a dark game and a white browser, and
-// at 0.94 the same fill looked like two different greys depending on the frame
-// behind it.
-const SURFACE: (f32, f32, f32) = (0.078, 0.078, 0.086); // #141416
-const BORDER: (f32, f32, f32) = (0.165, 0.165, 0.180); // #2a2a2e
-const CREAM: (f32, f32, f32) = (0.902, 0.878, 0.820); // #e6e0d1
-const ORANGE: (f32, f32, f32) = (1.0, 0.353, 0.122); // #ff5a1f
-const DANGER: (f32, f32, f32) = (0.937, 0.267, 0.267); // #ef4444
+// Lighter ink holds up over tinted video, including the active and danger
+// glyphs, which used to sit on nearly opaque charcoal.
+const CREAM: (f32, f32, f32) = (1.0, 0.965, 0.910);
+const ORANGE: (f32, f32, f32) = (1.0, 0.55, 0.32);
+const DANGER: (f32, f32, f32) = (1.0, 0.66, 0.61);
 
 const ICON_SPEAKER_NONE: &str = "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.64,88,164.09V91.91l56-43.55Z";
 const ICON_SPEAKER_LOW: &str = "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.64,88,164.09V91.91l56-43.55ZM208,128a39.93,39.93,0,0,1-10,26.46,8,8,0,0,1-12-10.58,24,24,0,0,0,0-31.72,8,8,0,1,1,12-10.58A40,40,0,0,1,208,128Z";
@@ -135,15 +133,20 @@ fn dot_radius(chip_height: f32) -> f32 {
     (chip_height * 0.12).clamp(3.0, DOT + 1.5)
 }
 
-/// The panel every cluster sits on.
-///
-/// Dark enough that white sits on it cleanly over white video - the scrim has
-/// to survive the worst case, not the average one - but small enough that
-/// being nearly opaque hides almost nothing.
-fn panel(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, alpha: f32) {
-    fill_round(pixmap, x, y, w, h, r, rgba(SURFACE, 0.97 * alpha));
-    if let Some(path) = rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r) {
-        stroke(pixmap, &path, rgba(BORDER, 0.92 * alpha), 1.0);
+/// A persistent live badge or a popover with multiple lines needs its own
+/// backing. Ordinary controls share the edge scrim instead.
+fn tinted_panel(pixmap: &mut Pixmap, w: f32, h: f32, r: f32, tint: VignetteTint, alpha: f32) {
+    fill_round(
+        pixmap,
+        0.0,
+        0.0,
+        w,
+        h,
+        r,
+        rgba(tint.surface(), 0.94 * alpha),
+    );
+    if let Some(path) = rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, r) {
+        stroke(pixmap, &path, rgba(CREAM, 0.18 * alpha), 1.0);
     }
 }
 
@@ -373,6 +376,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     let (vw, vh) = state.display_size();
     if vw == 0 || vh == 0 {
         state.hits.clear();
+        state.scrims = ScrimCache::default();
         return transparent_composition();
     }
 
@@ -399,6 +403,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     // aborts inside GLib once the controls time out, so hidden means one fully
     // transparent pixel rather than no object at all.
     if alpha == 0.0 && !persistent_live {
+        state.scrims = ScrimCache::default();
         let composition = transparent_composition()?;
         state.cache = Some((signature, composition.clone()));
         return Some(composition);
@@ -418,11 +423,11 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     let mut hits: Vec<Hit> = Vec::new();
     let mut panels: Vec<Panel> = Vec::new();
 
-    let hot_alpha = |control: Control, base: f32| {
+    let hot_alpha = |control: Control| {
         if state.hot == Some(control) {
             1.0
         } else {
-            base
+            0.94
         }
     };
 
@@ -507,19 +512,16 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
             h * raster_scale,
             |pixmap| {
                 let (raster_w, raster_h) = (w * raster_scale, h * raster_scale);
-                panel(
-                    pixmap,
-                    0.0,
-                    0.0,
-                    raster_w,
-                    raster_h,
-                    if persistent_live {
-                        10.0
-                    } else {
-                        CONTROL_RADIUS
-                    } * raster_scale,
-                    status_alpha,
-                );
+                if persistent_live {
+                    tinted_panel(
+                        pixmap,
+                        raster_w,
+                        raster_h,
+                        10.0 * raster_scale,
+                        state.vignette_tint,
+                        status_alpha,
+                    );
+                }
                 // Centred in the leading box, so the label always clears it
                 // whatever height the chip is.
                 let lead = leading * raster_scale;
@@ -558,7 +560,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                         &joined,
                         label_size,
                         Weight::Regular,
-                        rgba(CREAM, 0.62 * status_alpha),
+                        rgba(CREAM, 0.88 * status_alpha),
                     );
                 }
             },
@@ -573,6 +575,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
             });
         }
     }
+    let status_end = panels.len();
 
     // --- close, top-right ---------------------------------------------------
     // Where a window's close button would be, since this frame has no title
@@ -593,7 +596,6 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                 let h = w;
                 let icon = ICON * raster_scale;
                 let control_radius = CONTROL_RADIUS * raster_scale;
-                panel(pixmap, 0.0, 0.0, w, h, control_radius, alpha);
                 if hovered {
                     fill_round(
                         pixmap,
@@ -602,7 +604,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                         w,
                         h,
                         control_radius,
-                        rgba(DANGER, 0.22 * alpha),
+                        rgba(DANGER, 0.16 * alpha),
                     );
                 }
                 let color = if hovered { rgba(DANGER, alpha) } else { ink };
@@ -620,7 +622,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
         }
     }
 
-    if connection.is_none() && alpha > 0.0 {
+    let roster_menu = if connection.is_none() && alpha > 0.0 {
         roster::render(
             state,
             &mut panels,
@@ -628,8 +630,11 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
             (fw, fh),
             (render_scale, raster_scale),
             alpha,
-        );
-    }
+        )
+    } else {
+        None
+    };
+    let top_end = panels.len();
 
     // --- audio, bottom-left -------------------------------------------------
     // A speaker on its own until pointed at, then the slider grows out of it
@@ -672,16 +677,9 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                 let gap = gap * raster_scale;
                 let track = track * raster_scale;
                 let icon = ICON * raster_scale;
-                let control_radius = CONTROL_RADIUS * raster_scale;
-                panel(
-                    pixmap,
-                    0.0,
-                    0.0,
-                    w,
-                    h,
-                    if open { h * 0.36 } else { control_radius },
-                    alpha,
-                );
+                if open || state.hot == Some(Control::Mute) {
+                    fill_round(pixmap, 0.0, 0.0, w, h, h * 0.36, rgba(CREAM, 0.08 * alpha));
+                }
                 speaker(
                     pixmap,
                     (button - icon) / 2.0,
@@ -689,7 +687,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                     icon,
                     muted,
                     level,
-                    rgba(CREAM, hot_alpha(Control::Mute, 0.85) * alpha),
+                    rgba(CREAM, hot_alpha(Control::Mute) * alpha),
                 );
                 if !open {
                     return;
@@ -704,7 +702,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                     track,
                     th,
                     th / 2.0,
-                    rgba(CREAM, 0.28 * alpha),
+                    rgba(CREAM, 0.40 * alpha),
                 );
                 if level > 0.0 {
                     fill_round(
@@ -755,6 +753,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
             }
         }
     }
+    let audio_end = panels.len();
 
     // --- view, bottom-right -------------------------------------------------
     // Pin sits beside fullscreen so the two window-level controls stay grouped.
@@ -777,7 +776,6 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                 let w = BUTTON * raster_scale;
                 let icon = ICON * raster_scale;
                 let radius = CONTROL_RADIUS * raster_scale;
-                panel(pixmap, 0.0, 0.0, w, w, radius, alpha);
                 if active || hovered {
                     fill_round(
                         pixmap,
@@ -786,7 +784,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                         w,
                         w,
                         radius,
-                        rgba(if active { ORANGE } else { CREAM }, 0.16 * alpha),
+                        rgba(if active { ORANGE } else { CREAM }, 0.10 * alpha),
                     );
                 }
                 pin(
@@ -796,7 +794,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                     icon,
                     rgba(
                         if active { ORANGE } else { CREAM },
-                        hot_alpha(Control::Pin, 0.85) * alpha,
+                        hot_alpha(Control::Pin) * alpha,
                     ),
                 );
             },
@@ -831,7 +829,6 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                 let h = w;
                 let icon = ICON * raster_scale;
                 let control_radius = CONTROL_RADIUS * raster_scale;
-                panel(pixmap, 0.0, 0.0, w, h, control_radius, alpha);
                 if hovered {
                     fill_round(
                         pixmap,
@@ -849,7 +846,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
                     (h - icon) / 2.0,
                     icon,
                     exiting,
-                    rgba(CREAM, hot_alpha(Control::Fullscreen, 0.85) * alpha),
+                    rgba(CREAM, hot_alpha(Control::Fullscreen) * alpha),
                 );
             },
         ) {
@@ -875,20 +872,47 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     }
     state.hits = hits;
 
-    let composition = to_composition(panels)?;
+    let status = if persistent_live {
+        &[][..]
+    } else {
+        &panels[..status_end]
+    };
+    let corners = [
+        (Corner::TopLeft, status),
+        (Corner::TopRight, &panels[status_end..top_end]),
+        (Corner::BottomLeft, &panels[top_end..audio_end]),
+        (Corner::BottomRight, &panels[audio_end..]),
+    ];
+    let mut rectangles = Vec::with_capacity(corners.len() + panels.len() + 1);
+    for (corner, controls) in corners {
+        rectangles.extend(state.scrims.rectangle(
+            corner,
+            controls,
+            (fw, fh),
+            render_scale,
+            state.vignette_tint,
+            (alpha * 64.0) as u8,
+        ));
+    }
+    for panel in panels.into_iter().chain(roster_menu) {
+        rectangles.push(panel.into_rectangle()?);
+    }
+    let composition = gst_video::VideoOverlayComposition::new(rectangles.iter()).ok()?;
     state.cache = Some((signature, composition.clone()));
     Some(composition)
 }
 
 pub(super) fn transparent_composition() -> Option<gst_video::VideoOverlayComposition> {
     let pixmap = Pixmap::new(1, 1)?;
-    to_composition(vec![Panel {
+    let pixel = Panel {
         pixmap,
         x: 0.0,
         y: 0.0,
         render_w: 1.0,
         render_h: 1.0,
-    }])
+    }
+    .into_rectangle()?;
+    gst_video::VideoOverlayComposition::new([&pixel]).ok()
 }
 
 /// Wrap the rasterised clusters as something the sink can composite.
@@ -899,20 +923,18 @@ pub(super) fn transparent_composition() -> Option<gst_video::VideoOverlayComposi
 /// little-endian machine must be BGRA - `GST_VIDEO_OVERLAY_COMPOSITION_FORMAT_RGB`
 /// is an alias for it. Getting that wrong makes `new_raw` return NULL, which
 /// aborts the process from inside a C callback with no usable message.
-fn to_composition(panels: Vec<Panel>) -> Option<gst_video::VideoOverlayComposition> {
-    let mut rectangles = Vec::with_capacity(panels.len());
-
-    for panel in panels {
-        let (source_w, source_h) = (panel.pixmap.width(), panel.pixmap.height());
+impl Panel {
+    fn into_rectangle(self) -> Option<gst_video::VideoOverlayRectangle> {
+        let (source_w, source_h) = (self.pixmap.width(), self.pixmap.height());
         // Round both destination edges rather than the origin and width
         // independently, or fractional scales can shift the far edge a pixel.
-        let left = panel.x.round() as i32;
-        let top = panel.y.round() as i32;
-        let right = (panel.x + panel.render_w).round() as i32;
-        let bottom = (panel.y + panel.render_h).round() as i32;
+        let left = self.x.round() as i32;
+        let top = self.y.round() as i32;
+        let right = (self.x + self.render_w).round() as i32;
+        let bottom = (self.y + self.render_h).round() as i32;
         let render_w = (right - left).max(1) as u32;
         let render_h = (bottom - top).max(1) as u32;
-        let mut data = panel.pixmap.take();
+        let mut data = self.pixmap.take();
         for pixel in data.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
@@ -930,24 +952,22 @@ fn to_composition(panels: Vec<Panel>) -> Option<gst_video::VideoOverlayCompositi
             .ok()?;
         }
 
-        rectangles.push(gst_video::VideoOverlayRectangle::new_raw(
+        Some(gst_video::VideoOverlayRectangle::new_raw(
             &buffer,
             left,
             top,
             render_w,
             render_h,
             gst_video::VideoOverlayFormatFlags::PREMULTIPLIED_ALPHA,
-        ));
+        ))
     }
-
-    gst_video::VideoOverlayComposition::new(rectangles.iter()).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::connection::{ConnectionEvent, ConnectionTracker};
-    use crate::overlay::HIDE_AFTER;
+    use crate::overlay::{FADE_IN, FADE_OUT, HIDE_AFTER};
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -1095,12 +1115,14 @@ mod tests {
     #[test]
     fn live_pulse_redraws_reuse_button_artwork() {
         // The pulsing dot invalidates the composition while all three button
-        // glyphs stay unchanged, so a composition cache alone cannot help.
+        // glyphs and four vignette textures stay unchanged.
         gst::init().unwrap();
         let mut state = populated_state();
         state.pinned = true;
         state.born = Instant::now();
-        let mut previous = render(&mut state).unwrap().seqnum();
+        let initial = render(&mut state).unwrap();
+        let mut previous = initial.seqnum();
+        let scrims: Vec<_> = initial.iter().take(4).map(|rect| rect.seqnum()).collect();
         let rasters = SVG_RASTERS.get();
         for step in 0..20 {
             state.born = Instant::now()
@@ -1109,11 +1131,71 @@ mod tests {
                 } else {
                     std::time::Duration::ZERO
                 };
-            let next = render(&mut state).unwrap().seqnum();
+            let composition = render(&mut state).unwrap();
+            let next = composition.seqnum();
             assert_ne!(next, previous);
             previous = next;
+            assert!(composition
+                .iter()
+                .take(4)
+                .map(|rect| rect.seqnum())
+                .eq(scrims.iter().copied()));
         }
         assert_eq!(SVG_RASTERS.get() - rasters, 0);
+    }
+
+    #[test]
+    fn audio_vignette_grows_under_the_slider_and_fades_away_with_it() {
+        gst::init().unwrap();
+        let mut state = populated_state();
+        state.video = (3840, 2160);
+        state.client = (1200, 950); // letterboxed at 150% scaling
+        state.dpi = 1.5;
+        state.pinned = true;
+        let audio_scrim = |state: &mut OverlayState| {
+            render(state)
+                .unwrap()
+                .iter()
+                .find(|rect| {
+                    let (x, y, _, _) = rect.render_rectangle();
+                    x == 0 && y > 0
+                })
+                .unwrap()
+        };
+        let closed = audio_scrim(&mut state);
+        let speaker = state
+            .hits
+            .iter()
+            .find(|hit| hit.control == Control::Mute)
+            .unwrap();
+        state.on_mouse_move(speaker.x + speaker.w / 2.0, speaker.y + speaker.h / 2.0);
+        let open = audio_scrim(&mut state);
+        assert!(open.render_rectangle().2 > closed.render_rectangle().2);
+        assert_eq!(open.render_rectangle().3, closed.render_rectangle().3);
+
+        let pixels = |rect: &gst_video::VideoOverlayRectangle| {
+            let buffer = rect.pixels_unscaled_raw(rect.flags());
+            let map = buffer.map_readable().unwrap();
+            assert!(
+                map.len() <= 10 * 1024,
+                "scrim texture grew with the source resolution"
+            );
+            let rows = map.as_slice().as_chunks::<4>().0;
+            assert_eq!(
+                rows.last().unwrap()[3],
+                0,
+                "visible seam at a feathered edge"
+            );
+            rows.iter().map(|pixel| pixel[3]).max().unwrap()
+        };
+        let opaque = pixels(&open);
+        state.pinned = false;
+        state.fade_in_at = Instant::now() - FADE_IN;
+        state.shown_at = Instant::now() - HIDE_AFTER - FADE_OUT / 2;
+        let faded = pixels(&audio_scrim(&mut state));
+        assert!(faded > 0 && faded < opaque);
+        state.shown_at -= FADE_OUT;
+        assert_eq!(render(&mut state).unwrap().n_rectangles(), 1);
     }
 
     #[test]
@@ -1238,7 +1320,7 @@ mod tests {
                     let color = rgba(rgb, alpha);
                     let original = legacy_icon(size, icon, color);
                     let mut expected = Pixmap::new(64, 64).unwrap();
-                    expected.fill(rgba(SURFACE, 1.0));
+                    expected.fill(rgba(VignetteTint::Ember.surface(), 1.0));
                     let mut actual = expected.clone();
                     expected.draw_pixmap(
                         2,

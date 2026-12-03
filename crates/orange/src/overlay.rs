@@ -18,7 +18,8 @@
 //! make the controls shrink on a 4K stream and swell on a 720p one.
 //!
 //! Each cluster is composited as its own rectangle. Nothing rasterises a
-//! full-frame pixmap, so the cost does not grow with the stream resolution.
+//! full-frame pixmap: soft corner shading uses separate fixed-size textures
+//! that the sink stretches behind the controls.
 
 use gstreamer_video as gst_video;
 use orange_signal::{decode_watch_avatar, WatchRoster, MAX_CO_VIEWERS, WATCH_AVATAR_SIDE};
@@ -33,6 +34,7 @@ mod gst;
 mod raster;
 
 pub(crate) use gst::{attach, is_local_redraw, OverlayRefresh};
+pub(crate) use raster::VignetteTint;
 
 #[cfg(test)]
 thread_local! {
@@ -111,6 +113,8 @@ pub struct OverlayState {
     pub bitrate_kbps: Option<u32>,
     connection: Arc<crate::connection::ConnectionTracker>,
     profile: crate::window::PlaybackProfile,
+    pub(crate) vignette_tint: VignetteTint,
+    scrims: raster::ScrimCache,
     shown_at: Instant,
     fade_in_at: Instant,
     fade_in_from: f32,
@@ -164,6 +168,8 @@ impl OverlayState {
             bitrate_kbps: None,
             connection,
             profile,
+            vignette_tint: VignetteTint::default(),
+            scrims: raster::ScrimCache::default(),
             // Start hidden; pointer activity or the first known source size
             // briefly reveals the controls.
             shown_at: Instant::now() - HIDE_AFTER * 2,
@@ -527,6 +533,7 @@ impl OverlayState {
         self.fullscreen.hash(&mut hasher);
         self.always_on_top.hash(&mut hasher);
         self.profile.hash(&mut hasher);
+        self.vignette_tint.hash(&mut hasher);
         self.hot.map(|c| c as u8).hash(&mut hasher);
         // Cache hits run on every video frame, including hidden controls.
         // Hash borrowed metadata and the displayed numeric buckets rather

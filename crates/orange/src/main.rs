@@ -166,6 +166,9 @@ enum Command {
         /// Hold the controls open instead of fading after pointer activity stops.
         #[arg(long)]
         pin: bool,
+        /// Compare edge tints in the design harness.
+        #[arg(long, value_enum, default_value_t = overlay::VignetteTint::default())]
+        vignette: overlay::VignetteTint,
     },
 }
 
@@ -426,6 +429,7 @@ fn run(cli: Cli) -> Result<()> {
             image,
             fps,
             pin,
+            vignette,
         } => {
             gst::init()?;
             let (vw, vh) = parse_scale(&size)?;
@@ -442,11 +446,12 @@ fn run(cli: Cli) -> Result<()> {
             {
                 let mut state = playback.overlay().lock().unwrap();
                 state.pinned = pin;
+                state.vignette_tint = vignette;
                 // Stand-in values so the status cluster has something to lay
                 // out. The real viewer fills these from the stream.
                 state.host = Some(String::from("brnbtt"));
                 state.bitrate_kbps = Some(29_000);
-                state.viewers = Some(3);
+                state.viewers = Some(5);
                 let profile = |name: &str| {
                     Some(orange_signal::WatchProfile {
                         name: name.into(),
@@ -497,13 +502,20 @@ fn build_preview_pipeline(
     };
     let description = format!(
         "{source} ! videoconvert ! videoscale \
-         ! video/x-raw,width={w},height={h},framerate={fps}/1,pixel-aspect-ratio=1/1 \
-         ! d3d11upload"
+         ! video/x-raw,format=BGRA,width={w},height={h},framerate={fps}/1,pixel-aspect-ratio=1/1 \
+         ! d3d11upload name=upload"
     );
 
     let pipeline = gst::Pipeline::new();
-    let source = gst::parse::bin_from_description(&description, true)
+    let source = gst::parse::bin_from_description(&description, false)
         .with_context(|| format!("failed to build the preview source: {description}"))?;
+    // Ghost only the output. Auto-ghosting also claims imagefreeze's sink
+    // before decodebin exposes its pad, so a still image can never link.
+    let output = source
+        .by_name("upload")
+        .and_then(|upload| upload.static_pad("src"))
+        .context("preview upload output is missing")?;
+    source.add_pad(&gst::GhostPad::with_target(&output)?)?;
 
     let composition = gst::ElementFactory::make("overlaycomposition")
         .build()

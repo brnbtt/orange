@@ -20,14 +20,12 @@ pub(super) fn render(
     (fw, fh): (f32, f32),
     (render_scale, raster_scale): (f32, f32),
     alpha: f32,
-) {
-    let Some(roster) = state.displayed_watch_roster() else {
-        return;
-    };
+) -> Option<Panel> {
+    let roster = state.displayed_watch_roster()?;
     let width = fw / render_scale - MARGIN * 2.0;
     let height = fh / render_scale - CHIP_TOP - (MARGIN + BUTTON + GAP);
     if width < CHIP_HEIGHT || height < CHIP_HEIGHT {
-        return;
+        return None;
     }
 
     let n = roster.others.len();
@@ -58,6 +56,7 @@ pub(super) fn render(
     let rows = ((panel_height - LIST_HEADER - share_height) / LIST_ROW).max(0.0) as usize;
     let can_open = has_text && panel_width >= 124.0 && rows > 0;
     let hover = can_open && state.hot == Some(Control::WatchRoster);
+    let rim = state.vignette_tint.surface();
     if let Some(chip) = cluster(
         x,
         y,
@@ -68,7 +67,6 @@ pub(super) fn render(
         |pixmap| {
             let w = chip_width * raster_scale;
             let h = CHIP_HEIGHT * raster_scale;
-            panel(pixmap, 0.0, 0.0, w, h, h / 2.0, alpha);
             if hover || (can_open && state.watch_roster_open) {
                 fill_round(pixmap, 0.0, 0.0, w, h, h / 2.0, rgba(CREAM, alpha * 0.10));
             }
@@ -82,7 +80,7 @@ pub(super) fn render(
                     .and_then(Option::as_ref)
                     .map(|viewer| viewer.name.as_str());
                 let photo = state.watch_avatars.get(idx).and_then(Option::as_ref);
-                avatar(pixmap, cx, h / 2.0, radius, name, photo, alpha);
+                avatar(pixmap, (cx, h / 2.0), radius, name, photo, rim, alpha);
             }
             if badge {
                 let label = if icons == 0 {
@@ -107,7 +105,7 @@ pub(super) fn render(
                     rgba(CREAM, alpha),
                 );
             } else if icons == 0 {
-                avatar(pixmap, w / 2.0, h / 2.0, radius, None, None, alpha);
+                avatar(pixmap, (w / 2.0, h / 2.0), radius, None, None, rim, alpha);
             }
         },
     ) {
@@ -124,14 +122,14 @@ pub(super) fn render(
     }
 
     if !can_open || !state.watch_roster_open {
-        return;
+        return None;
     }
     let display_rows = n.max(1).min(rows);
     let rows_height = LIST_HEADER + display_rows as f32 * LIST_ROW;
     let h = rows_height + share_height;
     let x = fw - (MARGIN + panel_width) * render_scale;
     let y = (CHIP_TOP + CHIP_HEIGHT + GAP) * render_scale;
-    if let Some(list) = cluster(
+    let list = cluster(
         x,
         y,
         panel_width * render_scale,
@@ -139,13 +137,12 @@ pub(super) fn render(
         panel_width * raster_scale,
         h * raster_scale,
         |pixmap| {
-            panel(
+            tinted_panel(
                 pixmap,
-                0.0,
-                0.0,
                 panel_width * raster_scale,
                 h * raster_scale,
                 CONTROL_RADIUS * raster_scale,
+                state.vignette_tint,
                 alpha,
             );
             let draw_label = |pixmap: &mut Pixmap, x: f32, y: f32, label: &str, weight, tint| {
@@ -181,11 +178,11 @@ pub(super) fn render(
                         .map(|viewer| viewer.name.as_str());
                     avatar(
                         pixmap,
-                        23.0 * raster_scale,
-                        cy * raster_scale,
+                        (23.0 * raster_scale, cy * raster_scale),
                         9.0 * raster_scale,
                         name,
                         state.watch_avatars[row].as_ref(),
+                        rim,
                         alpha,
                     );
                     let label = ellipsize(
@@ -238,30 +235,29 @@ pub(super) fn render(
                 );
             }
         },
-    ) {
-        panels.push(list);
-        if show_share {
-            hits.push(Hit {
-                control: Control::ShareViewerProfile,
-                x: x + 8.0 * render_scale,
-                y: y + rows_height * render_scale,
-                w: (panel_width - 16.0) * render_scale,
-                h: 44.0 * render_scale,
-            });
-        }
+    )?;
+    if show_share {
+        hits.push(Hit {
+            control: Control::ShareViewerProfile,
+            x: x + 8.0 * render_scale,
+            y: y + rows_height * render_scale,
+            w: (panel_width - 16.0) * render_scale,
+            h: 44.0 * render_scale,
+        });
     }
+    Some(list)
 }
 
 fn avatar(
     pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
+    (x, y): (f32, f32),
     r: f32,
     name: Option<&str>,
     photo: Option<&Pixmap>,
+    rim: (f32, f32, f32),
     alpha: f32,
 ) {
-    circle(pixmap, x, y, r, rgba(SURFACE, alpha));
+    circle(pixmap, x, y, r, rgba(rim, alpha));
     if let Some(photo) = photo {
         let radius = r * 0.88;
         let scale = radius * 2.0 / photo.width() as f32;
@@ -350,11 +346,11 @@ mod tests {
         let mut raster = Pixmap::new(42, 42).unwrap();
         avatar(
             &mut raster,
-            21.0,
-            21.0,
+            (21.0, 21.0),
             19.0,
             Some("Ana"),
             Some(&photo),
+            VignetteTint::Ember.surface(),
             0.5,
         );
         let center = raster.pixel(21, 21).unwrap();
