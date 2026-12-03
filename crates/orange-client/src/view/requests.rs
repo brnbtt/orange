@@ -59,6 +59,7 @@ impl Orange {
                         let revision = revision.clone();
                         quiet("request-action", text)
                             .id(SharedString::from(format!("request-{id}-{text}")))
+                            .when(!busy, HoverHapticExt::with_hover_haptic)
                             .tab_index(0)
                             .focus(|style| style.border_color(rgb(ORANGE)))
                             .when(busy, |element| element.opacity(0.5).cursor_default())

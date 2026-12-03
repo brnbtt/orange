@@ -62,12 +62,14 @@ impl Orange {
                             .child(heading(copy.pick.choose_what, 14.0))
                             .child(label(copy.pick.click_preview, FAINT).text_xs()),
                     )
-                    .child(ghost("refresh", copy.pick.refresh).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.refresh_windows();
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        ghost("refresh", copy.pick.refresh)
+                            .with_hover_haptic()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_windows();
+                                cx.notify();
+                            })),
+                    ),
             )
             .children(
                 displays
@@ -161,12 +163,12 @@ impl Orange {
                     // left the titlebar as the only way out of this screen. The
                     // same sentence is the detail on Settings -> Resolution,
                     // where somebody actually choosing a quality will read it.
-                    .child(ghost("back", copy.pick.back).on_click(cx.listener(
-                        |this, _, _, cx| {
+                    .child(ghost("back", copy.pick.back).with_hover_haptic().on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.leave_picker(Screen::Home);
                             cx.notify();
-                        },
-                    ))),
+                        }),
+                    )),
             )
     }
 
@@ -193,6 +195,7 @@ impl Orange {
 
         div()
             .id("display")
+            .with_hover_haptic()
             .group(group.clone())
             .flex()
             .flex_row()
@@ -282,6 +285,7 @@ impl Orange {
 
         div()
             .id(SharedString::from(format!("w{hwnd}")))
+            .with_hover_haptic()
             .group(group.clone())
             .relative()
             .flex()

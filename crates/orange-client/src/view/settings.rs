@@ -57,12 +57,14 @@ impl Orange {
             .child(identity)
             .child(match signed_in {
                 Some(_) => ghost("so", copy.settings.sign_out)
+                    .with_hover_haptic()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sign_out(None);
                         cx.notify();
                     }))
                     .into_any_element(),
                 None => ghost("si", copy.settings.sign_in)
+                    .with_hover_haptic()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.screen = Screen::SignedOut;
                         cx.notify();
@@ -203,6 +205,7 @@ impl Orange {
         let button = quiet("check-updates", action.unwrap_or(copy.update.check_now));
         let action = if action.is_some() {
             button
+                .with_hover_haptic()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.updates.activate_settings_action();
                     cx.notify();
@@ -231,6 +234,7 @@ impl Orange {
             self.copy().settings.diagnostics,
             self.copy().settings.logs_recent,
             quiet("open-diagnostics", self.copy().settings.open_folder)
+                .with_hover_haptic()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_diagnostics();
                     cx.notify();
@@ -272,6 +276,7 @@ impl Orange {
             // GPUI emits keyboard clicks for this focusable control. A second
             // key handler started a check and immediately cancelled it on Space.
             action
+                .with_hover_haptic()
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.troubleshoot.is_running() || this.troubleshoot.is_uploading() {
                         this.cancel_troubleshoot();
@@ -394,6 +399,7 @@ impl Orange {
                                                 .into_any_element()
                                         } else {
                                             button
+                                                .with_hover_haptic()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.troubleshoot.start_repair(
                                                         &this.server,
@@ -455,6 +461,7 @@ impl Orange {
                     .into_any_element()
             } else {
                 send_button
+                    .with_hover_haptic()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.send_troubleshoot_report();
                         cx.notify();
@@ -481,6 +488,7 @@ impl Orange {
             // Keep copy as an offline fallback, after the send path.
             content = content.child(
                 quiet("copy-troubleshoot", copy.settings.copy_report)
+                    .with_hover_haptic()
                     .tab_index(0)
                     .focus(|style| style.border_color(rgb(ORANGE_DIM)).text_color(rgb(TEXT)))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -619,6 +627,7 @@ impl Orange {
             ))
             .child(
                 ghost("back-settings", copy.settings.done)
+                    .with_hover_haptic()
                     .w_full()
                     .h(px(44.0))
                     .text_size(px(13.0))

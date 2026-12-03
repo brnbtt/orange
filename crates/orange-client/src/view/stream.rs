@@ -127,6 +127,7 @@ impl Orange {
             .child(match code.clone() {
                 Some(code) => card()
                     .id("code")
+                    .with_hover_haptic()
                     .flex_row()
                     .flex_shrink_0()
                     .items_center()
@@ -261,6 +262,7 @@ impl Orange {
                     .child(
                         div()
                             .id(SharedString::from(format!("leave-watch-{index}")))
+                            .with_hover_haptic()
                             .text_xs()
                             .text_color(rgb(FAINT))
                             .cursor_pointer()

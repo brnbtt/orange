@@ -15,6 +15,7 @@ impl Orange {
     pub(super) fn render_signed_out(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let copy = self.copy();
         let animate = self.animate;
+        let logging_in = self.logging_in.is_some();
         div()
             .flex()
             .flex_col()
@@ -27,7 +28,7 @@ impl Orange {
             // button is not the only thing saying anything is happening.
             .child(logo(
                 MARK_BRAND,
-                if self.logging_in.is_some() {
+                if logging_in {
                     LogoState::Loading
                 } else {
                     LogoState::Idle
@@ -56,35 +57,32 @@ impl Orange {
                 div().w_full().max_w(px(280.0)).child(
                     primary(
                         "signin",
-                        if self.logging_in.is_some() {
+                        if logging_in {
                             copy.home.waiting_discord
                         } else {
                             copy.home.sign_in_discord
                         },
                         false,
                     )
-                    .when(self.logging_in.is_some(), |d| d.bg(rgb(ORANGE_DIM)))
+                    .when(logging_in, |d| d.bg(rgb(ORANGE_DIM)))
+                    .when(!logging_in, HoverHapticExt::with_hover_haptic)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_login();
                         cx.notify();
                     })),
                 ),
             )
-            .children(
-                self.logging_in
-                    .is_some()
-                    .then(|| label(copy.home.finish_in_browser, FAINT).text_xs()),
-            )
+            .children(logging_in.then(|| label(copy.home.finish_in_browser, FAINT).text_xs()))
             // Identity is optional in the protocol - it only attaches a name.
             // Blocking streaming behind it would be a self-imposed limit.
             .child(
-                quiet("skip", copy.home.continue_without).on_click(cx.listener(
-                    |this, _, _, cx| {
+                quiet("skip", copy.home.continue_without)
+                    .with_hover_haptic()
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.logging_in = None;
                         this.screen = Screen::Home;
                         cx.notify();
-                    },
-                )),
+                    })),
             )
     }
 
@@ -125,6 +123,7 @@ impl Orange {
         };
         div()
             .id(SharedString::from(format!("friend-row-{}", friend.id)))
+            .with_hover_haptic()
             .flex()
             .flex_row()
             .flex_shrink_0()
@@ -210,6 +209,7 @@ impl Orange {
                             .into_any_element(),
                         (Some(code), false) => div()
                             .id(SharedString::from(format!("join-friend-{}", friend_id)))
+                            .with_hover_haptic()
                             .tab_index(0)
                             .px_3()
                             .py_1p5()
@@ -232,6 +232,7 @@ impl Orange {
                     .child(
                         div()
                             .id(SharedString::from(format!("friend-row-more-{}", friend_id)))
+                            .with_hover_haptic()
                             .tab_index(0)
                             .w(px(26.0))
                             .h(px(26.0))
@@ -291,6 +292,7 @@ impl Orange {
         };
         let mute = div()
             .id("friend-menu-mute")
+            .with_hover_haptic()
             .tab_index(0)
             .flex()
             .items_center()
@@ -316,6 +318,7 @@ impl Orange {
         };
         let remove = div()
             .id("friend-menu-remove")
+            .with_hover_haptic()
             .tab_index(0)
             .flex()
             .items_center()
@@ -390,6 +393,7 @@ impl Orange {
         self.pending_friend().map(|friend| {
             let name = friend.name.clone();
             let id = friend.id.clone();
+            let busy = self.friend_sync.busy();
             card()
                 .flex_row()
                 .items_center()
@@ -433,6 +437,7 @@ impl Orange {
                         .child(
                             div()
                                 .id("keep-friend")
+                                .when(!busy, HoverHapticExt::with_hover_haptic)
                                 .tab_index(0)
                                 .px_3()
                                 .py_1p5()
@@ -444,7 +449,7 @@ impl Orange {
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(ORANGE_HOT)))
                                 .focus(|style| style.bg(rgb(ORANGE_HOT)))
-                                .child(if self.friend_sync.busy() {
+                                .child(if busy {
                                     self.copy().home.saving
                                 } else {
                                     self.copy().home.send_request
@@ -459,6 +464,7 @@ impl Orange {
                         .child(
                             div()
                                 .id("dismiss-friend")
+                                .with_hover_haptic()
                                 .tab_index(0)
                                 .text_xs()
                                 .text_color(rgb(FAINT))
@@ -489,6 +495,7 @@ impl Orange {
         let tab = |id, title: &'static str, count: usize, active, accent_count| {
             div()
                 .id(id)
+                .with_hover_haptic()
                 .tab_index(0)
                 .relative()
                 .flex()
@@ -575,6 +582,7 @@ impl Orange {
                     .child(
                         div()
                             .id("friends-tools-toggle")
+                            .with_hover_haptic()
                             .tab_index(0)
                             .flex()
                             .flex_shrink_0()
@@ -610,6 +618,7 @@ impl Orange {
                             .gap_2()
                             .child(
                                 ghost("paste-friend", copy.home.add_friend)
+                                    .with_hover_haptic()
                                     .tab_index(0)
                                     .focus(|style| style.border_color(rgb(ORANGE)))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -623,6 +632,7 @@ impl Orange {
                             )
                             .child(
                                 quiet("copy-friend", copy.home.copy_my_code)
+                                    .with_hover_haptic()
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -716,6 +726,7 @@ impl Orange {
                     copy.home.add_friends_without,
                     copy.home.sign_in_to_exchange,
                     ghost("friends-signin", copy.home.sign_in)
+                        .when(self.logging_in.is_none(), HoverHapticExt::with_hover_haptic)
                         .tab_index(0)
                         .focus(|style| style.border_color(rgb(ORANGE)))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -749,6 +760,14 @@ impl Orange {
                     )
                     .child(
                         quiet("retry-friends", copy.home.retry)
+                            .when(
+                                self.logging_in.is_none()
+                                    || !matches!(
+                                        self.friend_sync.error,
+                                        Some(PresenceError::SignedOut)
+                                    ),
+                                HoverHapticExt::with_hover_haptic,
+                            )
                             .tab_index(0)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if matches!(this.friend_sync.error, Some(PresenceError::SignedOut))
@@ -849,6 +868,7 @@ impl Orange {
                             .children(watching.then(|| {
                                 div()
                                     .id("open-watching")
+                                    .with_hover_haptic()
                                     .cursor_pointer()
                                     .child(micro(
                                         crate::i18n::fill(
@@ -890,12 +910,17 @@ impl Orange {
                                         )
                                         .child(label(copy.home.relay_restarted, FAINT).text_xs()),
                                 )
-                                .child(ghost("presence-signin", copy.home.sign_in).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.start_login();
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(
+                                    ghost("presence-signin", copy.home.sign_in)
+                                        .when(
+                                            self.logging_in.is_none(),
+                                            HoverHapticExt::with_hover_haptic,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_login();
+                                            cx.notify();
+                                        })),
+                                ),
                             PresenceError::Unreachable(detail) => card()
                                 .py_2()
                                 .flex_shrink_0()
@@ -938,6 +963,7 @@ impl Orange {
                                 }),
                             false,
                         )
+                        .with_hover_haptic()
                         .h(px(40.0))
                         .px_3()
                         .border_1()
@@ -996,12 +1022,14 @@ impl Orange {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(identity(avatar_image, user_name, copy.home.signed_in_as))
-                    .child(ghost("signout", copy.home.sign_out).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.sign_out(Some(Screen::SignedOut));
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        ghost("signout", copy.home.sign_out)
+                            .with_hover_haptic()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sign_out(Some(Screen::SignedOut));
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 }

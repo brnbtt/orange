@@ -3,13 +3,14 @@
 //! Nothing here knows what screen it is on. If a control needs to know, it
 //! belongs in `view.rs` instead.
 
-use super::theme::*;
+use super::{hover_haptics::HoverHapticExt, theme::*};
 use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, FontWeight, SharedString};
 
 /// Small square affordance on a toast: collapse, expand, or dismiss.
 pub(crate) fn toast_toggle(id: &'static str, glyph: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .with_hover_haptic()
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -125,6 +126,7 @@ pub(crate) fn primary(
 pub(crate) fn secondary(id: &'static str, content: impl IntoElement) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .with_hover_haptic()
         .flex()
         .items_center()
         .justify_center()
@@ -393,6 +395,7 @@ pub(crate) fn section_header(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .with_hover_haptic()
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -430,6 +433,7 @@ pub(crate) fn update_action(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .with_hover_haptic()
         .flex()
         .items_center()
         .justify_center()
@@ -455,6 +459,7 @@ pub(crate) fn option_pill(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .with_hover_haptic()
         .px_3()
         .py_1()
         .rounded_md()
@@ -679,6 +684,7 @@ pub(crate) fn titlebar_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .with_hover_haptic()
         .flex()
         .items_center()
         .justify_center()

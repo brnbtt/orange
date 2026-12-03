@@ -113,6 +113,7 @@ impl Render for Orange {
                     cx.notify();
                 }
             }))
+            .child(track_hover_haptics())
             .child(self.render_titlebar(cx))
             .child(
                 div()
