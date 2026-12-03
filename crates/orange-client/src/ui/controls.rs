@@ -3,7 +3,11 @@
 //! Nothing here knows what screen it is on. If a control needs to know, it
 //! belongs in `view.rs` instead.
 
-use super::{focus_ring::FocusRingExt, theme::*};
+use super::{
+    focus_ring::FocusRingExt,
+    hover_wash::{HoverWash, RADIUS_MD},
+    theme::*,
+};
 use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, FontWeight, SharedString};
 
 /// Small square affordance on a toast: collapse, expand, or dismiss.
@@ -20,8 +24,9 @@ pub(crate) fn toast_toggle(id: &'static str, glyph: &'static str) -> gpui::State
         .text_xs()
         .text_color(rgb(MUTED))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+        .hover(|style| style.text_color(rgb(TEXT)))
         .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(ORANGE)))
+        .hover_wash(id, SURFACE_HOVER, RADIUS_MD)
         .child(glyph)
 }
 
@@ -107,8 +112,8 @@ pub(crate) fn primary(
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ORANGE_HOT)))
         .focus_ring(|s| s.bg(rgb(ORANGE_HOT)))
+        .hover_wash(id, ORANGE_HOT, RADIUS_MD)
         // Press feedback: without it, a click feels like nothing happened
         // until the screen changes.
         .active(|s| s.bg(rgb(ORANGE_DIM)))
@@ -130,6 +135,8 @@ pub(crate) fn compact_primary(
     id: impl Into<gpui::ElementId>,
     content: impl IntoElement,
 ) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    let key = SharedString::from(id.to_string());
     div()
         .id(id)
         .px_3()
@@ -140,8 +147,9 @@ pub(crate) fn compact_primary(
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(ORANGE_HOT)))
         .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
+        .active(|style| style.bg(rgb(ORANGE_DIM)))
+        .hover_wash(key, ORANGE_HOT, RADIUS_MD)
         .child(content)
 }
 
@@ -162,9 +170,10 @@ pub(crate) fn secondary(id: &'static str, content: impl IntoElement) -> gpui::St
         .font_family("Bahnschrift")
         .text_size(px(13.0))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(BORDER_HOVER)))
+        .hover(|s| s.border_color(rgb(BORDER_HOVER)))
         .focus_ring(|s| s.border_color(rgb(ORANGE)))
         .active(|s| s.bg(rgb(BG)))
+        .hover_wash(id, SURFACE_HOVER, RADIUS_MD)
         .child(content)
 }
 
@@ -245,9 +254,10 @@ pub(crate) fn ghost(id: &'static str, text: impl Into<SharedString>) -> gpui::St
         .text_xs()
         .text_color(rgb(ORANGE))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ORANGE_WASH)).border_color(rgb(ORANGE)))
+        .hover(|s| s.border_color(rgb(ORANGE)))
         .focus_ring(|s| s.border_color(rgb(ORANGE)).bg(rgb(ORANGE_WASH)))
         .active(|s| s.bg(rgb(BG)))
+        .hover_wash(id, ORANGE_WASH, RADIUS_MD)
         .child(text.into())
 }
 
@@ -265,6 +275,8 @@ pub(crate) fn quiet(
     id: impl Into<gpui::ElementId>,
     content: impl IntoElement,
 ) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    let key = SharedString::from(id.to_string());
     div()
         .id(id)
         // Without this a long description in the same row squeezes the action
@@ -282,12 +294,9 @@ pub(crate) fn quiet(
         .text_xs()
         .text_color(rgb(MUTED))
         .cursor_pointer()
-        .hover(|s| {
-            s.bg(rgb(SURFACE_HOVER))
-                .border_color(rgb(ORANGE_DIM))
-                .text_color(rgb(TEXT))
-        })
+        .hover(|s| s.border_color(rgb(ORANGE_DIM)).text_color(rgb(TEXT)))
         .focus_ring(|s| s.border_color(rgb(ORANGE)).text_color(rgb(TEXT)))
+        .hover_wash(key, SURFACE_HOVER, RADIUS_MD)
         .child(content)
 }
 
@@ -872,8 +881,9 @@ pub(crate) fn titlebar_button(
         .text_size(px(15.0))
         .text_color(rgb(MUTED))
         .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(TEXT)))
+        .hover(|s| s.text_color(rgb(TEXT)))
         .focus_ring(move |s| s.bg(rgb(hover_bg)).text_color(rgb(ORANGE)))
+        .hover_wash(id, hover_bg, RADIUS_MD)
         .child(glyph)
 }
 

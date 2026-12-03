@@ -164,6 +164,7 @@ impl Orange {
             .border_1()
             .border_color(rgb(BORDER))
             .hover(|style| style.border_color(rgb(BORDER_HOVER)))
+            .hover_wash(format!("friend-row-{}", friend.id), 0x1f1f24, RADIUS_MD)
             // Tab changes focus on key-down in the frame. Key-up reaches the
             // newly focused row, including rows outside the current viewport.
             .on_key_up(cx.listener(move |this, event: &gpui::KeyUpEvent, _, cx| {
@@ -334,7 +335,7 @@ impl Orange {
             .text_color(rgb(TEXT))
             .text_xs()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(SURFACE_HOVER)))
+            .hover_wash("friend-menu-mute", SURFACE_HOVER, RADIUS_MD)
             .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
             .child(
                 div()
@@ -364,7 +365,7 @@ impl Orange {
             .text_color(rgb(DANGER))
             .text_xs()
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(DANGER_WASH)))
+            .hover_wash("friend-menu-remove", DANGER_WASH, RADIUS_MD)
             .focus_ring(|style| style.bg(rgb(DANGER_WASH)))
             .child(copy.home.remove_friend)
             .on_activate(cx, UiCue::Back, |this, _, window, cx| {

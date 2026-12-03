@@ -5,6 +5,7 @@
 //! - [`theme`] — the tokens. Colour, type, metrics, motion. No elements.
 //! - [`controls`] — reusable elements. Buttons, pills, cards, chrome.
 //! - [`focus_ring`] — keyboard-only focus styling.
+//! - [`hover_wash`] — hover fills that fade in and out.
 //! - [`mark`] — the logo, its states, and the frame generation behind them.
 //! - [`decor`] — the ambient layer. The field, brackets, crosshairs.
 //!
@@ -15,11 +16,13 @@
 mod controls;
 mod decor;
 mod focus_ring;
+mod hover_wash;
 mod mark;
 mod theme;
 
 pub(crate) use controls::*;
 pub(crate) use decor::*;
 pub(crate) use focus_ring::{track_input_modality, FocusRingExt};
+pub(crate) use hover_wash::{HoverWash, RADIUS_MD};
 pub(crate) use mark::*;
 pub(crate) use theme::*;
