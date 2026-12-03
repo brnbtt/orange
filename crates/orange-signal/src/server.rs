@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 #[cfg(test)]
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 
 const CONNECTION_CAPACITY: usize = 512;
 static CONNECTIONS: LazyLock<Arc<Semaphore>> =
@@ -57,7 +57,7 @@ pub async fn serve(addr: &str) -> Result<()> {
     }
 
     let state = AppState {
-        rooms: Arc::new(Mutex::new(HashMap::new())),
+        rooms: Rooms::default(),
         auth,
         social: crate::social::Social::new(crate::store::TableStore::from_env()),
     };
@@ -384,9 +384,21 @@ struct PresenceWaitBody {
 }
 
 struct PresenceSnapshot {
+    /// The caller's own id, which legacy `visible_to` lists are checked against.
+    viewer: String,
     friends: Vec<PresenceEntry>,
     revision: String,
     grants: PresenceGrants,
+}
+
+impl PresenceSnapshot {
+    fn into_waited_response(self) -> Response {
+        Json(PresenceWaitBody {
+            friends: self.friends,
+            revision: self.revision,
+        })
+        .into_response()
+    }
 }
 
 /// Who among the caller's friends is streaming or watching right now.
@@ -408,7 +420,6 @@ async fn presence(
         Ok(identity) => identity,
         Err(response) => return *response,
     };
-    let mut viewer_id = identity.id.clone();
 
     let ids: Vec<String> = params
         .ids
@@ -446,20 +457,10 @@ async fn presence(
         .into_response();
     }
 
-    let Some(since) = since else {
-        return Json(PresenceWaitBody {
-            friends: snapshot.friends,
-            revision: snapshot.revision,
-        })
-        .into_response();
+    // A first wait, or a caller whose `since` is already stale, is answered now.
+    let Some(since) = since.filter(|since| *since == snapshot.revision) else {
+        return snapshot.into_waited_response();
     };
-    if snapshot.revision != since {
-        return Json(PresenceWaitBody {
-            friends: snapshot.friends,
-            revision: snapshot.revision,
-        })
-        .into_response();
-    }
 
     let Some(_waiter) = app.social.admit_presence_waiter() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -467,63 +468,68 @@ async fn presence(
     drop(permit);
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
-    while tokio::time::Instant::now() < deadline {
-        let now = tokio::time::Instant::now();
-        let sleep_for = std::cmp::min(
-            PRESENCE_POLL_INTERVAL,
-            deadline.saturating_duration_since(now),
-        );
-        if sleep_for.is_zero() {
+    let mut checked_changes = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        tokio::time::sleep(sleep_for).await;
+        tokio::time::sleep(remaining.min(PRESENCE_POLL_INTERVAL)).await;
 
-        let friends =
-            presence_entries(&app, &viewer_id, &ids, &snapshot.grants, params.watching).await;
-        let candidate = revision_for_presence(&friends);
-        if candidate != since {
-            let _permit = match app.social.admit_presence_refresh().await {
-                Ok(permit) => permit,
-                Err(error) => return social_error(error),
-            };
-            let refreshed_identity = match authenticated_identity(&app, &headers).await {
-                Ok(identity) => identity,
-                Err(response) => return *response,
-            };
-            viewer_id = refreshed_identity.id.clone();
-            snapshot = match snapshot_for_presence(&app, &refreshed_identity, &ids, params.watching)
-                .await
-            {
-                Ok(snapshot) => snapshot,
-                Err(error) => return social_error(error),
-            };
-            if snapshot.revision != since {
-                return Json(PresenceWaitBody {
-                    friends: snapshot.friends,
-                    revision: snapshot.revision,
-                })
-                .into_response();
-            }
+        // Between relationship refreshes the room table is the answer's only
+        // input, so an unchanged table cannot produce a new revision and the
+        // check is skipped without taking the room lock. A viewer whose socket
+        // is closing is hidden from watching until its removal from the room,
+        // which bumps the count, so at worst that transition is seen when the
+        // teardown finishes rather than when the flag flips.
+        let changes = app.rooms.changes();
+        if checked_changes == Some(changes) {
+            continue;
+        }
+        checked_changes = Some(changes);
+
+        let friends = presence_entries(
+            &app,
+            &snapshot.viewer,
+            &ids,
+            &snapshot.grants,
+            params.watching,
+        )
+        .await;
+        if revision_for_presence(&friends) == since {
+            continue;
+        }
+        snapshot = match refresh_presence(&app, &headers, &ids, params.watching).await {
+            Ok(snapshot) => snapshot,
+            Err(response) => return *response,
+        };
+        if snapshot.revision != since {
+            return snapshot.into_waited_response();
         }
     }
 
-    let _permit = match app.social.admit_presence_refresh().await {
-        Ok(permit) => permit,
-        Err(error) => return social_error(error),
-    };
-    let refreshed_identity = match authenticated_identity(&app, &headers).await {
-        Ok(identity) => identity,
-        Err(response) => return *response,
-    };
-    snapshot = match snapshot_for_presence(&app, &refreshed_identity, &ids, params.watching).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => return social_error(error),
-    };
-    Json(PresenceWaitBody {
-        friends: snapshot.friends,
-        revision: snapshot.revision,
-    })
-    .into_response()
+    match refresh_presence(&app, &headers, &ids, params.watching).await {
+        Ok(snapshot) => snapshot.into_waited_response(),
+        Err(response) => *response,
+    }
+}
+
+/// Re-authenticate and reload relationships before a waited answer goes
+/// out: the wait may have outlived a sign-out or a friend removal. Queues up
+/// to five seconds for a social I/O permit, so a burst of simultaneous
+/// wakeups does not reject everyone beyond the shared readers.
+async fn refresh_presence(
+    app: &AppState,
+    headers: &HeaderMap,
+    ids: &[String],
+    report_watching: bool,
+) -> std::result::Result<PresenceSnapshot, Box<Response>> {
+    let boxed = |error| Box::new(social_error(error));
+    let _permit = app.social.admit_presence_refresh().await.map_err(boxed)?;
+    let identity = authenticated_identity(app, headers).await?;
+    snapshot_for_presence(app, &identity, ids, report_watching)
+        .await
+        .map_err(boxed)
 }
 
 fn parse_since(raw: Option<&str>) -> std::result::Result<Option<String>, &'static str> {
@@ -572,6 +578,7 @@ async fn snapshot_for_presence(
     let friends = presence_entries(app, &identity.id, ids, &grants, report_watching).await;
     let revision = revision_for_presence(&friends);
     Ok(PresenceSnapshot {
+        viewer: identity.id.clone(),
         friends,
         revision,
         grants,

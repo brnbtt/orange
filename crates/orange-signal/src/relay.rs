@@ -9,9 +9,11 @@ use anyhow::{bail, Result};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, MutexGuard};
 
 const INBOUND_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const INBOUND_MESSAGE_LIMIT: usize = 256;
@@ -159,7 +161,67 @@ pub(crate) struct Room {
     viewers: HashMap<String, Viewer>,
 }
 
-pub(crate) type Rooms = Arc<Mutex<HashMap<String, Room>>>;
+/// The relay's live rooms by code.
+///
+/// Alongside the table it counts mutable accesses, so an idle `/presence`
+/// wait can tell that nothing changed without taking the lock that every
+/// signalling message also needs. The count is bumped by `DerefMut` on the
+/// guard rather than at each mutation site, so a new mutation cannot forget
+/// it; a mutable access that changes nothing presence-visible (an avatar
+/// arriving, say) only costs a waiter one redundant check.
+#[derive(Clone, Default)]
+pub(crate) struct Rooms(Arc<RoomTable>);
+
+#[derive(Default)]
+struct RoomTable {
+    rooms: Mutex<HashMap<String, Room>>,
+    changes: AtomicU64,
+}
+
+impl Rooms {
+    pub(crate) async fn lock(&self) -> RoomsGuard<'_> {
+        RoomsGuard {
+            rooms: self.0.rooms.lock().await,
+            changes: &self.0.changes,
+        }
+    }
+
+    /// Changes only while the lock is held, so a value read before locking
+    /// is never newer than the table seen under that lock.
+    pub(crate) fn changes(&self) -> u64 {
+        self.0.changes.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<(String, Room)> for Rooms {
+    fn from_iter<I: IntoIterator<Item = (String, Room)>>(rooms: I) -> Self {
+        Self(Arc::new(RoomTable {
+            rooms: Mutex::new(rooms.into_iter().collect()),
+            changes: AtomicU64::new(0),
+        }))
+    }
+}
+
+pub(crate) struct RoomsGuard<'a> {
+    rooms: MutexGuard<'a, HashMap<String, Room>>,
+    changes: &'a AtomicU64,
+}
+
+impl Deref for RoomsGuard<'_> {
+    type Target = HashMap<String, Room>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rooms
+    }
+}
+
+impl DerefMut for RoomsGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        &mut self.rooms
+    }
+}
 
 impl Room {
     /// Whether a viewer joining now would be admitted rather than told the
@@ -365,12 +427,10 @@ mod presence_tests {
     }
 
     fn rooms(entries: Vec<(&str, Room)>) -> Rooms {
-        Arc::new(Mutex::new(
-            entries
-                .into_iter()
-                .map(|(code, room)| (code.to_string(), room))
-                .collect(),
-        ))
+        entries
+            .into_iter()
+            .map(|(code, room)| (code.to_string(), room))
+            .collect()
     }
 
     /// Most of these assert on state alone; the profile has its own test.
@@ -579,6 +639,23 @@ mod presence_tests {
                 live("AAA-111")
             ]
         );
+    }
+
+    /// Idle presence waits skip their check while this count is unchanged. A
+    /// read that bumped it would only waste work, but a mutation that missed
+    /// it would let a waiter sleep through a friend going live.
+    #[tokio::test]
+    async fn room_changes_count_mutable_access_but_not_reads() {
+        let rooms = rooms(vec![]);
+        let before = rooms.changes();
+        assert!(rooms.lock().await.get("ABC-234").is_none());
+        assert_eq!(rooms.changes(), before);
+
+        rooms
+            .lock()
+            .await
+            .insert("ABC-234".into(), room("host", &[], 0));
+        assert_ne!(rooms.changes(), before);
     }
 
     /// The client renders one row per friend and pairs the answers up by
