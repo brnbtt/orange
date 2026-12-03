@@ -80,7 +80,7 @@ impl LogoState {
 /// Below this the full-size artwork is drawn bare. A halo around a small mark
 /// is a smudge, and it would put a permanent repaint behind every screen in the
 /// app rather than just the one with a hero on it. The titlebar uses a separate
-/// vector mark and never schedules this aura.
+/// ICO artwork selected by physical size and never schedules this aura.
 const HERO: f32 = 64.0;
 
 const _: () = assert!(HERO > 44.0);
@@ -226,10 +226,15 @@ pub(crate) fn logo(px_size: f32, state: LogoState, epoch: u64, moving: bool) -> 
 const TITLEBAR_ICON_SIZES: [u16; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 
 /// Pick an ICO frame at least as large as the titlebar's physical pixel size.
-/// Windows does the same for the taskbar and tray; using its artwork keeps the
-/// custom titlebar from becoming a different logo at each display scale.
+/// This remains independent of any other Windows frame-selection policy.
 fn titlebar_icon_size(logical_size: f32, scale_factor: f32) -> u16 {
-    let physical_size = (logical_size * scale_factor).ceil() as u16;
+    let physical_size = if logical_size.is_finite() && scale_factor.is_finite() {
+        (logical_size.max(0.0) * scale_factor.max(0.0))
+            .ceil()
+            .clamp(1.0, 256.0)
+    } else {
+        1.0
+    } as u16;
     TITLEBAR_ICON_SIZES
         .iter()
         .copied()
@@ -239,10 +244,17 @@ fn titlebar_icon_size(logical_size: f32, scale_factor: f32) -> u16 {
 
 /// Extract one exact frame from the multi-resolution icon resource. The image
 /// crate decodes a one-entry ICO, so the full-size window icon cannot be chosen
-/// and then blurred down for the titlebar.
-fn titlebar_icon_frame(size: u16) -> image::RgbaImage {
-    let source = include_bytes!("../../../../assets/icon.ico");
+/// and then blurred down for the titlebar. Missing or malformed bytes return
+/// `None`; the call site has a logo fallback and never has to panic.
+fn titlebar_icon_frame(source: &[u8], size: u16) -> Option<image::RgbaImage> {
+    if source.len() < 6 || source[..4] != [0, 0, 1, 0] {
+        return None;
+    }
     let count = u16::from_le_bytes([source[4], source[5]]) as usize;
+    let directory_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if directory_end > source.len() {
+        return None;
+    }
     for index in 0..count {
         let start = 6 + index * 16;
         let width = if source[start] == 0 {
@@ -259,67 +271,111 @@ fn titlebar_icon_frame(size: u16) -> image::RgbaImage {
             continue;
         }
 
-        let length = u32::from_le_bytes(
-            source[start + 8..start + 12]
-                .try_into()
-                .expect("ICO entry length"),
-        ) as usize;
-        let offset = u32::from_le_bytes(
-            source[start + 12..start + 16]
-                .try_into()
-                .expect("ICO entry offset"),
-        ) as usize;
-        let mut single = Vec::with_capacity(22 + length);
+        let length = u32::from_le_bytes(source[start + 8..start + 12].try_into().ok()?) as usize;
+        let offset = u32::from_le_bytes(source[start + 12..start + 16].try_into().ok()?) as usize;
+        if length == 0 || offset < directory_end {
+            return None;
+        }
+        let end = offset.checked_add(length)?;
+        if end > source.len() {
+            return None;
+        }
+        let payload = source.get(offset..end)?;
+        let single_len = 22usize.checked_add(length)?;
+        let mut single = Vec::with_capacity(single_len);
         single.extend_from_slice(&source[..4]);
         single.extend_from_slice(&1u16.to_le_bytes());
         single.extend_from_slice(&source[start..start + 12]);
         single.extend_from_slice(&22u32.to_le_bytes());
-        single.extend_from_slice(&source[offset..offset + length]);
-        return image::load_from_memory_with_format(&single, image::ImageFormat::Ico)
-            .expect("valid embedded icon frame")
+        single.extend_from_slice(payload);
+        let frame = image::load_from_memory_with_format(&single, image::ImageFormat::Ico)
+            .ok()?
             .into_rgba8();
+        return (frame.dimensions() == (u32::from(size), u32::from(size))).then_some(frame);
     }
-    panic!("the embedded app icon has no {size}px frame")
+    None
 }
 
-fn titlebar_icons() -> &'static HashMap<u16, std::sync::Arc<gpui::RenderImage>> {
-    static ICONS: std::sync::OnceLock<HashMap<u16, std::sync::Arc<gpui::RenderImage>>> =
-        std::sync::OnceLock::new();
-    ICONS.get_or_init(|| {
-        TITLEBAR_ICON_SIZES
-            .into_iter()
-            .map(|size| {
-                let decoded = titlebar_icon_frame(size);
-                let (width, height) = decoded.dimensions();
-                let mut raw = decoded.into_raw();
-                // GPUI wants BGRA; the ICO decoder returns RGBA.
-                for pixel in raw.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
-                }
-                let image = image::RgbaImage::from_raw(width, height, raw)
-                    .expect("icon frame dimensions stay intact");
-                (
-                    size,
-                    std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(image)])),
-                )
-            })
-            .collect()
+/// Convert the decoded ICO pixels to the BGRA storage GPUI consumes.
+fn titlebar_frame_for_gpui(frame: image::RgbaImage) -> Option<image::RgbaImage> {
+    let (width, height) = frame.dimensions();
+    let mut raw = frame.into_raw();
+    for pixel in raw.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(width, height, raw)
+}
+
+fn cached_titlebar_icon<F>(
+    cache: &std::sync::Mutex<HashMap<u16, Option<std::sync::Arc<gpui::RenderImage>>>>,
+    size: u16,
+    decode: F,
+) -> Option<std::sync::Arc<gpui::RenderImage>>
+where
+    F: FnOnce() -> Option<std::sync::Arc<gpui::RenderImage>>,
+{
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = cache.get(&size) {
+        return cached.clone();
+    }
+    let decoded = decode();
+    cache.insert(size, decoded.clone());
+    decoded
+}
+
+fn titlebar_icons(
+) -> &'static std::sync::Mutex<HashMap<u16, Option<std::sync::Arc<gpui::RenderImage>>>> {
+    static ICONS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<u16, Option<std::sync::Arc<gpui::RenderImage>>>>,
+    > = std::sync::OnceLock::new();
+    ICONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn titlebar_icon(size: u16) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    cached_titlebar_icon(titlebar_icons(), size, || {
+        let decoded = titlebar_icon_frame(include_bytes!("../../../../assets/icon.ico"), size)?;
+        let (width, height) = decoded.dimensions();
+        let bgra = titlebar_frame_for_gpui(decoded)?;
+        debug_assert_eq!(bgra.dimensions(), (width, height));
+        Some(std::sync::Arc::new(gpui::RenderImage::new(vec![
+            image::Frame::new(bgra),
+        ])))
     })
 }
 
-/// Draw the same multi-resolution artwork Windows uses for the app icon.
+/// Draw the selected app-icon artwork at the titlebar's physical pixel size.
 pub(crate) fn titlebar_mark(size: f32, scale_factor: f32) -> impl IntoElement {
-    let image = titlebar_icons()
-        .get(&titlebar_icon_size(size, scale_factor))
-        .expect("selected app icon frame is embedded")
-        .clone();
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(size))
-        .child(gpui::img(image).w(px(size)).h(px(size)))
+    match titlebar_icon(titlebar_icon_size(size, scale_factor)) {
+        Some(image) => div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(size))
+            .child(gpui::img(image).w(px(size)).h(px(size)))
+            .into_any_element(),
+        None => match mark() {
+            Some(image) => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(size))
+                .child(gpui::img(image).w(px(size)).h(px(size)))
+                .into_any_element(),
+            None => div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(size))
+                .rounded_full()
+                .bg(rgb(ORANGE))
+                .into_any_element(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -375,8 +431,8 @@ mod tests {
 
     #[test]
     fn titlebar_uses_the_matching_app_icon_frame_at_each_display_scale() {
-        // The titlebar used to draw a separate vector approximation, which
-        // changed its proportions beside the real icon and rasterized unevenly.
+        // The titlebar must select a real ICO frame for the titlebar's physical
+        // pixel size instead of replacing the artwork with a separate approximation.
         for (scale, expected) in [
             (1.0, 24),
             (1.25, 32),
@@ -390,18 +446,132 @@ mod tests {
             assert_eq!(selected, expected, "at {scale}x display scaling");
             assert!(selected as f32 >= crate::ui::MARK_TITLEBAR * scale);
 
-            let image = titlebar_icon_frame(selected);
+            let image =
+                titlebar_icon_frame(include_bytes!("../../../../assets/icon.ico"), selected)
+                    .expect("the selected app icon frame is valid");
             assert_eq!(
                 image.dimensions(),
                 (u32::from(selected), u32::from(selected))
             );
             assert_eq!(
-                titlebar_icons()
-                    .get(&selected)
-                    .expect("selected frame is cached")
+                titlebar_icon(selected)
+                    .expect("selected frame is cacheable")
                     .frame_count(),
                 1
             );
         }
+    }
+
+    #[test]
+    fn titlebar_bgra_conversion_preserves_the_decoded_ico_pixels() {
+        // Channel conversion must not substitute another asset or scale a larger
+        // frame down: every BGRA byte comes directly from the selected RGBA frame.
+        let source = include_bytes!("../../../../assets/icon.ico");
+        for size in TITLEBAR_ICON_SIZES {
+            let rgba = titlebar_icon_frame(source, size)
+                .unwrap_or_else(|| panic!("{size}px frame should decode"));
+            let bgra = titlebar_frame_for_gpui(rgba.clone())
+                .unwrap_or_else(|| panic!("{size}px frame should convert"));
+
+            assert_eq!(bgra.dimensions(), rgba.dimensions());
+            assert_eq!(bgra.as_raw().len(), rgba.as_raw().len());
+            for (source_pixel, bgra_pixel) in rgba
+                .as_raw()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(bgra.as_raw().as_chunks::<4>().0.iter())
+            {
+                assert_eq!(bgra_pixel[0], source_pixel[2]);
+                assert_eq!(bgra_pixel[1], source_pixel[1]);
+                assert_eq!(bgra_pixel[2], source_pixel[0]);
+                assert_eq!(bgra_pixel[3], source_pixel[3]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_selected_frame_is_decoded_and_cached() {
+        // The old eager map decoded every size and could turn one bad entry into
+        // a titlebar panic. Parsing a selected frame must ignore unrelated entries.
+        let mut ico = include_bytes!("../../../../assets/icon.ico").to_vec();
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        for index in 0..count {
+            let start = 6 + index * 16;
+            let width = if ico[start] == 0 {
+                256
+            } else {
+                usize::from(ico[start])
+            };
+            if width == 32 {
+                ico[start + 8..start + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+                ico[start + 12..start + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+                break;
+            }
+        }
+
+        assert_eq!(
+            titlebar_icon_frame(&ico, 24)
+                .expect("selected frame ignores the bad 32px entry")
+                .dimensions(),
+            (24, 24)
+        );
+        assert!(
+            titlebar_icon_frame(&ico, 32).is_none(),
+            "the corrupt unselected frame should be safely rejected"
+        );
+
+        let cache = std::sync::Mutex::new(HashMap::new());
+        let decode_calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = cached_titlebar_icon(&cache, 24, || {
+            decode_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            titlebar_icon_frame(&ico, 24)
+                .and_then(titlebar_frame_for_gpui)
+                .map(|frame| {
+                    std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(frame)]))
+                })
+        });
+        let second = cached_titlebar_icon(&cache, 24, || {
+            decode_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        });
+
+        assert!(first.is_some());
+        assert!(std::sync::Arc::ptr_eq(
+            &first.expect("first cached render image"),
+            &second.expect("second cached render image")
+        ));
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn corrupt_or_missing_titlebar_icon_falls_back_without_panicking() {
+        assert!(titlebar_icon_frame(&[], 24).is_none());
+        assert!(titlebar_icon_frame(b"not an icon", 24).is_none());
+
+        let cache = std::sync::Mutex::new(HashMap::new());
+        let decode_calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = cached_titlebar_icon(&cache, 24, || {
+            decode_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            titlebar_icon_frame(b"corrupt", 24)
+                .and_then(titlebar_frame_for_gpui)
+                .map(|frame| {
+                    std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(frame)]))
+                })
+        });
+        let second = cached_titlebar_icon(&cache, 24, || {
+            decode_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        });
+        assert!(first.is_none());
+        assert!(second.is_none());
+        assert_eq!(decode_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The normal logo path remains the existing safe fallback if the ICO is
+        // absent or invalid, and that fallback is already fallible rather than panicking.
+        assert!(
+            mark().is_some(),
+            "the embedded logo remains a safe fallback"
+        );
     }
 }

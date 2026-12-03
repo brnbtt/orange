@@ -129,8 +129,8 @@ const _: () = assert!(
     "the stream preview is wider than the content column"
 );
 
-/// The three sizes the mark is drawn at. The titlebar uses a purpose-drawn
-/// vector at its small size; the larger marks use the shared PNG artwork.
+/// The three sizes the mark is drawn at. The titlebar uses a frame selected
+/// from the shared ICO; the larger marks use the shared PNG artwork.
 ///
 /// Named rather than written at the call sites, because two of them carry a
 /// state and one does not, and the difference is a threshold inside `mark`

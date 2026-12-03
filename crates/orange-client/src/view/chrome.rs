@@ -40,8 +40,8 @@ impl Orange {
                             .flex()
                             .items_center()
                             .gap_1()
-                            // The full-screen PNG carries glow detail that collapses
-                            // into a fuzzy edge at titlebar size. Use a crisp vector ring here.
+                            // Use the matching small frame from the app's ICO artwork;
+                            // the full-size PNG and the separate wordmark stay distinct.
                             .child(titlebar_mark(MARK_TITLEBAR, scale_factor))
                             .child(
                                 label(WORDMARK, TEXT)
