@@ -5,7 +5,17 @@
 
 use crate::{ui::*, update, NoticeKind, Orange};
 
-use gpui::{div, prelude::*, px, rgb, Context};
+use gpui::{div, point, prelude::*, px, rgb, BoxShadow, Context, FontWeight, Hsla};
+
+fn toast_shadow(tint: u32) -> Vec<BoxShadow> {
+    let color: Hsla = rgb(tint).into();
+    vec![BoxShadow {
+        color: color.opacity(0.38),
+        offset: point(px(0.0), px(4.0)),
+        blur_radius: px(14.0),
+        spread_radius: px(1.0),
+    }]
+}
 
 impl Orange {
     /// The floating toast layer.
@@ -16,8 +26,8 @@ impl Orange {
     /// closes, because a read error has no follow-up.
     pub(super) fn render_toasts(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let update = self.render_update_toast(cx);
-        let error = self.render_error_toast(cx);
-        if update.is_none() && error.is_none() {
+        let notice = self.render_notice_toast(cx);
+        if update.is_none() && notice.is_none() {
             // Nothing to show: render no layer at all, rather than an empty one
             // whose padding would sit over the top of the body.
             return None;
@@ -34,21 +44,16 @@ impl Orange {
                 .flex_col()
                 .gap_2()
                 .children(update)
-                .children(error),
+                .children(notice),
         )
     }
 
-    fn render_error_toast(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_notice_toast(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let notice = self.notice.as_ref()?;
-        // A failure is tinted red; an ordinary fact borrows the same shape in
-        // the app's own colours. The shape is shared because the position and
-        // the dismiss control are what make it recognisable as a notice - the
-        // colour is the only thing carrying "and this one is bad".
-        let failed = notice.kind == NoticeKind::Failure;
-        let (background, border, text) = if failed {
-            (DANGER_WASH, DANGER_EDGE, DANGER)
-        } else {
-            (SURFACE, BORDER, MUTED)
+        let (background, border, text, shadow) = match notice.kind {
+            NoticeKind::Ordinary => (SURFACE, BORDER, MUTED, INK),
+            NoticeKind::Success => (SUCCESS_WASH, SUCCESS_EDGE, TEXT, SUCCESS_EDGE),
+            NoticeKind::Failure => (DANGER_WASH, DANGER_EDGE, DANGER, INK),
         };
         Some(
             appear(
@@ -64,6 +69,12 @@ impl Orange {
                     .bg(rgb(background))
                     .border_1()
                     .border_color(rgb(border))
+                    .shadow(toast_shadow(shadow))
+                    .children((notice.kind == NoticeKind::Success).then(|| {
+                        label("\u{2713}", SUCCESS)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -125,6 +136,7 @@ impl Orange {
                 .bg(rgb(ORANGE_WASH))
                 .border_1()
                 .border_color(rgb(ORANGE_DIM))
+                .shadow(toast_shadow(INK))
                 .child(
                     div()
                         .flex()

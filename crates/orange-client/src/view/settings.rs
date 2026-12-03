@@ -169,6 +169,31 @@ impl Orange {
         .into_any_element()
     }
 
+    fn settings_audio_haptics_card(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let copy = self.copy();
+        let choices = [
+            (true, "audio-haptics-on", copy.settings.audio_haptics_on),
+            (false, "audio-haptics-off", copy.settings.audio_haptics_off),
+        ]
+        .into_iter()
+        .map(|(enabled, id, label)| {
+            option_pill(id.into(), label, enabled == self.audio_haptics)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_audio_haptics(enabled);
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .collect();
+        setting_choice(
+            copy.settings.audio_haptics,
+            None,
+            choices,
+            copy.settings.audio_haptics_detail,
+        )
+        .into_any_element()
+    }
+
     fn settings_updates_card(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         // The action is always rendered so the row does not reflow while a
         // check runs; dimmed and inert when nothing applies. The label follows
@@ -514,6 +539,7 @@ impl Orange {
         let resolution = self.settings_resolution_card(cx);
         let frame_rate = self.settings_frame_rate_card(cx);
         let language = self.settings_language_card(cx);
+        let audio_haptics = self.settings_audio_haptics_card(cx);
         let updates = self.settings_updates_card(cx);
         let diagnostics = self.settings_diagnostics_card(cx);
         let troubleshoot = self.settings_troubleshoot_card(cx);
@@ -544,7 +570,7 @@ impl Orange {
             "section-system",
             copy.settings.system,
             None,
-            vec![language, updates, diagnostics, troubleshoot],
+            vec![language, audio_haptics, updates, diagnostics, troubleshoot],
             cx,
         );
 

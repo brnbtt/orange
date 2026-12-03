@@ -99,6 +99,7 @@ pub struct Preferences {
     pub friends: Vec<Friend>,
     pub friend_accounts: std::collections::HashMap<String, AccountFriends>,
     pub friends_panel_collapsed: bool,
+    pub audio_haptics: bool,
     /// Explicit UI language. Absent on older files; the client then follows
     /// the Windows display language and writes the choice on the next save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +135,7 @@ impl Default for Preferences {
             friends: Vec::new(),
             friend_accounts: Default::default(),
             friends_panel_collapsed: false,
+            audio_haptics: true,
             locale: None,
         }
     }
@@ -485,4 +487,17 @@ mod tests {
 
         assert!(!path.exists());
     }
+}
+#[test]
+fn audio_haptics_default_to_on_and_preserve_an_explicit_opt_out() {
+    let legacy: Preferences = serde_json::from_str(r#"{"quality":2}"#).unwrap();
+    assert!(legacy.audio_haptics);
+
+    let opted_out = Preferences {
+        audio_haptics: false,
+        ..legacy
+    };
+    let saved = serde_json::to_string(&opted_out).unwrap();
+    let loaded: Preferences = serde_json::from_str(&saved).unwrap();
+    assert!(!loaded.audio_haptics);
 }

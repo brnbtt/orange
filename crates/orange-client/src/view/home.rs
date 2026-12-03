@@ -636,8 +636,9 @@ impl Orange {
                                                 cx.write_to_clipboard(
                                                     gpui::ClipboardItem::new_string(code),
                                                 );
+                                                this.friend_code_help = false;
                                                 this.show_notice(
-                                                    crate::NoticeKind::Ordinary,
+                                                    crate::NoticeKind::Success,
                                                     this.copy().home.friend_code_copied,
                                                 );
                                             }

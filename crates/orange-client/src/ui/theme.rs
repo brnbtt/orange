@@ -30,6 +30,8 @@ pub(crate) const ORANGE_WASH: u32 = 0x241608;
 /// behind a preview - both want the same thing, which is to be the floor.
 pub(crate) const INK: u32 = 0x070708;
 pub(crate) const SUCCESS: u32 = 0x22c55e;
+pub(crate) const SUCCESS_WASH: u32 = 0x13231b;
+pub(crate) const SUCCESS_EDGE: u32 = 0x387652;
 pub(crate) const WATCHING: u32 = 0xfacc15;
 pub(crate) const DANGER: u32 = 0xef4444;
 pub(crate) const DANGER_WASH: u32 = 0x2a1210;

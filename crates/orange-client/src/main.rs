@@ -105,6 +105,7 @@ struct FriendMenu {
 #[derive(PartialEq, Clone, Copy)]
 enum NoticeKind {
     Ordinary,
+    Success,
     Failure,
 }
 
@@ -253,6 +254,7 @@ struct Orange {
     muted_stream_alert_friend_ids: std::collections::HashSet<String>,
     friends_panel_collapsed: bool,
     friend_code_help: bool,
+    audio_haptics: bool,
     /// Last answer from the relay, keyed by Discord id. Absent means "not
     /// asked yet or the poll failed", which the view renders differently from
     /// a friend who is genuinely offline.
@@ -885,6 +887,7 @@ impl Orange {
             Err(error) => (session::Preferences::default(), Some(error)),
         };
         let locale = preferences.locale.unwrap_or_else(i18n::Locale::detect);
+        sound::set_haptics_enabled(preferences.audio_haptics);
         let copy = locale.catalog();
         let startup_error = match (session_error, preference_error) {
             (Some(session_error), Some(preference_error)) => Some(i18n::fill2(
@@ -953,6 +956,7 @@ impl Orange {
                 .collect(),
             friends_panel_collapsed: preferences.friends_panel_collapsed,
             friend_code_help: false,
+            audio_haptics: preferences.audio_haptics,
             presence: std::collections::HashMap::new(),
             presence_job: None,
             retiring_presence_job: None,
@@ -1306,6 +1310,14 @@ impl Orange {
         self.friends.iter().any(|friend| friend.id == id)
     }
 
+    fn set_audio_haptics(&mut self, enabled: bool) {
+        if self.audio_haptics != enabled {
+            self.audio_haptics = enabled;
+            sound::set_haptics_enabled(enabled);
+            self.save_preferences();
+        }
+    }
+
     fn save_preferences(&mut self) -> bool {
         if let Some(session) = &self.session {
             let mut muted_stream_alert_friend_ids: Vec<String> =
@@ -1327,6 +1339,7 @@ impl Orange {
             friends: self.legacy_friends.clone(),
             friend_accounts: self.friend_accounts.clone(),
             friends_panel_collapsed: self.friends_panel_collapsed,
+            audio_haptics: self.audio_haptics,
             locale: Some(self.locale),
         };
         if let Err(error) = session::save_preferences(&preferences) {
@@ -1897,6 +1910,7 @@ mod tests {
             muted_stream_alert_friend_ids: Default::default(),
             friends_panel_collapsed: false,
             friend_code_help: false,
+            audio_haptics: true,
             presence: Default::default(),
             presence_job: None,
             retiring_presence_job: None,
