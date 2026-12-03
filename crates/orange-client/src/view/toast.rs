@@ -6,11 +6,7 @@
 mod dither;
 
 use super::ActivateControl;
-use crate::{
-    sound::{HoverStyle, UiCue},
-    ui::*,
-    update, NoticeKind, Orange,
-};
+use crate::{sound::UiCue, ui::*, update, NoticeKind, Orange};
 
 use gpui::{div, point, prelude::*, px, rgb, BoxShadow, Context, FontWeight, Hsla, Window};
 
@@ -106,14 +102,14 @@ impl Orange {
                         .text_color(rgb(text))
                         .child(notice.text.clone()),
                 )
-                .child(
-                    toast_toggle("dismiss-error", "\u{2715}")
-                        .with_hover_style(HoverStyle::Dismiss)
-                        .on_activate(cx, UiCue::Back, |this, _, _, cx| {
-                            this.clear_error();
-                            cx.notify();
-                        }),
-                ),
+                .child(toast_toggle("dismiss-error", "\u{2715}").on_activate(
+                    cx,
+                    None,
+                    |this, _, _, cx| {
+                        this.clear_error();
+                        cx.notify();
+                    },
+                )),
         )
     }
 
@@ -138,7 +134,9 @@ impl Orange {
             update::UpdateStatus::Downloading(info) => (
                 crate::i18n::fill(copy.update.downloading_heading, &info.version),
                 copy.update.will_restart.to_string(),
-                None,
+                // Kept in place, dimmed: the button vanishing from under the
+                // cursor the moment it was clicked read as the click failing.
+                Some(copy.update.downloading_short),
             ),
             update::UpdateStatus::Failed { message, .. } => (
                 copy.update.paused_heading.to_string(),
@@ -148,6 +146,7 @@ impl Orange {
             _ => return None,
         };
         let collapsed = self.update_collapsed;
+        let downloading = matches!(self.updates.status(), update::UpdateStatus::Downloading(_));
         let elapsed = dither::entry_elapsed("update-entry", None, animate, window, cx);
         Some(
             div()
@@ -176,33 +175,28 @@ impl Orange {
                         }),
                 )
                 .children(action.filter(|_| !collapsed).map(|text| {
-                    update_action("apply-update", text).on_activate(
-                        cx,
-                        UiCue::Confirm,
-                        |this, _, _, cx| {
+                    let button = update_action("apply-update", text);
+                    if downloading {
+                        button
+                            .bg(rgb(ORANGE_DIM))
+                            .text_color(rgb(ORANGE_WASH))
+                            .cursor_default()
+                    } else {
+                        button.on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
                             this.updates.request_update();
                             cx.notify();
-                        },
-                    )
+                        })
+                    }
                 }))
                 .child(
                     toast_toggle(
                         "toggle-update",
                         if collapsed { "\u{25be}" } else { "\u{25b4}" },
                     )
-                    .with_hover_style(HoverStyle::Navigation)
-                    .on_activate(
-                        cx,
-                        if collapsed {
-                            UiCue::OpenScreen
-                        } else {
-                            UiCue::BackScreen
-                        },
-                        |this, _, _, cx| {
-                            this.update_collapsed = !this.update_collapsed;
-                            cx.notify();
-                        },
-                    ),
+                    .on_activate(cx, None, |this, _, _, cx| {
+                        this.update_collapsed = !this.update_collapsed;
+                        cx.notify();
+                    }),
                 ),
         )
     }

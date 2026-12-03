@@ -48,6 +48,20 @@ trait ActivateControl: StatefulInteractiveElement {
 
 impl<T: StatefulInteractiveElement> ActivateControl for T {}
 
+impl Orange {
+    /// Where a choice was a moment ago, if it is the one that just changed.
+    fn choice_origin(&self, key: &'static str) -> Option<usize> {
+        self.choice_motion
+            .filter(|&(changed, _, at)| changed == key && at.elapsed() < motion::SLIDE * 2)
+            .map(|(_, from, _)| from)
+    }
+
+    /// Record a choice leaving `from`, so its control animates the change.
+    fn note_choice(&mut self, key: &'static str, from: usize) {
+        self.choice_motion = Some((key, from, std::time::Instant::now()));
+    }
+}
+
 /// Per-screen view metadata.
 ///
 /// Every match here is exhaustive with no `_` arm on purpose. Adding a screen
@@ -137,7 +151,7 @@ impl Render for Orange {
                     cx.notify();
                 }
             }))
-            .child(track_hover_haptics())
+            .child(track_input_modality())
             .child(self.render_titlebar(cx))
             .child(
                 div()

@@ -58,15 +58,15 @@ enum Screen {
 
 impl Screen {
     fn transition_cue(self, to: Self) -> Option<sound::UiCue> {
-        use sound::UiCue::{BackScreen, OpenScreen};
+        use sound::UiCue::{Back, Open};
 
         if self == to {
             return None;
         }
         Some(match (self, to) {
-            (Self::SignedOut, Self::Home) | (Self::Settings, Self::SignedOut) => OpenScreen,
-            (Self::Streaming, Self::Watching) | (_, Self::Home | Self::SignedOut) => BackScreen,
-            (_, Self::PickWindow | Self::Streaming | Self::Watching | Self::Settings) => OpenScreen,
+            (Self::SignedOut, Self::Home) | (Self::Settings, Self::SignedOut) => Open,
+            (Self::Streaming, Self::Watching) | (_, Self::Home | Self::SignedOut) => Back,
+            (_, Self::PickWindow | Self::Streaming | Self::Watching | Self::Settings) => Open,
         })
     }
 }
@@ -244,10 +244,10 @@ struct Orange {
     /// Whether the update toast is collapsed to its heading. The toast cannot
     /// be dismissed, only folded away: an available update stays actionable.
     update_collapsed: bool,
-    /// Which settings sections are expanded. Not persisted: opening settings
-    /// with everything visible is the better default, and it keeps a transient
-    /// view detail out of the preferences file.
-    settings_open: [bool; 3],
+    /// The latest change to a segmented choice or switch: which one, where it
+    /// came from and when. Only that control animates, and only just after the
+    /// change, so opening a screen never replays an old selection.
+    choice_motion: Option<(&'static str, usize, Instant)>,
     /// Drives the transient "Copied" confirmation on the share code.
     copied_at: Option<Instant>,
     copied_code: Option<String>,
@@ -913,7 +913,7 @@ impl Orange {
             Err(error) => (session::Preferences::default(), Some(error)),
         };
         let locale = preferences.locale.unwrap_or_else(i18n::Locale::detect);
-        sound::set_haptics_enabled(preferences.audio_haptics);
+        sound::set_interface_sounds(preferences.audio_haptics);
         let copy = locale.catalog();
         let startup_error = match (session_error, preference_error) {
             (Some(session_error), Some(preference_error)) => Some(i18n::fill2(
@@ -964,7 +964,7 @@ impl Orange {
             settings_scroll: gpui::ScrollHandle::new(),
             friends_scroll: gpui::ScrollHandle::new(),
             update_collapsed: false,
-            settings_open: [true; 3],
+            choice_motion: None,
             copied_at: None,
             copied_code: None,
             own_codes: preferences.own_codes,
@@ -1338,7 +1338,7 @@ impl Orange {
     fn set_audio_haptics(&mut self, enabled: bool) {
         if self.audio_haptics != enabled {
             self.audio_haptics = enabled;
-            sound::set_haptics_enabled(enabled);
+            sound::set_interface_sounds(enabled);
             self.save_preferences();
         }
     }
@@ -1871,7 +1871,7 @@ fn main() {
                                         view.play_interaction(
                                             before,
                                             window.is_window_active(),
-                                            Some(sound::UiCue::Confirm),
+                                            None,
                                         );
                                     }
                                 });
@@ -1905,33 +1905,21 @@ mod tests {
 
     #[test]
     fn screen_cues_distinguish_entering_and_backing_out() {
-        use sound::UiCue::{BackScreen, OpenScreen};
+        use sound::UiCue::{Back, Open};
 
         assert_eq!(Screen::Home.transition_cue(Screen::Home), None);
-        assert_eq!(
-            Screen::Home.transition_cue(Screen::Settings),
-            Some(OpenScreen)
-        );
-        assert_eq!(
-            Screen::Settings.transition_cue(Screen::Home),
-            Some(BackScreen)
-        );
+        assert_eq!(Screen::Home.transition_cue(Screen::Settings), Some(Open));
+        assert_eq!(Screen::Settings.transition_cue(Screen::Home), Some(Back));
         assert_eq!(
             Screen::PickWindow.transition_cue(Screen::Streaming),
-            Some(OpenScreen)
+            Some(Open)
         );
         assert_eq!(
             Screen::Streaming.transition_cue(Screen::Watching),
-            Some(BackScreen)
+            Some(Back)
         );
-        assert_eq!(
-            Screen::SignedOut.transition_cue(Screen::Home),
-            Some(OpenScreen)
-        );
-        assert_eq!(
-            Screen::Home.transition_cue(Screen::SignedOut),
-            Some(BackScreen)
-        );
+        assert_eq!(Screen::SignedOut.transition_cue(Screen::Home), Some(Open));
+        assert_eq!(Screen::Home.transition_cue(Screen::SignedOut), Some(Back));
     }
 
     fn friend_test_app() -> Orange {
@@ -1958,7 +1946,7 @@ mod tests {
             settings_scroll: gpui::ScrollHandle::new(),
             friends_scroll: gpui::ScrollHandle::new(),
             update_collapsed: false,
-            settings_open: [true; 3],
+            choice_motion: None,
             copied_at: None,
             copied_code: None,
             own_codes: Vec::new(),

@@ -118,11 +118,7 @@ fn state() -> Orange {
         settings_scroll: gpui::ScrollHandle::new(),
         friends_scroll: gpui::ScrollHandle::new(),
         update_collapsed: false,
-        settings_open: if capture_screen == "settings" {
-            [false, false, true]
-        } else {
-            [true; 3]
-        },
+        choice_motion: None,
         copied_at: None,
         copied_code: None,
         own_codes: Vec::new(),

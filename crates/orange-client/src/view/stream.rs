@@ -2,7 +2,7 @@
 
 use super::ActivateControl;
 use crate::{
-    sound::{self, HoverStyle, UiCue},
+    sound::{self, UiCue},
     ui::*,
     Orange, Screen,
 };
@@ -129,54 +129,57 @@ impl Orange {
                             ),
                     ),
             )
-            .child(match code.clone() {
-                Some(code) => card()
+            // One layout before and after the relay hands out a code, so the
+            // card does not grow under the viewers list when it arrives.
+            .child({
+                let (caption, caption_color) = match (&code, just_copied) {
+                    (None, _) => (copy.stream.connecting, MUTED),
+                    (Some(_), true) => (copy.stream.copied, SUCCESS),
+                    (Some(_), false) => (copy.stream.click_to_copy, FAINT),
+                };
+                let card = card()
                     .id("code")
-                    .with_hover_haptic()
                     .flex_row()
                     .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .py_3()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE_DIM)))
-                    .focus(|s| s.border_color(rgb(ORANGE)))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_0p5()
                             .child(label(copy.stream.share_code, TEXT).text_xs())
-                            .child(
-                                label(
-                                    if just_copied {
-                                        copy.stream.copied
-                                    } else {
-                                        copy.stream.click_to_copy
-                                    },
-                                    if just_copied { SUCCESS } else { FAINT },
-                                )
-                                .text_xs(),
-                            ),
+                            .child(label(caption, caption_color).text_xs()),
                     )
                     .child(
                         div()
-                            .text_color(rgb(ORANGE))
                             .text_size(px(24.0))
                             .font_weight(FontWeight::BOLD)
-                            .child(code.clone()),
-                    )
-                    .on_activate(cx, UiCue::Confirm, move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
-                        this.copied_at = Some(Instant::now());
-                        cx.notify();
-                    })
-                    .into_any_element(),
-                None => card()
-                    .items_center()
-                    .py_3()
-                    .child(label(copy.stream.connecting, MUTED).text_xs())
-                    .into_any_element(),
+                            .map(|value| match &code {
+                                Some(code) => value.text_color(rgb(ORANGE)).child(appear(
+                                    code.clone(),
+                                    motion::ENTER,
+                                    div().child(code.clone()),
+                                )),
+                                None => value
+                                    .text_color(rgb(BORDER_HOVER))
+                                    .child("\u{b7}\u{b7}\u{b7}-\u{b7}\u{b7}\u{b7}"),
+                            }),
+                    );
+                match code.clone() {
+                    Some(code) => card
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE_DIM)))
+                        .focus_ring(|s| s.border_color(rgb(ORANGE)))
+                        .on_activate(cx, UiCue::Confirm, move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
+                            this.copied_at = Some(Instant::now());
+                            cx.notify();
+                        })
+                        .into_any_element(),
+                    None => card.into_any_element(),
+                }
             })
             .child(
                 div()
@@ -222,24 +225,23 @@ impl Orange {
             .min_h(px(0.0))
             .child(content)
             .child(
-                secondary("back-streaming", copy.stream.back, HoverStyle::Navigation)
+                secondary("back-streaming", copy.stream.back)
                     .flex_shrink_0()
-                    .on_activate(cx, UiCue::Back, |this, _, _, cx| {
+                    .on_activate(cx, None, |this, _, _, cx| {
                         this.screen = Screen::Home;
                         cx.notify();
                     }),
             )
             .child(
-                secondary("stop", copy.stream.stop_streaming, HoverStyle::Dismiss)
+                secondary("stop", copy.stream.stop_streaming)
                     .flex_shrink_0()
                     .text_color(rgb(DANGER))
-                    .on_activate(cx, UiCue::Back, |this, _, window, cx| {
+                    .on_activate(cx, None, |this, _, _, cx| {
+                        // Ending your own stream is a moment, not a menu
+                        // move: it plays the stream cue, which also holds off
+                        // the screen's Back knock that would otherwise follow.
                         this.stop_host();
-                        // The screen's Back sound already marks this action
-                        // when haptics are on. Otherwise keep the stream cue.
-                        if !this.audio_haptics || !window.is_window_active() {
-                            sound::play(sound::Cue::Ended);
-                        }
+                        sound::play(sound::Cue::Ended);
                         cx.notify();
                     }),
             )
@@ -269,14 +271,15 @@ impl Orange {
                     .child(
                         div()
                             .id(SharedString::from(format!("leave-watch-{index}")))
-                            .with_hover_style(HoverStyle::Dismiss)
                             .text_xs()
                             .text_color(rgb(FAINT))
                             .cursor_pointer()
                             .hover(|style| style.text_color(rgb(DANGER)))
-                            .focus(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(DANGER)))
+                            .focus_ring(|style| {
+                                style.bg(rgb(SURFACE_HOVER)).text_color(rgb(DANGER))
+                            })
                             .child(copy.stream.close)
-                            .on_activate(cx, UiCue::Back, move |this, _, _, cx| {
+                            .on_activate(cx, None, move |this, _, _, cx| {
                                 this.stop_watch(index);
                                 cx.notify();
                             }),
@@ -320,34 +323,31 @@ impl Orange {
                     .children(sessions),
             )
             .child(
-                secondary(
-                    "join-another",
-                    copy.stream.watch_another,
-                    HoverStyle::Playback,
-                )
-                .on_activate(cx, None, |this, _, _, cx| {
-                    let code = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .unwrap_or_default();
-                    this.join(code);
-                    cx.notify();
-                }),
-            )
-            .child(
-                secondary("back-watching", copy.stream.back, HoverStyle::Navigation).on_activate(
+                secondary("join-another", copy.stream.watch_another).on_activate(
                     cx,
-                    UiCue::Back,
+                    None,
                     |this, _, _, cx| {
-                        this.screen = Screen::Home;
+                        let code = cx
+                            .read_from_clipboard()
+                            .and_then(|item| item.text())
+                            .unwrap_or_default();
+                        this.join(code);
                         cx.notify();
                     },
                 ),
             )
+            .child(secondary("back-watching", copy.stream.back).on_activate(
+                cx,
+                None,
+                |this, _, _, cx| {
+                    this.screen = Screen::Home;
+                    cx.notify();
+                },
+            ))
             .child(
-                secondary("leave-all", copy.stream.close_all, HoverStyle::Dismiss)
+                secondary("leave-all", copy.stream.close_all)
                     .text_color(rgb(DANGER))
-                    .on_activate(cx, UiCue::Back, |this, _, _, cx| {
+                    .on_activate(cx, None, |this, _, _, cx| {
                         this.stop_all_watches();
                         cx.notify();
                     }),

@@ -273,6 +273,17 @@ impl UpdateController {
         }
     }
 
+    /// What the settings button says while it has nothing to offer, so a
+    /// check or download in flight reads as progress rather than as a
+    /// disabled "Check now".
+    pub(crate) fn settings_busy_label(&self, copy: &Catalog) -> Option<&'static str> {
+        match self.status {
+            UpdateStatus::Checking => Some(copy.update.checking_short),
+            UpdateStatus::Downloading(_) => Some(copy.update.downloading_short),
+            _ => None,
+        }
+    }
+
     /// Perform whatever `settings_action` offers. No-op when it offers nothing.
     pub(crate) fn activate_settings_action(&mut self) {
         if matches!(self.status, UpdateStatus::Available(_)) {

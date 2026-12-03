@@ -3,13 +3,12 @@
 
 use super::ActivateControl;
 use crate::{
-    sound::{HoverStyle, UiCue},
     supervisor::{WindowTarget, QUALITIES},
     ui::*,
     Orange, Screen,
 };
 
-use gpui::{div, prelude::*, px, rgb, Context, SharedString};
+use gpui::{div, prelude::*, px, rgb, AnimationExt, Context, SharedString};
 
 impl Orange {
     pub(super) fn render_pick(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -32,10 +31,7 @@ impl Orange {
             .cloned()
             .partition(|target| target.hwnd == 0);
         let count = windows.len();
-
-        // Last frame's scroll state, which is close enough for an edge that
-        // only says "there is more".
-        let fade = scroll_fade(&self.picker_scroll);
+        let has_display = !displays.is_empty();
 
         div()
             .flex()
@@ -64,14 +60,14 @@ impl Orange {
                             .child(heading(copy.pick.choose_what, 14.0))
                             .child(label(copy.pick.click_preview, FAINT).text_xs()),
                     )
-                    .child(
-                        ghost("refresh", copy.pick.refresh)
-                            .with_hover_haptic()
-                            .on_activate(cx, UiCue::Press, |this, _, _, cx| {
-                                this.refresh_windows();
-                                cx.notify();
-                            }),
-                    ),
+                    .child(ghost("refresh", copy.pick.refresh).on_activate(
+                        cx,
+                        None,
+                        |this, _, _, cx| {
+                            this.refresh_windows();
+                            cx.notify();
+                        },
+                    )),
             )
             .children(
                 displays
@@ -79,6 +75,10 @@ impl Orange {
                     .map(|target| self.display_row(target, capturing, cx))
                     .collect::<Vec<_>>(),
             )
+            // Enumeration clears the list, so while it runs the display row
+            // would vanish and the grid jump up by its height, then back down
+            // when it returns. Hold its place with a placeholder instead.
+            .children((loading && !has_display).then(|| display_placeholder(self.animate)))
             .child(
                 // The scroll region and its fade share this box, so the fade
                 // can sit on the bottom edge of the region rather than the
@@ -123,7 +123,7 @@ impl Orange {
                                     .collect::<Vec<_>>(),
                             ),
                     )
-                    .children(fade),
+                    .child(scroll_edge_fades(&self.picker_scroll)),
             ) // Quality is a setting, not the task, so it sits in a footer rather
             // than competing with the grid for attention. One row, vertically
             // centred: the hint used to hang below and break the alignment.
@@ -138,30 +138,27 @@ impl Orange {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(
-                        div().flex().items_center().gap_1p5().children(
+                        div().w(px(248.0)).child(segmented(
+                            "quality",
+                            selected,
+                            self.choice_origin("quality"),
                             QUALITIES
                                 .iter()
                                 .enumerate()
                                 .map(|(index, q)| {
-                                    option_pill(
+                                    segment(
                                         SharedString::from(format!("q{index}")),
                                         q.label,
                                         index == selected,
-                                        // Same rising pitches as the Settings resolution pills.
-                                        2 * index as u8,
                                     )
-                                    .on_activate(
-                                        cx,
-                                        UiCue::Press,
-                                        move |this, _, _, cx| {
-                                            this.quality = index;
-                                            this.save_preferences();
-                                            cx.notify();
-                                        },
-                                    )
+                                    .on_activate(cx, None, move |this, _, _, cx| {
+                                        this.choose_quality(index);
+                                        cx.notify();
+                                    })
+                                    .into_any_element()
                                 })
-                                .collect::<Vec<_>>(),
-                        ),
+                                .collect(),
+                        )),
                     )
                     // No hint line beside the pills. "Streaming quality adjusts
                     // automatically" fitted the 576-wide picker and does not fit
@@ -169,14 +166,14 @@ impl Orange {
                     // left the titlebar as the only way out of this screen. The
                     // same sentence is the detail on Settings -> Resolution,
                     // where somebody actually choosing a quality will read it.
-                    .child(
-                        ghost("back", copy.pick.back)
-                            .with_hover_style(HoverStyle::Navigation)
-                            .on_activate(cx, UiCue::Back, |this, _, _, cx| {
-                                this.leave_picker(Screen::Home);
-                                cx.notify();
-                            }),
-                    ),
+                    .child(ghost("back", copy.pick.back).on_activate(
+                        cx,
+                        None,
+                        |this, _, _, cx| {
+                            this.leave_picker(Screen::Home);
+                            cx.notify();
+                        },
+                    )),
             )
     }
 
@@ -203,7 +200,6 @@ impl Orange {
 
         div()
             .id("display")
-            .with_hover_style(HoverStyle::Action)
             .group(group.clone())
             .flex()
             .flex_row()
@@ -217,7 +213,7 @@ impl Orange {
             .border_color(rgb(BORDER))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE)))
-            .focus(|s| s.border_color(rgb(ORANGE)))
+            .focus_ring(|s| s.border_color(rgb(ORANGE)))
             .active(|s| s.bg(rgb(BG)).border_color(rgb(ORANGE_DIM)))
             .child(
                 div()
@@ -294,7 +290,6 @@ impl Orange {
 
         div()
             .id(SharedString::from(format!("w{hwnd}")))
-            .with_hover_style(HoverStyle::Action)
             .group(group.clone())
             .relative()
             .flex()
@@ -309,7 +304,7 @@ impl Orange {
             .border_color(rgb(BORDER))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE)))
-            .focus(|s| s.border_color(rgb(ORANGE)))
+            .focus_ring(|s| s.border_color(rgb(ORANGE)))
             .active(|s| s.bg(rgb(BG)).border_color(rgb(ORANGE_DIM)))
             .child(
                 div()
@@ -411,5 +406,62 @@ impl Orange {
                 this.start_stream(target.clone());
                 cx.notify();
             })
+    }
+}
+
+/// The display row's footprint while sources are being enumerated: same box,
+/// same thumbnail well, breathing gently so it reads as loading rather than
+/// as an empty row.
+fn display_placeholder(moving: bool) -> gpui::AnyElement {
+    let row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap_3()
+        .p_2()
+        .rounded_md()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(SCREEN_THUMB_HEIGHT))
+                .w(px(SCREEN_THUMB_HEIGHT * 16.0 / 9.0))
+                .rounded_sm()
+                .bg(rgb(WELL)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .h(px(10.0))
+                        .rounded_sm()
+                        .bg(rgb(SURFACE_HOVER)),
+                )
+                .child(
+                    div()
+                        .w(px(180.0))
+                        .h(px(8.0))
+                        .rounded_sm()
+                        .bg(rgb(BORDER_DIM)),
+                ),
+        );
+    if moving {
+        row.with_animation(
+            "display-placeholder",
+            gpui::Animation::new(motion::BREATH)
+                .repeat()
+                .with_easing(gpui::pulsating_between(0.55, 1.0)),
+            |row, delta| row.opacity(delta),
+        )
+        .into_any_element()
+    } else {
+        row.opacity(0.8).into_any_element()
     }
 }

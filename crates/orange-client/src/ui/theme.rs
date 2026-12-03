@@ -43,6 +43,13 @@ pub(crate) const DANGER_EDGE: u32 = 0x4a1e1c;
 pub(crate) const DANGER_HOVER: u32 = 0x9a2e2e;
 /// The viewfinder brackets and registration marks framing a screen.
 pub(crate) const FRAME: u32 = 0x40180c;
+/// Sunk below the surface: the track a segmented control or switch sits in.
+pub(crate) const WELL: u32 = 0x111114;
+/// Lifted above the surface: the selected segment riding in its well.
+pub(crate) const RAISED: u32 = 0x29292f;
+/// The hairline between rows inside one grouped card. Quieter than `BORDER`,
+/// so a group reads as one object rather than a stack of boxes.
+pub(crate) const DIVIDER: u32 = 0x222226;
 
 /// The wordmark, spelled with real spaces.
 ///
@@ -152,6 +159,10 @@ pub(crate) mod motion {
     pub const QUICK: Duration = Duration::from_millis(140);
     /// Anything arriving: a card, a toast, a thumbnail, a whole screen.
     pub const ENTER: Duration = Duration::from_millis(220);
+    /// A control moving between its own states: a switch knob, the indicator
+    /// under a segmented choice. Longer than `ENTER` because the eye follows
+    /// the travel rather than just noticing the arrival.
+    pub const SLIDE: Duration = Duration::from_millis(280);
     /// How much longer each successive item in a group takes. Same start,
     /// staggered finish, because GPUI has no delay primitive.
     pub const STAGGER: Duration = Duration::from_millis(60);
@@ -199,6 +210,30 @@ where
     )
 }
 
+/// How far a rising element travels, in pixels.
+const RISE: f32 = 6.0;
+
+/// Fade an element in while it settles up into place.
+///
+/// The offset is a relative `top`, which moves the painted box without
+/// changing its layout, so nothing around it reflows while it travels. That
+/// is what makes this safe inside a scroll container, where a margin-based
+/// slide would re-lay out the whole list on every frame.
+pub(crate) fn rise<E>(
+    id: impl Into<SharedString>,
+    duration: Duration,
+    element: E,
+) -> gpui::AnimationElement<E>
+where
+    E: IntoElement + Styled + 'static,
+{
+    element.with_animation(
+        id.into(),
+        Animation::new(duration).with_easing(gpui::ease_out_quint()),
+        |element, delta| element.opacity(delta).top(px(RISE * (1.0 - delta))),
+    )
+}
+
 pub(crate) fn label(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     div().text_color(rgb(color)).child(text.into())
 }
@@ -231,10 +266,10 @@ pub(crate) fn accent_rule(width: f32) -> gpui::Div {
     div().w(px(width)).h(px(2.0)).bg(rgb(ORANGE))
 }
 
-/// Fade content in. Keyed per screen so navigation reads as a transition
-/// rather than an instant swap.
+/// Fade content in as it settles. Keyed per screen so navigation reads as a
+/// transition rather than an instant swap.
 pub(crate) fn fade_in(id: impl Into<SharedString>, element: gpui::AnyElement) -> impl IntoElement {
-    appear(
+    rise(
         id,
         motion::ENTER,
         div()

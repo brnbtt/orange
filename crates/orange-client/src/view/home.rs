@@ -3,7 +3,7 @@
 use super::ActivateControl;
 use crate::{
     presence::{Presence, PresenceError},
-    sound::{HoverStyle, UiCue},
+    sound::UiCue,
     ui::*,
     Orange, Screen,
 };
@@ -68,29 +68,31 @@ impl Orange {
                     )
                     .when(logging_in, |d| d.bg(rgb(ORANGE_DIM)))
                     .when(!logging_in, |button| {
-                        button.with_hover_style(HoverStyle::Action).on_activate(
-                            cx,
-                            UiCue::Confirm,
-                            |this, _, _, cx| {
-                                this.start_login();
-                                cx.notify();
-                            },
-                        )
+                        button.on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+                            this.start_login();
+                            cx.notify();
+                        })
                     }),
                 ),
             )
-            .children(logging_in.then(|| label(copy.home.finish_in_browser, FAINT).text_xs()))
+            // Always laid out, so starting a sign-in does not lift the whole
+            // centred column by a line.
+            .child(
+                label(copy.home.finish_in_browser, FAINT)
+                    .text_xs()
+                    .when(!logging_in, |line| line.opacity(0.0)),
+            )
             // Identity is optional in the protocol - it only attaches a name.
             // Blocking streaming behind it would be a self-imposed limit.
-            .child(
-                quiet("skip", copy.home.continue_without)
-                    .with_hover_style(HoverStyle::Navigation)
-                    .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
-                        this.logging_in = None;
-                        this.screen = Screen::Home;
-                        cx.notify();
-                    }),
-            )
+            .child(quiet("skip", copy.home.continue_without).on_activate(
+                cx,
+                None,
+                |this, _, _, cx| {
+                    this.logging_in = None;
+                    this.screen = Screen::Home;
+                    cx.notify();
+                },
+            ))
     }
 
     /// One friend row: picture, name, what they are doing, and the action.
@@ -130,7 +132,6 @@ impl Orange {
         };
         div()
             .id(SharedString::from(format!("friend-row-{}", friend.id)))
-            .with_hover_haptic()
             .flex()
             .flex_row()
             .flex_shrink_0()
@@ -159,11 +160,6 @@ impl Orange {
                     let friend_for_menu = friend_for_menu.clone();
                     move |this, event: &MouseDownEvent, window, cx| {
                         this.open_friend_menu(&friend_for_menu, event.position, window, cx);
-                        this.play_interaction(
-                            this.screen,
-                            window.is_window_active(),
-                            Some(UiCue::OpenScreen),
-                        );
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -196,16 +192,24 @@ impl Orange {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .min_w(px(0.0))
                                     .child(if matches!(state, Some(Presence::Live { .. })) {
                                         live_dot(self.animate).into_any_element()
                                     } else {
                                         dot(status_color).into_any_element()
                                     })
-                                    .child(label(status, status_color).text_xs()),
-                            )
-                            .children(
-                                alerts_muted
-                                    .then(|| label(copy.home.alerts_muted, MUTED).text_xs()),
+                                    .child(label(status, status_color).text_xs().flex_shrink_0())
+                                    // On the status line rather than a third
+                                    // line of its own: muting from the menu
+                                    // used to grow this row and push every
+                                    // row below it down.
+                                    .children(alerts_muted.then(|| {
+                                        label(format!("\u{b7} {}", copy.home.alerts_muted), FAINT)
+                                            .text_xs()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                    })),
                             ),
                     ),
             )
@@ -221,7 +225,6 @@ impl Orange {
                             .into_any_element(),
                         (Some(code), false) => div()
                             .id(SharedString::from(format!("join-friend-{}", friend_id)))
-                            .with_hover_style(HoverStyle::Playback)
                             .px_3()
                             .py_1p5()
                             .rounded_md()
@@ -231,7 +234,7 @@ impl Orange {
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(ORANGE_HOT)))
-                            .focus(|style| style.bg(rgb(ORANGE_HOT)))
+                            .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
                             .child(copy.home.join)
                             .on_activate(cx, None, move |this, _, _, cx| {
                                 this.join(code.clone());
@@ -243,7 +246,6 @@ impl Orange {
                     .child(
                         div()
                             .id(SharedString::from(format!("friend-row-more-{}", friend_id)))
-                            .with_hover_style(HoverStyle::Navigation)
                             .w(px(26.0))
                             .h(px(26.0))
                             .rounded_md()
@@ -266,14 +268,14 @@ impl Orange {
                             })
                             // Closing the menu restores focus for keyboard navigation.
                             // Keep that outline visible without the open-menu accent.
-                            .focus(move |style| {
+                            .focus_ring(move |style| {
                                 style
                                     .border_color(rgb(menu_focus_border))
                                     .text_color(rgb(TEXT))
                                     .bg(rgb(SURFACE_HOVER))
                             })
                             .child("\u{22EF}")
-                            .on_activate(cx, UiCue::OpenScreen, {
+                            .on_activate(cx, None, {
                                 move |this, event: &ClickEvent, window, cx| {
                                     this.open_friend_menu(
                                         &friend_for_menu,
@@ -301,7 +303,6 @@ impl Orange {
         };
         let mute = div()
             .id("friend-menu-mute")
-            .with_hover_haptic()
             .flex()
             .items_center()
             .px_2()
@@ -311,9 +312,15 @@ impl Orange {
             .text_xs()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(SURFACE_HOVER)))
-            .focus(|style| style.bg(rgb(SURFACE_HOVER)))
-            .child(mute_label)
-            .on_activate(cx, UiCue::Press, |this, _, window, cx| {
+            .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(mute_label),
+            )
+            .on_activate(cx, None, |this, _, window, cx| {
                 if let Some(focus) = this.toggle_friend_stream_alerts_from_menu() {
                     focus.focus(window);
                 }
@@ -326,7 +333,6 @@ impl Orange {
         };
         let remove = div()
             .id("friend-menu-remove")
-            .with_hover_style(HoverStyle::Dismiss)
             .flex()
             .items_center()
             .px_2()
@@ -336,9 +342,9 @@ impl Orange {
             .text_xs()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(DANGER_WASH)))
-            .focus(|style| style.bg(rgb(DANGER_WASH)))
+            .focus_ring(|style| style.bg(rgb(DANGER_WASH)))
             .child(copy.home.remove_friend)
-            .on_activate(cx, UiCue::Back, |this, _, window, cx| {
+            .on_activate(cx, None, |this, _, window, cx| {
                 if let Some(focus) = this.remove_friend_from_menu() {
                     focus.focus(window);
                 }
@@ -352,7 +358,7 @@ impl Orange {
         let menu_card = card()
             .id("friend-context-menu")
             .occlude()
-            .w(px(184.0))
+            .w(px(228.0))
             .p_1()
             .gap_1()
             .shadow_md()
@@ -363,11 +369,6 @@ impl Orange {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.friend_menu.is_some() {
                     this.close_friend_menu_and_restore_focus(window);
-                    this.play_interaction(
-                        this.screen,
-                        window.is_window_active(),
-                        Some(UiCue::BackScreen),
-                    );
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -436,7 +437,10 @@ impl Orange {
                                         crate::i18n::fill(self.copy().home.discord_id, &id),
                                         MUTED,
                                     )
-                                    .text_xs(),
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis(),
                                 ),
                         ),
                 )
@@ -449,7 +453,6 @@ impl Orange {
                         .child(
                             div()
                                 .id("keep-friend")
-                                .when(!busy, |button| button.with_hover_style(HoverStyle::Action))
                                 .px_3()
                                 .py_1p5()
                                 .rounded_md()
@@ -459,12 +462,15 @@ impl Orange {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(ORANGE_HOT)))
-                                .focus(|style| style.bg(rgb(ORANGE_HOT)))
-                                .child(if busy {
-                                    self.copy().home.saving
-                                } else {
-                                    self.copy().home.send_request
-                                })
+                                .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
+                                .child(stable_label(
+                                    if busy {
+                                        self.copy().home.saving
+                                    } else {
+                                        self.copy().home.send_request
+                                    },
+                                    &[self.copy().home.send_request, self.copy().home.saving],
+                                ))
                                 .on_activate(
                                     cx,
                                     (!busy).then_some(UiCue::Confirm),
@@ -479,14 +485,15 @@ impl Orange {
                         .child(
                             div()
                                 .id("dismiss-friend")
-                                .with_hover_style(HoverStyle::Dismiss)
                                 .text_xs()
                                 .text_color(rgb(FAINT))
                                 .cursor_pointer()
                                 .hover(|style| style.text_color(rgb(TEXT)))
-                                .focus(|style| style.text_color(rgb(TEXT)).bg(rgb(SURFACE_HOVER)))
+                                .focus_ring(|style| {
+                                    style.text_color(rgb(TEXT)).bg(rgb(SURFACE_HOVER))
+                                })
                                 .child(self.copy().home.dismiss)
-                                .on_activate(cx, UiCue::Back, move |this, _, _, cx| {
+                                .on_activate(cx, None, move |this, _, _, cx| {
                                     this.dismiss_friend_offer(&id);
                                     cx.notify();
                                 }),
@@ -505,10 +512,9 @@ impl Orange {
         } else {
             None
         };
-        let tab = |id, title: &'static str, count: usize, active, accent_count, hover_variant| {
+        let tab = |id, title: &'static str, count: usize, active, accent_count| {
             div()
                 .id(id)
-                .with_hover_variant(HoverStyle::Navigation, hover_variant)
                 .relative()
                 .flex()
                 .flex_shrink_0()
@@ -519,15 +525,18 @@ impl Orange {
                 .text_color(rgb(if active { TEXT } else { MUTED }))
                 .cursor_pointer()
                 .hover(|style| style.text_color(rgb(TEXT)))
-                .focus(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+                .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+                // One weight for both states: bolding only the active title
+                // widened it and slid the neighbouring tab sideways on switch.
                 .child(
                     div()
                         .text_sm()
-                        .when(active, |title| title.font_weight(FontWeight::SEMIBOLD))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
                 .child(
                     div()
+                        .min_w(px(14.0))
                         .font_family("Consolas")
                         .text_size(px(11.0))
                         .text_color(rgb(if accent_count { ORANGE } else { MUTED }))
@@ -546,6 +555,7 @@ impl Orange {
         };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -564,21 +574,12 @@ impl Orange {
                             self.friends.len(),
                             !self.requests_open,
                             false,
-                            1,
                         )
-                        .on_activate(
-                            cx,
-                            if self.requests_open {
-                                UiCue::BackScreen
-                            } else {
-                                UiCue::Press
-                            },
-                            |this, _, _, cx| {
-                                this.requests_open = false;
-                                this.close_friend_menu();
-                                cx.notify();
-                            },
-                        ),
+                        .on_activate(cx, None, |this, _, _, cx| {
+                            this.requests_open = false;
+                            this.close_friend_menu();
+                            cx.notify();
+                        }),
                     )
                     .child(
                         tab(
@@ -587,22 +588,13 @@ impl Orange {
                             incoming,
                             self.requests_open,
                             incoming > 0,
-                            29,
                         )
-                        .on_activate(
-                            cx,
-                            if self.requests_open {
-                                UiCue::Press
-                            } else {
-                                UiCue::OpenScreen
-                            },
-                            |this, _, _, cx| {
-                                this.requests_open = true;
-                                this.close_friend_menu();
-                                this.friend_sync.refresh();
-                                cx.notify();
-                            },
-                        ),
+                        .on_activate(cx, None, |this, _, _, cx| {
+                            this.requests_open = true;
+                            this.close_friend_menu();
+                            this.friend_sync.refresh();
+                            cx.notify();
+                        }),
                     )
                     .child(
                         div()
@@ -618,21 +610,22 @@ impl Orange {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        ghost("paste-friend", copy.home.add_friend)
-                            .with_hover_variant(HoverStyle::Action, 30)
-                            .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
-                                let code = cx
-                                    .read_from_clipboard()
-                                    .and_then(|item| item.text())
-                                    .unwrap_or_default();
-                                this.offer_friend_code(&code);
-                                cx.notify();
-                            }),
-                    )
+                    .child(ghost("paste-friend", copy.home.add_friend).on_activate(
+                        cx,
+                        // Silent: an offer card appearing is the answer, and
+                        // an unusable clipboard should not sound like success.
+                        None,
+                        |this, _, _, cx| {
+                            let code = cx
+                                .read_from_clipboard()
+                                .and_then(|item| item.text())
+                                .unwrap_or_default();
+                            this.offer_friend_code(&code);
+                            cx.notify();
+                        },
+                    ))
                     .child(
                         quiet("copy-friend", copy.home.copy_my_code)
-                            .with_hover_variant(HoverStyle::Control, 9)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -661,15 +654,40 @@ impl Orange {
                     ),
             )
             .children(self.friend_code_help.then(|| {
-                card()
-                    .gap_1()
-                    .p_2()
-                    .child(
-                        label(copy.home.friend_code_clipboard, TEXT)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(label(copy.home.copy_their_code, MUTED).text_xs())
+                // Hung below the buttons over the list rather than inserted
+                // into it, so the guidance appearing does not push the
+                // friends list down. Any click elsewhere puts it away.
+                deferred(
+                    div()
+                        .absolute()
+                        .top(gpui::relative(1.0))
+                        .left_0()
+                        .right_0()
+                        .pt_2()
+                        .child(rise(
+                            "friend-code-help",
+                            motion::ENTER,
+                            card()
+                                .id("friend-code-help-card")
+                                .occlude()
+                                .gap_1()
+                                .px_3()
+                                .py_2p5()
+                                .border_color(rgb(ORANGE_DIM))
+                                .shadow_lg()
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    this.friend_code_help = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    label(copy.home.friend_code_clipboard, TEXT)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(label(copy.home.copy_their_code, MUTED).text_xs()),
+                        )),
+                )
+                .with_priority(1)
             }))
     }
 
@@ -728,14 +746,10 @@ impl Orange {
                     copy.home.sign_in_to_exchange,
                     ghost("friends-signin", copy.home.sign_in)
                         .when(self.logging_in.is_none(), |button| {
-                            button.with_hover_style(HoverStyle::Action).on_activate(
-                                cx,
-                                UiCue::Confirm,
-                                |this, _, _, cx| {
-                                    this.start_login();
-                                    cx.notify();
-                                },
-                            )
+                            button.on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+                                this.start_login();
+                                cx.notify();
+                            })
                         })
                         .into_any_element(),
                 )
@@ -766,21 +780,15 @@ impl Orange {
                     )
                     .child(
                         quiet("retry-friends", copy.home.retry).when(retry_enabled, |button| {
-                            button.with_hover_haptic().on_activate(
-                                cx,
-                                UiCue::Confirm,
-                                |this, _, _, cx| {
-                                    if matches!(
-                                        this.friend_sync.error,
-                                        Some(PresenceError::SignedOut)
-                                    ) {
-                                        this.start_login();
-                                    } else {
-                                        this.friend_sync.refresh();
-                                    }
-                                    cx.notify();
-                                },
-                            )
+                            button.on_activate(cx, None, |this, _, _, cx| {
+                                if matches!(this.friend_sync.error, Some(PresenceError::SignedOut))
+                                {
+                                    this.start_login();
+                                } else {
+                                    this.friend_sync.refresh();
+                                }
+                                cx.notify();
+                            })
                         }),
                     )
             }))
@@ -872,9 +880,8 @@ impl Orange {
                             .children(watching.then(|| {
                                 div()
                                     .id("open-watching")
-                                    .with_hover_style(HoverStyle::Navigation)
                                     .cursor_pointer()
-                                    .focus(|style| style.bg(rgb(SURFACE_HOVER)))
+                                    .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
                                     .child(micro(
                                         crate::i18n::fill(
                                             copy.home.open_watchers,
@@ -882,7 +889,7 @@ impl Orange {
                                         ),
                                         SUCCESS,
                                     ))
-                                    .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+                                    .on_activate(cx, None, |this, _, _, cx| {
                                         this.screen = Screen::Watching;
                                         cx.notify();
                                     })
@@ -918,21 +925,23 @@ impl Orange {
                                 .child(ghost("presence-signin", copy.home.sign_in).when(
                                     self.logging_in.is_none(),
                                     |button| {
-                                        button.with_hover_style(HoverStyle::Action).on_activate(
-                                            cx,
-                                            UiCue::Confirm,
-                                            |this, _, _, cx| {
-                                                this.start_login();
-                                                cx.notify();
-                                            },
-                                        )
+                                        button.on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+                                            this.start_login();
+                                            cx.notify();
+                                        })
                                     },
                                 )),
                             PresenceError::Unreachable(detail) => card()
                                 .py_2()
                                 .flex_shrink_0()
                                 .child(label(copy.home.could_not_reach_relay, DANGER).text_xs())
-                                .child(label(detail, FAINT).text_xs()),
+                                .child(
+                                    label(detail, FAINT)
+                                        .text_xs()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis(),
+                                ),
                         }
                     }))
                     .child(
@@ -979,27 +988,22 @@ impl Orange {
                                 }),
                             false,
                         )
-                        .with_hover_variant(HoverStyle::Action, 18)
                         .h(px(40.0))
                         .px_3()
                         .border_1()
                         .border_color(rgb(ORANGE_HOT))
-                        .focus(|style| style.bg(rgb(ORANGE_HOT)))
+                        .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
                         .flex_1()
                         .min_w(px(0.0))
-                        .on_activate(
-                            cx,
-                            UiCue::Confirm,
-                            move |this, _, _, cx| {
-                                if hosting {
-                                    this.screen = Screen::Streaming;
-                                } else {
-                                    this.refresh_windows();
-                                    this.screen = Screen::PickWindow;
-                                }
-                                cx.notify();
-                            },
-                        ),
+                        .on_activate(cx, None, move |this, _, _, cx| {
+                            if hosting {
+                                this.screen = Screen::Streaming;
+                            } else {
+                                this.refresh_windows();
+                                this.screen = Screen::PickWindow;
+                            }
+                            cx.notify();
+                        }),
                     )
                     .child(
                         secondary(
@@ -1010,13 +1014,12 @@ impl Orange {
                                 .gap_2()
                                 .child(join_icon(TEXT))
                                 .child(copy.home.join_with_code),
-                            HoverStyle::Playback,
                         )
                         .h(px(40.0))
                         .px_3()
                         .w(px(180.0))
                         .flex_shrink_0()
-                        .focus(|style| style.border_color(rgb(ORANGE)))
+                        .focus_ring(|style| style.border_color(rgb(ORANGE)))
                         .on_activate(cx, None, |this, _, _, cx| {
                             // A room code opens video; a personal code only adds a
                             // friend. Keep the clipboard actions distinct.
@@ -1041,14 +1044,14 @@ impl Orange {
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(identity(avatar_image, user_name, copy.home.signed_in_as))
-                    .child(
-                        ghost("signout", copy.home.sign_out)
-                            .with_hover_style(HoverStyle::Dismiss)
-                            .on_activate(cx, UiCue::Back, |this, _, _, cx| {
-                                this.sign_out(Some(Screen::SignedOut));
-                                cx.notify();
-                            }),
-                    ),
+                    .child(ghost("signout", copy.home.sign_out).on_activate(
+                        cx,
+                        None,
+                        |this, _, _, cx| {
+                            this.sign_out(Some(Screen::SignedOut));
+                            cx.notify();
+                        },
+                    )),
             )
     }
 }

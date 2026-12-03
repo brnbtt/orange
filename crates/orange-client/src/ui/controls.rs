@@ -3,8 +3,7 @@
 //! Nothing here knows what screen it is on. If a control needs to know, it
 //! belongs in `view.rs` instead.
 
-use super::{hover_haptics::HoverHapticExt, theme::*};
-use crate::sound::HoverStyle;
+use super::{focus_ring::FocusRingExt, theme::*};
 use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, FontWeight, SharedString};
 
 /// Small square affordance on a toast: collapse, expand, or dismiss.
@@ -22,7 +21,7 @@ pub(crate) fn toast_toggle(id: &'static str, glyph: &'static str) -> gpui::State
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
-        .focus(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(ORANGE)))
+        .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(ORANGE)))
         .child(glyph)
 }
 
@@ -109,7 +108,7 @@ pub(crate) fn primary(
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|s| s.bg(rgb(ORANGE_HOT)))
-        .focus(|s| s.bg(rgb(ORANGE_HOT)))
+        .focus_ring(|s| s.bg(rgb(ORANGE_HOT)))
         // Press feedback: without it, a click feels like nothing happened
         // until the screen changes.
         .active(|s| s.bg(rgb(ORANGE_DIM)))
@@ -125,14 +124,9 @@ pub(crate) fn primary(
         })
 }
 
-pub(crate) fn secondary(
-    id: &'static str,
-    content: impl IntoElement,
-    hover_style: HoverStyle,
-) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn secondary(id: &'static str, content: impl IntoElement) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .with_hover_style(hover_style)
         .flex()
         .items_center()
         .justify_center()
@@ -148,7 +142,7 @@ pub(crate) fn secondary(
         .text_size(px(13.0))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(BORDER_HOVER)))
-        .focus(|s| s.border_color(rgb(ORANGE)))
+        .focus_ring(|s| s.border_color(rgb(ORANGE)))
         .active(|s| s.bg(rgb(BG)))
         .child(content)
 }
@@ -231,7 +225,7 @@ pub(crate) fn ghost(id: &'static str, text: impl Into<SharedString>) -> gpui::St
         .text_color(rgb(ORANGE))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(ORANGE_WASH)).border_color(rgb(ORANGE)))
-        .focus(|s| s.border_color(rgb(ORANGE)).bg(rgb(ORANGE_WASH)))
+        .focus_ring(|s| s.border_color(rgb(ORANGE)).bg(rgb(ORANGE_WASH)))
         .active(|s| s.bg(rgb(BG)))
         .child(text.into())
 }
@@ -246,13 +240,16 @@ pub(crate) fn ghost(id: &'static str, text: impl Into<SharedString>) -> gpui::St
 /// Neutral rather than orange, unlike `ghost`: several of these can be on
 /// screen at once, and the board's own first rule is that orange is an accent
 /// and not the dominant colour.
-pub(crate) fn quiet(id: &'static str, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn quiet(id: &'static str, content: impl IntoElement) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         // Without this a long description in the same row squeezes the action
         // until its text is clipped, which is how "Open folder" became
         // "Open folde".
         .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
         .px_2()
         .py_1()
         .rounded_md()
@@ -266,8 +263,8 @@ pub(crate) fn quiet(id: &'static str, text: impl Into<SharedString>) -> gpui::St
                 .border_color(rgb(ORANGE_DIM))
                 .text_color(rgb(TEXT))
         })
-        .focus(|s| s.border_color(rgb(ORANGE)).text_color(rgb(TEXT)))
-        .child(text.into())
+        .focus_ring(|s| s.border_color(rgb(ORANGE)).text_color(rgb(TEXT)))
+        .child(content)
 }
 
 /// A settings row: a title with supporting text, and an action on the right.
@@ -300,154 +297,283 @@ pub(crate) fn setting_row(
         .child(action)
 }
 
-/// A settings row whose control is a strip of pills below the title.
+/// A label as wide as the widest thing it can ever say.
 ///
-/// The title row carries an optional readout - what the abstract label actually
-/// resolves to - in the machine voice, matching the streaming header. Derived
-/// numbers belong there rather than welded into the prose below, where changing
-/// resolution could push the bitrate string past a wrap point and so change the
-/// height of a card two rows further down.
-///
-/// The detail line describes the *selected* option rather than the setting as a
-/// whole. A single line covering every option has to be written vaguely enough
-/// to fit them all, which is how "Auto follows the refresh rate" ended up
-/// reading as a claim about the whole setting instead of about Auto.
-pub(crate) fn setting_choice(
-    title: impl Into<SharedString>,
-    readout: Option<SharedString>,
-    pills: Vec<gpui::AnyElement>,
-    detail: impl Into<SharedString>,
+/// Every variant is laid out, the inactive ones at zero height, so the box
+/// takes the width of the longest and keeps it while the text changes. A
+/// button whose label went from "Check now" to "Update now" used to change
+/// width under the cursor, and in Portuguese "Diagnosticar" to "Executar de
+/// novo" moved its whole row. Measuring the strings themselves, rather than
+/// hard-coding a width, keeps this right in every locale.
+pub(crate) fn stable_label(
+    current: impl Into<SharedString>,
+    variants: &[&'static str],
 ) -> gpui::Div {
-    let title = title.into();
-    let detail = detail.into();
-    // The animation id carries the text, so picking a different option replays
-    // the fade instead of swapping the line instantly. Prefixed with the title
-    // because two cards could otherwise share a detail string and an id.
-    let key = SharedString::from(format!("{title}/{detail}"));
-
-    let heading = match readout {
-        Some(readout) => div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(heading(title.clone(), 12.0))
-            .child(div().flex_1().h(px(1.0)).bg(rgb(BORDER)))
-            .child(appear(
-                SharedString::from(format!("{title}={readout}")),
-                motion::QUICK,
-                micro(readout, MUTED),
-            )),
-        None => div().flex().child(heading(title, 12.0)),
-    };
-
-    card()
-        .flex_shrink_0()
-        .gap_2()
-        .child(heading)
-        .child(div().flex().flex_wrap().gap_1p5().children(pills))
-        .child(
-            // One line of reserved height, so a longer string in some future
-            // state cannot reflow the list while a fade is still running.
-            div()
-                .min_h(px(16.0))
-                .child(appear(key, motion::QUICK, label(detail, MUTED).text_xs())),
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .children(
+            variants
+                .iter()
+                .map(|variant| div().h(px(0.0)).overflow_hidden().child(*variant)),
         )
+        .child(current.into())
 }
 
-/// The contents of an expanded section.
+/// Rows that belong together, drawn as one card with hairlines between them.
 ///
-/// Each card fades on its own, all starting together but taking progressively
-/// longer, so they arrive in order. That is a stagger without a delay
-/// primitive, which GPUI does not have. Movement is deliberately not animated:
-/// every offset GPUI can express is a margin or padding, so a slide would
-/// reflow the scroll container on every frame.
-pub(crate) fn section_body(id: &str, children: Vec<gpui::AnyElement>) -> impl IntoElement {
-    let animated: Vec<gpui::AnyElement> = children
-        .into_iter()
-        .enumerate()
-        .map(|(index, child)| {
-            appear(
-                format!("{id}-{index}"),
-                motion::ENTER + motion::STAGGER * index as u32,
-                div().flex_shrink_0().child(child),
-            )
-            .into_any_element()
-        })
-        .collect();
-
+/// One surface per group rather than one card per row. A column of separate
+/// cards, each with its own border and gap, read as a list of unrelated
+/// panels; a single grouped surface reads as one section of one screen.
+pub(crate) fn settings_group(rows: Vec<gpui::AnyElement>) -> gpui::Div {
+    let count = rows.len();
     div()
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .gap_3()
-        .children(animated)
+        .rounded_lg()
+        .bg(rgb(SURFACE))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .children(rows.into_iter().enumerate().flat_map(move |(index, row)| {
+            let divider = (index + 1 < count)
+                .then(|| div().mx_4().h(px(1.0)).bg(rgb(DIVIDER)).into_any_element());
+            std::iter::once(row).chain(divider)
+        }))
 }
 
-/// A collapsible section heading: a scanline, the title, a rule, an optional
-/// readout, and a chevron showing state.
-///
-/// The marker is a bar rather than a glyph. Nothing that sits in the same row
-/// as its own text label can disambiguate anything, and the three glyphs this
-/// replaces were not even a family - a concentric ring, nested squares and a
-/// striped square, one row apart. A 12x2 bar is a scanline, which is the atom
-/// the mark itself is built from, identical across every section so it makes no
-/// claim it cannot keep, and it cannot fall back to tofu.
-///
-/// Typography sits on the row itself rather than on each child, so the whole
-/// heading brightens as one on hover; `micro` would pin each child's colour and
-/// defeat that.
-pub(crate) fn section_header(
-    id: &'static str,
-    title: &'static str,
-    readout: Option<&'static str>,
-    open: bool,
-) -> gpui::Stateful<gpui::Div> {
+/// A group's label: the accent scanline, the name, and an optional readout
+/// at the far edge in the machine voice.
+pub(crate) fn settings_label(title: &'static str, readout: Option<&'static str>) -> gpui::Div {
     div()
-        .id(id)
-        .with_hover_style(HoverStyle::Navigation)
         .flex()
-        .flex_shrink_0()
         .items_center()
         .gap_2()
-        // 26px of target instead of 18: this row exists to be clicked.
-        .py_2()
-        .cursor_pointer()
-        .font_family("Cascadia Mono")
-        .text_size(px(10.0))
-        .font_weight(FontWeight::MEDIUM)
-        // Full ORANGE at rest. A section heading is the primary structure of
-        // the screen, not chrome; ORANGE_DIM on this background is 2.4:1, which
-        // made the top of the hierarchy the second-dimmest thing on it.
-        .text_color(rgb(ORANGE))
-        .hover(|style| style.text_color(rgb(ORANGE_HOT)))
-        .focus(|style| style.bg(rgb(SURFACE_HOVER)))
-        .child(accent_rule(12.0))
-        .child(div().child(title))
-        // The same rule the streaming header uses between its label and its
-        // readout, so headings across the app read as one pattern. It also
-        // pushes the tail to the far edge and makes the whole strip a target.
-        .child(div().flex_1().h(px(1.0)).bg(rgb(BORDER)))
-        .children(readout.map(|text| div().text_color(rgb(MUTED)).child(text)))
-        // Bigger than the label, because this is the only glyph in the row that
-        // encodes anything: whether the section is open.
+        .px_1()
+        .child(accent_rule(10.0))
+        .child(micro(title, MUTED))
+        .child(div().flex_1())
+        .children(readout.map(|text| micro(text, FAINT)))
+}
+
+/// One row inside a group: a title, a line of supporting text, and an
+/// optional control on the right.
+///
+/// The detail is held to one line. A caption that wrapped in one state and
+/// not in the next - "Checking for updates" against "Up to date · last
+/// checked 5 minutes ago" - changed the row's height and moved everything
+/// below it.
+pub(crate) fn settings_item(
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    action: Option<gpui::AnyElement>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_4()
+        .py_3()
         .child(
             div()
-                .text_size(px(12.0))
-                .child(if open { "\u{25BE}" } else { "\u{25B8}" }),
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                // Lets the column shrink below its content, so the caption
+                // ellipsises instead of pushing the control off the card.
+                .min_w(px(0.0))
+                .child(settings_title(title))
+                .child(
+                    label(detail, MUTED)
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis(),
+                ),
+        )
+        .children(action)
+}
+
+pub(crate) fn settings_title(title: impl Into<SharedString>) -> gpui::Div {
+    label(title, TEXT)
+        .font_family("Bahnschrift")
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+}
+
+/// Equal-width options in a sunken well, with a raised indicator that slides
+/// to the selection.
+///
+/// `origin` is where the selection just came from, if it changed a moment
+/// ago; the indicator travels from there. Without it the indicator is simply
+/// placed, so opening a screen never replays an old change. Positions are
+/// fractions of the well rather than pixels, so the same control works at
+/// any width.
+pub(crate) fn segmented(
+    key: &'static str,
+    selected: usize,
+    origin: Option<usize>,
+    segments: Vec<gpui::AnyElement>,
+) -> gpui::Div {
+    let count = segments.len().max(1) as f32;
+    let at = move |index: usize| index as f32 / count;
+    let indicator = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(gpui::relative(1.0 / count))
+        .rounded(px(5.0))
+        .bg(rgb(RAISED))
+        .border_1()
+        .border_color(rgb(BORDER_HOVER))
+        .shadow_sm()
+        .child(
+            // The scanline again: the selection is marked in the accent
+            // without spending a whole orange fill on a setting.
+            div()
+                .absolute()
+                .bottom(px(3.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(div().w(px(14.0)).h(px(2.0)).rounded_full().bg(rgb(ORANGE))),
+        );
+    let indicator = match origin.filter(|&from| from != selected && motion::animations_enabled()) {
+        Some(from) => indicator
+            .with_animation(
+                SharedString::from(format!("{key}-{from}-{selected}")),
+                Animation::new(motion::SLIDE).with_easing(gpui::ease_out_quint()),
+                move |indicator, delta| {
+                    indicator.left(gpui::relative(at(from) + (at(selected) - at(from)) * delta))
+                },
+            )
+            .into_any_element(),
+        None => indicator
+            .left(gpui::relative(at(selected)))
+            .into_any_element(),
+    };
+
+    div()
+        .flex_shrink_0()
+        .h(px(36.0))
+        .p(px(3.0))
+        .rounded_md()
+        .bg(rgb(WELL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .size_full()
+                .child(indicator)
+                .children(segments),
         )
 }
 
+/// One option inside `segmented`. Selection is shown by colour alone: a
+/// heavier weight on the active label widened it and nudged its neighbours.
+pub(crate) fn segment(
+    id: impl Into<gpui::ElementId>,
+    text: impl Into<SharedString>,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .h_full()
+        .rounded(px(5.0))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if active { TEXT } else { MUTED }))
+        .when(!active, |segment| {
+            segment
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgb(TEXT)))
+        })
+        .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(ORANGE)))
+        .child(text.into())
+}
+
+/// An on/off switch. The knob slides and the orange fill fades in under it
+/// when `origin` says it was just flipped; otherwise it is drawn at rest.
+pub(crate) fn switch(id: &'static str, on: bool, just_flipped: bool) -> gpui::Stateful<gpui::Div> {
+    const WIDTH: f32 = 38.0;
+    const KNOB: f32 = 16.0;
+    const INSET: f32 = 2.0;
+    let travel = WIDTH - KNOB - 2.0 * INSET - 2.0;
+    let rest = |on: bool| if on { 1.0 } else { 0.0 };
+
+    let fill = div().absolute().inset_0().rounded_full().bg(rgb(ORANGE));
+    let knob = div()
+        .absolute()
+        .top(px(INSET))
+        .size(px(KNOB))
+        .rounded_full()
+        .bg(rgb(TEXT))
+        .shadow_sm();
+    let (fill, knob) = if just_flipped && motion::animations_enabled() {
+        let animation = || Animation::new(motion::SLIDE).with_easing(gpui::ease_out_quint());
+        let from = rest(!on);
+        let to = rest(on);
+        let position = move |delta: f32| from + (to - from) * delta;
+        (
+            fill.with_animation(
+                SharedString::from(format!("{id}-fill-{on}")),
+                animation(),
+                move |fill, delta| fill.opacity(position(delta)),
+            )
+            .into_any_element(),
+            knob.with_animation(
+                SharedString::from(format!("{id}-knob-{on}")),
+                animation(),
+                move |knob, delta| knob.left(px(INSET + travel * position(delta))),
+            )
+            .into_any_element(),
+        )
+    } else {
+        (
+            fill.opacity(rest(on)).into_any_element(),
+            knob.left(px(INSET + travel * rest(on))).into_any_element(),
+        )
+    };
+
+    div()
+        .id(id)
+        .relative()
+        .flex_shrink_0()
+        .w(px(WIDTH))
+        .h(px(KNOB + 2.0 * INSET + 2.0))
+        .rounded_full()
+        .bg(rgb(WELL))
+        .border_1()
+        .border_color(rgb(if on { ORANGE_HOT } else { BORDER_HOVER }))
+        .cursor_pointer()
+        .hover(|style| style.border_color(rgb(ORANGE)))
+        .focus_ring(|style| style.border_color(rgb(TEXT)))
+        .child(fill)
+        .child(knob)
+}
+
+/// The update banner's one action. The minimum width fits the longest
+/// Portuguese label, so moving between "Update now" and "Check again" does
+/// not resize the button.
 pub(crate) fn update_action(
     id: &'static str,
     text: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .with_hover_style(HoverStyle::Action)
         .flex()
         .items_center()
         .justify_center()
-        .min_w(px(104.0))
+        .min_w(px(124.0))
         .h(px(36.0))
         .px_3()
         .rounded_md()
@@ -458,39 +584,8 @@ pub(crate) fn update_action(
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|style| style.bg(rgb(ORANGE_HOT)))
-        .focus(|style| style.bg(rgb(ORANGE_HOT)))
+        .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
         .active(|style| style.bg(rgb(ORANGE_DIM)))
-        .child(text.into())
-}
-
-pub(crate) fn option_pill(
-    id: SharedString,
-    text: impl Into<SharedString>,
-    active: bool,
-    hover_variant: u8,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .with_hover_variant(HoverStyle::Choice, hover_variant)
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .text_xs()
-        .cursor_pointer()
-        .border_1()
-        .border_color(rgb(if active { ORANGE } else { BORDER }))
-        .bg(rgb(if active { ORANGE } else { SURFACE }))
-        .text_color(rgb(if active { INK } else { MUTED }))
-        .when(active, |element| element.font_weight(FontWeight::SEMIBOLD))
-        .when(!active, |element| {
-            element.hover(|style| {
-                style
-                    .bg(rgb(SURFACE_HOVER))
-                    .border_color(rgb(ORANGE_DIM))
-                    .text_color(rgb(TEXT))
-            })
-        })
-        .focus(|style| style.border_color(rgb(if active { TEXT } else { ORANGE })))
         .child(text.into())
 }
 
@@ -600,49 +695,14 @@ pub(crate) fn dot(color: u32) -> gpui::Div {
     div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(color))
 }
 
-/// The bottom edge of a scrolling region, faded into the background to say
-/// there is more below. `None` when the region is at its end, or does not
-/// scroll at all.
+/// Fade the edges of a scrolling region into the background wherever rows
+/// are hidden past them.
 ///
 /// GPUI has no scrollbar, so `overflow_y_scroll` on its own gives a list no
 /// edge: a picker showing four sources out of twelve looks exactly like one
-/// showing four out of four, and the settings list simply ran out under the
-/// version footer.
+/// showing four out of four. Every scrolling region uses this one helper so
+/// they cannot drift apart on when they show an edge.
 ///
-/// The condition lives here rather than at the call sites so the two regions
-/// cannot drift apart on when they show an edge.
-pub(crate) fn scroll_fade(scroll: &gpui::ScrollHandle) -> Option<gpui::Div> {
-    // Offsets run negative as a region scrolls down, hence the absolute value.
-    // `max_offset` is zero until the region has been laid out and for as long
-    // as everything fits, which is exactly when there should be no edge. The
-    // pixel of tolerance stops the fade flickering back on at the bottom.
-    let travelled = scroll.offset().y.abs();
-    let total = scroll.max_offset().height;
-    if total <= px(0.0) || travelled >= total - px(1.0) {
-        return None;
-    }
-
-    let base: gpui::Hsla = rgb(BG).into();
-    Some(
-        // Drawn over the content rather than beside it, so appearing and
-        // disappearing never changes the width of the region and reflows it.
-        div()
-            .absolute()
-            .bottom(px(0.0))
-            .left(px(0.0))
-            .w_full()
-            .h(px(28.0))
-            // Angle 0 points at the top, so the first stop is the bottom edge.
-            // Both stops are the background colour and only the alpha moves,
-            // which is what keeps the fade from greying the cards under it.
-            .bg(gpui::linear_gradient(
-                0.0,
-                gpui::linear_color_stop(base, 0.0),
-                gpui::linear_color_stop(base.opacity(0.0), 1.0),
-            )),
-    )
-}
-
 /// Paint inside the scroll viewport after layout, so the fades reflect the
 /// current clipped rows even on the first frame and leave input to the list.
 pub(crate) fn scroll_edge_fades(scroll: &gpui::ScrollHandle) -> impl IntoElement {
@@ -751,7 +811,7 @@ pub(crate) fn titlebar_button(
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(TEXT)))
-        .focus(move |s| s.bg(rgb(hover_bg)).text_color(rgb(ORANGE)))
+        .focus_ring(move |s| s.bg(rgb(hover_bg)).text_color(rgb(ORANGE)))
         .child(glyph)
 }
 
