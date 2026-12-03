@@ -6,7 +6,7 @@
 //! - [`controls`] — reusable elements. Buttons, pills, cards, chrome.
 //! - [`focus_ring`] — keyboard-only focus styling.
 //! - [`mark`] — the logo, its states, and the frame generation behind them.
-//! - [`decor`] — the ambient layer. Grid, brackets, crosshairs.
+//! - [`decor`] — the ambient layer. The field, brackets, crosshairs.
 //!
 //! `view.rs` composes these into screens and owns their actions. The
 //! rule that keeps the split honest: nothing below this module may know what

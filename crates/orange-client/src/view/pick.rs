@@ -1,7 +1,7 @@
 //! The share picker: the quality choice, the whole-display row, and the grid
 //! of capturable windows.
 
-use super::ActivateControl;
+use super::{settings::QUALITY, ActivateControl};
 use crate::{
     supervisor::{WindowTarget, QUALITIES},
     ui::*,
@@ -124,7 +124,8 @@ impl Orange {
                             ),
                     )
                     .child(scroll_edge_fades(&self.picker_scroll)),
-            ) // Quality is a setting, not the task, so it sits in a footer rather
+            )
+            // Quality is a setting, not the task, so it sits in a footer rather
             // than competing with the grid for attention. One row, vertically
             // centred: the hint used to hang below and break the alignment.
             .child(
@@ -139,9 +140,9 @@ impl Orange {
                     .border_color(rgb(BORDER))
                     .child(
                         div().w(px(248.0)).child(segmented(
-                            "quality",
+                            QUALITY,
                             selected,
-                            self.choice_origin("quality"),
+                            self.choice_origin(QUALITY),
                             QUALITIES
                                 .iter()
                                 .enumerate()
@@ -286,6 +287,7 @@ impl Orange {
         );
         let thumb = self.thumbnails.get(&target.hwnd).cloned();
         let hwnd = target.hwnd;
+        let copy = self.copy();
         let group = SharedString::from(format!("card-{hwnd}"));
 
         div()
@@ -339,10 +341,10 @@ impl Orange {
                             gpui::img(image).h(px(PICKER_PREVIEW_HEIGHT)),
                         )
                         .into_any_element(),
-                        (None, true) => label(self.copy().pick.capturing, FAINT)
+                        (None, true) => label(copy.pick.capturing, FAINT)
                             .text_xs()
                             .into_any_element(),
-                        (None, false) => label(self.copy().pick.preview_unavailable, FAINT)
+                        (None, false) => label(copy.pick.preview_unavailable, FAINT)
                             .text_xs()
                             .into_any_element(),
                     })
