@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d0d10">
+  <meta name="description" content="How Orange processes Discord profile, friend, connection, and optional troubleshooting information.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Privacy Policy — Orange</title>
+  <link rel="icon" href="/logo.png" type="image/png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="page-shell">
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="Orange home"><img src="/logo.png" alt="" width="36" height="36"><span>ORANGE</span></a>
+      <nav aria-label="Legal pages">
+        <a href="/terms.html">Terms</a>
+        <a href="/">Orange home</a>
+      </nav>
+    </header>
+    <main class="legal-page" id="main">
+      <p class="eyebrow">ORANGE / PRIVACY</p>
+      <h1>Privacy Policy</h1>
+      <p class="legal-meta">Effective December 3, 2026</p>
+      <p class="legal-intro">This Policy describes information processed by the Orange Windows application, its relay, and the Orange download website. Orange is operated by the Orange project. Privacy questions and data requests can be sent to <a href="mailto:brnbtt@icloud.com">brnbtt@icloud.com</a>.</p>
+
+      <section class="legal-section" aria-labelledby="information">
+        <h2 id="information">Information Orange processes</h2>
+        <ul>
+          <li><strong>Discord profile and sign-in.</strong> If you choose Discord sign-in, Orange requests Discord’s <code>identify</code> permission and receives your Discord account ID, display name/username, and avatar information. Orange does not receive your Discord password. The relay creates an Orange session; the desktop stores its session file locally.</li>
+          <li><strong>Friends.</strong> The relay stores the profiles needed for friend requests and relationships, including Discord IDs, display names, avatar URLs, and request/relationship state. The desktop also caches friend profiles and account-specific preferences locally. Your custom friend ordering is stored locally and is not synced to other devices.</li>
+          <li><strong>Presence and active rooms.</strong> While a host or viewer is connected, the relay processes room codes, connection-signalling messages, and the IDs used for friend visibility and presence. Live room and presence state is held in relay memory while the session is active.</li>
+          <li><strong>Streaming and network information.</strong> Audio and video travel directly between peers rather than through Orange’s relay. WebRTC/STUN connection setup necessarily processes network-address information; the configured public STUN service is Google-operated, and a direct peer may learn network information needed to connect.</li>
+          <li><strong>Local settings and logs.</strong> Orange stores settings, cached account data, and session/preferences files on your Windows device under your user profile. Orange can write local diagnostic logs during media sessions. They are not automatically uploaded.</li>
+          <li><strong>Optional support reports.</strong> If you choose <strong>Send report</strong> in Settings, Orange sends the report summary (including app version/build, time, check results, and troubleshooting details) and may attach up to three recent filtered diagnostic logs. The client exports an allowlist of diagnostic fields and excludes raw IP addresses and ICE candidate strings from attached logs. Reports are stored in a private Azure container. A random report reference is returned to the client; the stored record includes its received time and a one-way hash of the sending account ID.</li>
+          <li><strong>Website.</strong> The download site stores your language choice in browser local storage and fetches the public release manifest. Its Azure host may process ordinary request metadata needed to serve the site and downloads.</li>
+        </ul>
+      </section>
+
+      <section class="legal-section" aria-labelledby="use-share">
+        <h2 id="use-share">How information is used and shared</h2>
+        <p>Orange uses this information to authenticate you, operate friend requests and presence, coordinate direct connections, provide updates, and respond to support reports you choose to send. Information is shared with Discord for sign-in, Microsoft Azure as the hosting/storage provider, Google-operated STUN for connection setup, and the peer you choose to connect to when required for direct streaming.</p>
+        <p>Orange does not sell personal information or use it for targeted advertising.</p>
+      </section>
+
+      <section class="legal-section" aria-labelledby="retention">
+        <h2 id="retention">Retention and deletion</h2>
+        <p>Orange session credentials are valid for up to 30 days. This does not mean all account data is deleted when a session expires. Active room and presence state is temporary and ends with the active connection. Local session and preference files remain on your device until removed; signing out removes the local session file, while preferences can remain.</p>
+        <p>Removing a friend revokes the relationship but may leave a relationship-state record and profile in relay storage. Support reports currently have no automatic expiration configured. To request deletion of server-held profile, relationship, or support-report data, contact <a href="mailto:brnbtt@icloud.com">brnbtt@icloud.com</a> and identify the Discord account involved. We will verify the request before acting.</p>
+      </section>
+
+      <section class="legal-section" aria-labelledby="choices-security">
+        <h2 id="choices-security">Your choices and security</h2>
+        <p>Discord sign-in and support-report uploads are optional; room-code streaming can be used without signing in. You can sign out, remove friends, and delete local Orange files. Orange and its providers use service controls and encrypted connections where supported, but no internet service can promise absolute security.</p>
+      </section>
+
+      <section class="legal-section" aria-labelledby="changes">
+        <h2 id="changes">Changes and contact</h2>
+        <p>We may update this Policy when Orange’s practices change. The current version will be posted at this URL with its effective date.</p>
+        <p>Questions or data requests: <a href="mailto:brnbtt@icloud.com">brnbtt@icloud.com</a>. See also the <a href="/terms.html">Orange Terms of Service</a>.</p>
+      </section>
+    </main>
+    <footer class="site-footer">
+      <a class="brand" href="/" aria-label="Orange home"><img src="/logo.png" width="28" height="28" alt=""><span>ORANGE</span></a>
+      <p>Peer-to-peer game streaming</p>
+      <div><a href="/terms.html">Terms of Service</a><a href="/">Orange home</a></div>
+    </footer>
+  </div>
+</body>
+</html>

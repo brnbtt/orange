@@ -48,17 +48,19 @@ From the repository root, with Azure CLI authenticated to the subscription:
 
 ```powershell
 .\deploy\test-website-script.ps1
-node --test website/release.test.mjs website/i18n.test.mjs
+node --test website/release.test.mjs website/i18n.test.mjs website/legal.test.mjs
 .\deploy\website.ps1
 ```
 
-The script checks all nineteen source assets, fetches and validates the public
-release manifest, and stages an index with that installer as its fallback. It
-then enables static hosting, discovers the
-web endpoint, and adds a Blob-service GET/HEAD CORS rule for that origin if one
-does not already allow reads. Existing CORS rules are preserved. Only nineteen
+The script checks all twenty-one source assets, including the Terms of Service
+and Privacy Policy, fetches and validates the public release manifest, and
+stages an index with that installer as its fallback. It then enables static
+hosting, discovers the web endpoint, and adds a Blob-service GET/HEAD CORS rule for that origin if one
+does not already allow reads. Existing CORS rules are preserved. Only twenty-one
 explicit public files are uploaded, with correct MIME types and `no-cache`
 revalidation; the index is uploaded last. Re-running deploy updates these files.
+The legal pages are published at `/terms.html` and `/privacy.html` and are
+included in the `/orange/` mirror refresh.
 The script does not deploy the relay or publish an app release.
 
 Once the upload succeeds, the script also starts the `brnbtt/brnbtt.com`

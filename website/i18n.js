@@ -137,6 +137,8 @@
         tagline: 'Peer-to-peer game streaming',
         setup: 'Friend setup',
         download: 'Download',
+        terms: 'Terms',
+        privacy: 'Privacy',
       },
       notFound: {
         title: 'Page not found — Orange',
@@ -283,6 +285,8 @@
         tagline: 'Transmissão de jogos ponto a ponto',
         setup: 'Configurar amigos',
         download: 'Baixar',
+        terms: 'Termos',
+        privacy: 'Privacidade',
       },
       notFound: {
         title: 'Página não encontrada — Orange',

@@ -90,7 +90,8 @@ try {
     Copy-Item -LiteralPath $scriptPath -Destination "$fixture\deploy\website.ps1"
     $deploy = "$fixture\deploy\website.ps1"
     $assets = @(
-        'website/index.html', 'website/styles.css', 'website/i18n.js', 'website/release.js', 'website/404.html', 'assets/logo.png',
+        'website/index.html', 'website/styles.css', 'website/i18n.js', 'website/release.js', 'website/404.html',
+        'website/terms.html', 'website/privacy.html', 'assets/logo.png',
         'website/fonts/orbitron-latin-700.woff2', 'website/fonts/ibm-plex-mono-latin-400.woff2',
         'website/fonts/orbitron-OFL.txt', 'website/fonts/ibm-plex-mono-OFL.txt',
         'website/screenshots/home.png', 'website/screenshots/pick.png', 'website/screenshots/streaming.png',
@@ -205,6 +206,8 @@ try {
         'i18n.js' = @('website/i18n.js', 'application/javascript; charset=utf-8')
         'release.js' = @('website/release.js', 'application/javascript; charset=utf-8')
         '404.html' = @('website/404.html', 'text/html; charset=utf-8')
+        'terms.html' = @('website/terms.html', 'text/html; charset=utf-8')
+        'privacy.html' = @('website/privacy.html', 'text/html; charset=utf-8')
         'logo.png' = @('assets/logo.png', 'image/png')
         'fonts/orbitron-latin-700.woff2' = @('website/fonts/orbitron-latin-700.woff2', 'font/woff2')
         'fonts/ibm-plex-mono-latin-400.woff2' = @('website/fonts/ibm-plex-mono-latin-400.woff2', 'font/woff2')
@@ -221,7 +224,7 @@ try {
         'screenshots/watch-loop.webp' = @('website/screenshots/watch-loop.webp', 'image/webp')
     }
     $uploads = @($firstCalls | Where-Object { ($_ | Select-Object -First 3) -join ' ' -eq 'storage blob upload' })
-    Assert ($uploads.Count -eq 19) 'Only the nineteen public assets may be uploaded'
+    Assert ($uploads.Count -eq 21) 'Only the twenty-one public assets may be uploaded'
     $names = @()
     foreach ($upload in $uploads) {
         $name = Option $upload '--name'
@@ -238,7 +241,7 @@ try {
         Assert ((Option $upload '--overwrite') -eq 'true') "Repeat deployment must overwrite $name"
         Assert ((Option $upload '--auth-mode') -eq 'key') 'Uploads must use key authentication'
     }
-    Assert (@($names | Select-Object -Unique).Count -eq 19) 'Each public asset must be uploaded once'
+    Assert (@($names | Select-Object -Unique).Count -eq 21) 'Each public asset must be uploaded once'
     Assert ($names[-1] -eq 'index.html') 'Index must be uploaded after its dependencies'
     foreach ($call in $firstCalls) {
         if ($call[1] -eq 'account') {
@@ -271,7 +274,7 @@ try {
     Reset-Azure
     & $deploy -SkipMirror | Out-Null
     Assert ($global:OrangeWebsiteTestState.ghCalls.Count -eq 0) '-SkipMirror must not refresh the brnbtt.com mirror'
-    Assert (@($global:OrangeWebsiteTestState.calls | Where-Object { ($_ | Select-Object -First 3) -join ' ' -eq 'storage blob upload' }).Count -eq 19) '-SkipMirror must still deploy every asset'
+    Assert (@($global:OrangeWebsiteTestState.calls | Where-Object { ($_ | Select-Object -First 3) -join ' ' -eq 'storage blob upload' }).Count -eq 21) '-SkipMirror must still deploy every asset'
 
     Reset-Azure
     $global:OrangeWebsiteTestState.ghFail = $true
@@ -279,7 +282,7 @@ try {
     try { & $deploy | Out-Null } catch { $caught = $_ }
     Assert ($null -ne $caught) 'A failed mirror refresh must fail the deployment visibly'
     Assert ("$caught" -like '*Website deployed*gh workflow run deploy.yml --repo brnbtt/brnbtt.com --ref main*') 'A failed mirror refresh must say the site is live and how to retry'
-    Assert (@($global:OrangeWebsiteTestState.calls | Where-Object { ($_ | Select-Object -First 3) -join ' ' -eq 'storage blob upload' }).Count -eq 19) 'A failed mirror refresh happens after the site is fully deployed'
+    Assert (@($global:OrangeWebsiteTestState.calls | Where-Object { ($_ | Select-Object -First 3) -join ' ' -eq 'storage blob upload' }).Count -eq 21) 'A failed mirror refresh happens after the site is fully deployed'
     Assert ([IO.File]::ReadAllText($indexPath) -ceq $sourceIndex) 'A failed mirror refresh must leave source HTML untouched'
     Assert (@(Get-ChildItem -LiteralPath "$fixture\temp" -Force).Count -eq 0) 'A failed mirror refresh must still clean up its staged index'
     Write-Host 'PASS: -SkipMirror skips the refresh, and a failed refresh start is reported after a full deployment'
