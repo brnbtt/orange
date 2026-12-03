@@ -461,6 +461,197 @@ impl Orange {
         })
     }
 
+    fn render_friend_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let copy = self.copy();
+        let incoming = self.friend_sync.snapshot.incoming.len();
+        let expanded = !self.friends_panel_collapsed;
+        let sync_status = if self.friend_sync.busy() {
+            Some(copy.home.saving)
+        } else if !self.friend_sync.synced {
+            Some(copy.home.syncing)
+        } else {
+            None
+        };
+        let tab = |id, title: &'static str, count: usize, active, accent_badge| {
+            div()
+                .id(id)
+                .tab_index(0)
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1p5()
+                .h(px(32.0))
+                .px_2p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if active { BORDER_HOVER } else { SURFACE }))
+                .bg(rgb(if active { SURFACE_HOVER } else { SURFACE }))
+                .text_color(rgb(if active { TEXT } else { MUTED }))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+                .focus(|style| {
+                    style
+                        .border_color(rgb(ORANGE))
+                        .bg(rgb(SURFACE_HOVER))
+                        .text_color(rgb(TEXT))
+                })
+                .child(div().text_xs().child(title))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_1p5()
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(rgb(if accent_badge { ORANGE_WASH } else { BG }))
+                        .text_color(rgb(if accent_badge { ORANGE } else { MUTED }))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(count.to_string()),
+                )
+        };
+
+        card()
+            .flex_shrink_0()
+            .p_1()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        tab(
+                            "friends-tab",
+                            copy.home.tab_friends,
+                            self.friends.len(),
+                            !self.requests_open,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.requests_open = false;
+                            this.close_friend_menu();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        tab(
+                            "requests-tab",
+                            copy.home.tab_requests,
+                            incoming,
+                            self.requests_open,
+                            incoming > 0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.requests_open = true;
+                            this.close_friend_menu();
+                            this.friend_sync.refresh();
+                            cx.notify();
+                        })),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).children(
+                        sync_status.map(|status| {
+                            label(status, MUTED).text_xs().text_right().text_ellipsis()
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("friends-tools-toggle")
+                            .tab_index(0)
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .h(px(32.0))
+                            .px_2p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(SURFACE))
+                            .text_color(rgb(if expanded { TEXT } else { MUTED }))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+                            .focus(|style| {
+                                style
+                                    .border_color(rgb(ORANGE))
+                                    .bg(rgb(SURFACE_HOVER))
+                                    .text_color(rgb(TEXT))
+                            })
+                            .child(div().text_xs().child(if expanded {
+                                copy.home.hide_codes
+                            } else {
+                                copy.home.show_codes
+                            }))
+                            .child(div().text_xs().child(if expanded { "▴" } else { "▾" }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_friends_panel_collapsed();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(expanded.then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .mx_2()
+                    .pt_2()
+                    .pb_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                ghost("paste-friend", copy.home.add_friend)
+                                    .tab_index(0)
+                                    .focus(|style| style.border_color(rgb(ORANGE)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let code = cx
+                                            .read_from_clipboard()
+                                            .and_then(|item| item.text())
+                                            .unwrap_or_default();
+                                        this.offer_friend_code(&code);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                quiet("copy-friend", copy.home.copy_my_code)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(30.0))
+                                    .px_3()
+                                    .tab_index(0)
+                                    .focus(|style| style.border_color(rgb(ORANGE)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match this.session.as_ref().map(|s| s.friend_code()) {
+                                            Some(Ok(code)) => {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(code),
+                                                );
+                                                this.show_notice(
+                                                    crate::NoticeKind::Ordinary,
+                                                    this.copy().home.friend_code_copied,
+                                                );
+                                            }
+                                            Some(Err(error)) => this.show_error(crate::i18n::fill(
+                                                this.copy().notice.copy_code_failed,
+                                                error,
+                                            )),
+                                            None => this
+                                                .show_error(this.copy().notice.sign_in_share_code),
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(label(copy.home.copy_their_code, MUTED).text_xs())
+            }))
+    }
+
     pub(super) fn render_home(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let copy = self.copy();
         let hosting = self.host.is_some();
@@ -491,111 +682,6 @@ impl Orange {
             .collect();
         let offer = self.render_friend_offer(cx);
 
-        let friend_tools = card()
-            .flex_shrink_0()
-            .py_2()
-            .gap_1p5()
-            .child(
-                div()
-                    .id("friends-tools-toggle")
-                    .tab_index(0)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .rounded_md()
-                    .px_1()
-                    .py_1()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(SURFACE_HOVER)))
-                    .focus(|style| style.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE_DIM)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_friends_panel_collapsed();
-                        cx.notify();
-                    }))
-                    .child(micro(copy.home.friends_heading, MUTED))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                label(
-                                    if self.friends_panel_collapsed {
-                                        copy.home.show
-                                    } else {
-                                        copy.home.hide
-                                    },
-                                    MUTED,
-                                )
-                                .text_xs(),
-                            )
-                            .child(
-                                label(
-                                    if self.friends_panel_collapsed {
-                                        "▾"
-                                    } else {
-                                        "▴"
-                                    },
-                                    MUTED,
-                                )
-                                .text_sm(),
-                            ),
-                    ),
-            )
-            .children((!self.friends_panel_collapsed).then(|| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        ghost("paste-friend", copy.home.add_friend)
-                            .tab_index(0)
-                            .focus(|style| style.border_color(rgb(ORANGE)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let code = cx
-                                    .read_from_clipboard()
-                                    .and_then(|item| item.text())
-                                    .unwrap_or_default();
-                                this.offer_friend_code(&code);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        quiet("copy-friend", copy.home.copy_my_code)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(30.0))
-                            .px_3()
-                            .tab_index(0)
-                            .focus(|style| style.border_color(rgb(ORANGE)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                match this.session.as_ref().map(|session| session.friend_code()) {
-                                    Some(Ok(code)) => {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            code,
-                                        ));
-                                        this.show_notice(
-                                            crate::NoticeKind::Ordinary,
-                                            this.copy().home.friend_code_copied,
-                                        );
-                                    }
-                                    Some(Err(error)) => this.show_error(crate::i18n::fill(
-                                        this.copy().notice.copy_code_failed,
-                                        error,
-                                    )),
-                                    None => this.show_error(this.copy().notice.sign_in_share_code),
-                                }
-                                cx.notify();
-                            })),
-                    )
-            }))
-            .children(
-                (!self.friends_panel_collapsed)
-                    .then(|| label(copy.home.copy_their_code, MUTED).text_xs()),
-            );
-
         div()
             .flex()
             .flex_col()
@@ -614,7 +700,7 @@ impl Orange {
                     .child(micro(defaults, MUTED)),
             )
             .child(if self.session.is_some() {
-                friend_tools
+                self.render_friend_controls(cx)
             } else {
                 setting_row(
                     copy.home.add_friends_without,
@@ -629,119 +715,6 @@ impl Orange {
                         .into_any_element(),
                 )
             })
-            .children(self.session.is_some().then(|| {
-                let incoming = self.friend_sync.snapshot.incoming.len();
-                let friends = self.friends.len();
-                let tab = |id: &'static str,
-                           title: &'static str,
-                           count: usize,
-                           active: bool,
-                           accent_badge: bool| {
-                    div()
-                        .id(id)
-                        .tab_index(0)
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .h(px(28.0))
-                        .px_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(if active { BORDER_HOVER } else { BORDER }))
-                        .bg(rgb(if active { SURFACE } else { BG }))
-                        .text_color(rgb(if active { TEXT } else { MUTED }))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgb(TEXT)))
-                        .focus(|style| {
-                            style
-                                .border_color(rgb(ORANGE_DIM))
-                                .text_color(rgb(TEXT))
-                                .bg(rgb(SURFACE_HOVER))
-                        })
-                        .child(label(title, if active { TEXT } else { MUTED }).text_xs())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .px_1p5()
-                                .h(px(16.0))
-                                .rounded_full()
-                                .bg(rgb(if accent_badge {
-                                    ORANGE_WASH
-                                } else {
-                                    SURFACE_HOVER
-                                }))
-                                .text_color(rgb(if accent_badge { ORANGE } else { MUTED }))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(count.to_string()),
-                        )
-                };
-
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .p_0p5()
-                            .rounded_md()
-                            .bg(rgb(BG))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .child(
-                                tab(
-                                    "friends-tab",
-                                    copy.home.tab_friends,
-                                    friends,
-                                    !self.requests_open,
-                                    false,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.requests_open = false;
-                                        this.close_friend_menu();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                tab(
-                                    "requests-tab",
-                                    copy.home.tab_requests,
-                                    incoming,
-                                    self.requests_open,
-                                    incoming > 0,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.requests_open = true;
-                                        this.close_friend_menu();
-                                        this.friend_sync.refresh();
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        label(
-                            if self.friend_sync.busy() {
-                                copy.home.saving
-                            } else if !self.friend_sync.synced {
-                                copy.home.syncing
-                            } else {
-                                ""
-                            },
-                            MUTED,
-                        )
-                        .text_xs(),
-                    )
-            }))
             .children(self.friend_sync.error.clone().map(|error| {
                 card()
                     .flex_shrink_0()

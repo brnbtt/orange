@@ -81,7 +81,9 @@ try:
     key(0x12)
     assert u.SetForegroundWindow(hwnd)
     time.sleep(1)
-    click(hwnd, 230, 113)
+    code_toggle = (410, 110)
+    first_friend_menu = (434, 197)
+    click(hwnd, *code_toggle)
     assert preferences()["friends_panel_collapsed"] is True
     # GPUI already emits clicks for Space/Enter. An extra key handler toggled
     # twice, leaving the panel unchanged; Rust state-only tests missed it.
@@ -90,14 +92,14 @@ try:
     key(0x0D)
     assert preferences()["friends_panel_collapsed"] is True, "Enter toggled twice or did nothing"
     print("PASS: mouse, Space and Enter toggle and persist the panel exactly once")
-    click(hwnd, 434, 250)
+    click(hwnd, *first_friend_menu)
     key(0x0D)
     account = preferences()["friend_accounts"]["100000000000000001"]
     assert account["muted_stream_alert_friend_ids"] == ["demo-fragbyte"]
-    click(hwnd, 434, 250)
+    click(hwnd, *first_friend_menu)
     key(0x09); time.sleep(.2)
     key(0x1B); time.sleep(.2)
-    click(hwnd, 434, 250)
+    click(hwnd, *first_friend_menu)
     key(0x20)
     account = preferences()["friend_accounts"]["100000000000000001"]
     assert account["muted_stream_alert_friend_ids"] == []

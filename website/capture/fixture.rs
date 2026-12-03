@@ -159,6 +159,7 @@ fn state() -> Orange {
         animate: false,
         updates: update::UpdateController::new(),
         troubleshoot: troubleshoot::TroubleshootState::default(),
+        locale: i18n::Locale::En,
     }
 }
 
