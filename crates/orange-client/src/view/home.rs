@@ -114,6 +114,15 @@ impl Orange {
             .is_some_and(|code| self.watches.iter().any(|watch| &watch.code == code));
         let friend_id = friend.id.clone();
         let friend_for_menu = friend.clone();
+        let menu_open = self
+            .friend_menu
+            .as_ref()
+            .is_some_and(|menu| menu.friend_id == friend.id);
+        let (menu_border, menu_hover_border, menu_focus_border) = if menu_open {
+            (ORANGE, ORANGE, ORANGE)
+        } else {
+            (BORDER, BORDER_HOVER, MUTED)
+        };
         div()
             .id(SharedString::from(format!("friend-row-{}", friend.id)))
             .flex()
@@ -228,22 +237,27 @@ impl Orange {
                             .h(px(26.0))
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(menu_border))
                             .text_color(rgb(MUTED))
                             .text_sm()
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|style| {
+                            .when(menu_open, |button| {
+                                button.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT))
+                            })
+                            .hover(move |style| {
                                 style
                                     .bg(rgb(SURFACE_HOVER))
-                                    .border_color(rgb(BORDER_HOVER))
+                                    .border_color(rgb(menu_hover_border))
                                     .text_color(rgb(TEXT))
                             })
-                            .focus(|style| {
+                            // Closing the menu restores focus for keyboard navigation.
+                            // Keep that outline visible without the open-menu accent.
+                            .focus(move |style| {
                                 style
-                                    .border_color(rgb(ORANGE))
+                                    .border_color(rgb(menu_focus_border))
                                     .text_color(rgb(TEXT))
                                     .bg(rgb(SURFACE_HOVER))
                             })
@@ -472,55 +486,58 @@ impl Orange {
         } else {
             None
         };
-        let tab = |id, title: &'static str, count: usize, active, accent_badge| {
+        let tab = |id, title: &'static str, count: usize, active, accent_count| {
             div()
                 .id(id)
                 .tab_index(0)
+                .relative()
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap_1p5()
-                .h(px(32.0))
-                .px_2p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(if active { BORDER_HOVER } else { SURFACE }))
-                .bg(rgb(if active { SURFACE_HOVER } else { SURFACE }))
+                .gap_2()
+                .h(px(40.0))
+                .px_3()
                 .text_color(rgb(if active { TEXT } else { MUTED }))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
-                .focus(|style| {
-                    style
-                        .border_color(rgb(ORANGE))
-                        .bg(rgb(SURFACE_HOVER))
-                        .text_color(rgb(TEXT))
-                })
-                .child(div().text_xs().child(title))
+                .hover(|style| style.text_color(rgb(TEXT)))
+                .focus(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .px_1p5()
-                        .h(px(16.0))
-                        .rounded_full()
-                        .bg(rgb(if accent_badge { ORANGE_WASH } else { BG }))
-                        .text_color(rgb(if accent_badge { ORANGE } else { MUTED }))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_sm()
+                        .when(active, |title| title.font_weight(FontWeight::SEMIBOLD))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(11.0))
+                        .text_color(rgb(if accent_count { ORANGE } else { MUTED }))
                         .child(count.to_string()),
                 )
+                .children(active.then(|| {
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_3()
+                        .right_3()
+                        .h(px(2.0))
+                        .rounded_full()
+                        .bg(rgb(ORANGE))
+                }))
         };
 
-        card()
+        div()
+            .flex()
+            .flex_col()
             .flex_shrink_0()
-            .p_1()
-            .gap_1()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .h(px(41.0))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
                     .child(
                         tab(
                             "friends-tab",
@@ -566,17 +583,10 @@ impl Orange {
                             .h(px(32.0))
                             .px_2p5()
                             .rounded_md()
-                            .border_1()
-                            .border_color(rgb(SURFACE))
                             .text_color(rgb(if expanded { TEXT } else { MUTED }))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
-                            .focus(|style| {
-                                style
-                                    .border_color(rgb(ORANGE))
-                                    .bg(rgb(SURFACE_HOVER))
-                                    .text_color(rgb(TEXT))
-                            })
+                            .hover(|style| style.text_color(rgb(TEXT)))
+                            .focus(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
                             .child(div().text_xs().child(if expanded {
                                 copy.home.hide_codes
                             } else {
@@ -590,15 +600,9 @@ impl Orange {
                     ),
             )
             .children(expanded.then(|| {
-                div()
-                    .flex()
-                    .flex_col()
+                card()
                     .gap_1p5()
-                    .mx_2()
-                    .pt_2()
-                    .pb_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .p_2()
                     .child(
                         div()
                             .flex()
