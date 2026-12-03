@@ -292,6 +292,75 @@ mod tests {
     }
 
     #[test]
+    fn a_portrait_arriving_after_first_video_does_not_replace_the_handoff_initial() {
+        // The native surface has already handed off an initial, not this
+        // portrait. Late roster data must not appear over the first frames,
+        // even if the reveal art is subsequently rebuilt after a resize.
+        gst::init().unwrap();
+        for before_art in [true, false] {
+            let (mut state, connection) = connected_state();
+            state.host = Some("Maya".into());
+            state.joining_progress = 0.6;
+            connection.begin();
+            connection.advance(ConnectionEvent::FirstVideoFrame);
+            if !before_art {
+                render(&mut state).unwrap();
+            }
+            assert!(state.set_watch_roster(Some(orange_signal::WatchRoster {
+                others: vec![],
+                can_share_profile: false,
+                sharing_profile: false,
+                host_portrait: Some("/".repeat(3072).into()),
+            })));
+            assert!(state.host_portrait.is_some());
+            assert!(state.joining_portrait.is_none());
+            render(&mut state).unwrap();
+
+            let assert_initial_art = |state: &OverlayState| {
+                let art = state.reveal.art.as_ref().unwrap();
+                let (x, y, w, h) = art.bounds;
+                let geometry = Geometry::new(state.client.0, state.client.1, state.dpi);
+                let paint = |scene: &Scene| {
+                    let mut pixmap = Pixmap::new(w as u32, h as u32).unwrap();
+                    surface::paint_content(&mut Canvas::new(&mut pixmap, (x, y)), &geometry, scene);
+                    pixmap
+                };
+                let media = ConnectionStage::StartingMedia;
+                let mut from = Scene::settled(media, media);
+                from.host = state.host.clone();
+                from.progress = state.joining_progress;
+                let mut to = Scene::settled(ConnectionStage::Connected, ConnectionStage::Connected);
+                to.host = state.host.clone();
+                assert_eq!(art.from, paint(&from));
+                assert_eq!(art.to, paint(&to));
+            };
+            assert_initial_art(&state);
+            state.client = (1024, 720);
+            render(&mut state).unwrap();
+            assert_initial_art(&state);
+
+            while !state.reveal.finished {
+                state.reveal.last = Some(Instant::now() - motion::REVEAL);
+                render(&mut state).unwrap();
+            }
+            assert!(state.reveal.art.is_none());
+            state.set_watch_roster(None);
+            state.set_watch_roster(Some(orange_signal::WatchRoster {
+                others: vec![],
+                can_share_profile: false,
+                sharing_profile: false,
+                host_portrait: Some("/".repeat(3072).into()),
+            }));
+            assert_eq!(
+                render(&mut state).unwrap().n_rectangles(),
+                render_controls(&mut state).unwrap().n_rectangles()
+            );
+            assert!(state.reveal.finished);
+            assert!(state.reveal.art.is_none());
+        }
+    }
+
+    #[test]
     fn video_without_a_joining_surface_or_with_motion_off_cuts_straight_in() {
         gst::init().unwrap();
         let (mut state, connection) = connected_state();

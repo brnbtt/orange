@@ -665,6 +665,23 @@ pub(crate) async fn handle_peer(
     auth: auth::Auth,
     usage: Option<Arc<Meter>>,
 ) -> Result<()> {
+    handle_peer_with_avatar_fetch(socket, rooms, auth, usage, avatar::fetch).await
+}
+
+// The fetch boundary is injectable so the socket lifecycle can be exercised
+// deterministically without making Discord requests. The peer loop still
+// validates each URL before calling the fetcher.
+async fn handle_peer_with_avatar_fetch<F, Fut>(
+    socket: WebSocket,
+    rooms: Rooms,
+    auth: auth::Auth,
+    usage: Option<Arc<Meter>>,
+    fetch_avatar: F,
+) -> Result<()>
+where
+    F: Fn(reqwest::Url) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Option<String>> + Send,
+{
     let (mut sink, mut source) = socket.split();
     let (messages, mut rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAPACITY);
     let (disconnect, mut disconnect_rx) = tokio::sync::watch::channel(false);
@@ -804,7 +821,7 @@ pub(crate) async fn handle_peer(
                     };
                     joined = Some((code.clone(), Role::Host));
                     if let Some(url) = portrait_url {
-                        avatar_fetch = Some(Box::pin(avatar::fetch(url)));
+                        avatar_fetch = Some(Box::pin(fetch_avatar(url)));
                     }
                     tx.try_send(Message::Text(
                         Signal::Hosting {
@@ -903,7 +920,7 @@ pub(crate) async fn handle_peer(
                     if !enabled {
                         avatar_fetch = None;
                     } else if let Some(url) = url {
-                        avatar_fetch = Some(Box::pin(avatar::fetch(url)));
+                        avatar_fetch = Some(Box::pin(fetch_avatar(url)));
                     }
                 }
                 // Roster snapshots originate here and never enter peer routing.

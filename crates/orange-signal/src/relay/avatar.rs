@@ -40,11 +40,22 @@ pub(super) fn discord_url(identity: &Identity) -> Option<Url> {
 }
 
 pub(super) async fn fetch(url: Url) -> Option<String> {
+    fetch_with_download(url, |url| async move {
+        let client = CLIENT.get_or_init(|| client(true)).as_ref()?;
+        download(client, url).await
+    })
+    .await
+}
+
+pub(super) async fn fetch_with_download<F, Fut>(url: Url, download: F) -> Option<String>
+where
+    F: FnOnce(Url) -> Fut,
+    Fut: std::future::Future<Output = Option<Vec<u8>>>,
+{
     let _pending = PENDING.try_acquire().ok()?;
     let (permit, bytes) = tokio::time::timeout(TIMEOUT, async {
         let permit = DOWNLOADS.acquire().await.ok()?;
-        let client = CLIENT.get_or_init(|| client(true)).as_ref()?;
-        let bytes = download(client, url).await?;
+        let bytes = download(url).await?;
         Some((permit, bytes))
     })
     .await

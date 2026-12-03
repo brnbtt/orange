@@ -288,7 +288,9 @@ host client            relay                       viewer client
   bounded download and normalization, then includes fixed-size RGBA pixels in
   opted-in roster snapshots. Fetching does not delay stream negotiation; old
   relays and unavailable or invalid portraits retain the host initial. The
-  native surface and first-video dissolve use the same last-painted portrait.
+  first-video dissolve uses the portrait last painted on the native surface,
+  or the initial if none was painted. A later portrait does not change that
+  handoff or appear over the video once the dissolve has finished.
 - Accepted relationships authorize discovery even for already-running rooms.
   Pending and closed rows override `visible_to`, including removal tombstones.
   Only pairs with no canonical row use the old room visibility list. Friend

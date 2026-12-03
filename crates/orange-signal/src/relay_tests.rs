@@ -8,6 +8,238 @@ use serde_json::Value;
 use std::time::Duration;
 
 #[tokio::test]
+async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() {
+    use axum::{extract::ws::WebSocketUpgrade, routing::get, Router};
+    use image::ImageEncoder;
+    use tokio::sync::oneshot;
+
+    // Both authenticated accounts have valid but different Discord URLs. The
+    // downloader is replaced with controlled PNG responses, after URL checking;
+    // the fetch concurrency/timeout, PNG normalizer, peer loop and WebSocket
+    // routing run. The separate download tests cover HTTP body limits.
+    let host_url =
+        "https://cdn.discordapp.com/avatars/100/0123456789abcdef0123456789abcdef.png?size=64";
+    let viewer_url =
+        "https://cdn.discordapp.com/avatars/200/fedcba9876543210fedcba9876543210.png?size=64";
+    let auth = auth::Auth::new(None);
+    for (token, id, name, url) in [
+        ("host-token", "100", "Host", host_url),
+        ("viewer-token", "200", "Viewer", viewer_url),
+    ] {
+        auth.insert_session_for_test(
+            token,
+            Identity {
+                id: id.into(),
+                name: name.into(),
+                avatar_url: Some(url.into()),
+            },
+        )
+        .await;
+    }
+    let rooms = Rooms::default();
+    let rooms_for_test = rooms.clone();
+    let (requests, mut fetches) =
+        mpsc::unbounded_channel::<(reqwest::Url, oneshot::Sender<Vec<u8>>)>();
+    let app = Router::new().route(
+        "/ws",
+        get(move |ws: WebSocketUpgrade| {
+            let (rooms, auth, requests) = (rooms.clone(), auth.clone(), requests.clone());
+            async move {
+                ws.max_message_size(64 * 1024)
+                    .on_upgrade(move |socket| async move {
+                        let fetch = move |url| {
+                            let requests = requests.clone();
+                            avatar::fetch_with_download(url, move |url| async move {
+                                let (send, receive) = oneshot::channel();
+                                requests.send((url, send)).ok()?;
+                                receive.await.ok()
+                            })
+                        };
+                        // Closing a test client can reset the socket during the
+                        // relay writer shutdown; production treats it as a disconnect.
+                        let _ =
+                            handle_peer_with_avatar_fetch(socket, rooms, auth, None, fetch).await;
+                    })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    async fn authenticate(client: &mut crate::SignalClient, token: &str) {
+        client
+            .outgoing
+            .send(Signal::Authenticate {
+                session: token.into(),
+            })
+            .unwrap();
+        assert!(matches!(
+            receive_client_signal(client).await,
+            Signal::Authenticated { .. }
+        ));
+    }
+    async fn join(url: &str, code: &str, token: Option<&str>, roster: bool) -> crate::SignalClient {
+        let mut client = crate::connect(url).await.unwrap();
+        if let Some(token) = token {
+            authenticate(&mut client, token).await;
+        }
+        client
+            .outgoing
+            .send(Signal::Join {
+                code: code.into(),
+                watch_roster: roster,
+            })
+            .unwrap();
+        let Signal::StreamInfo {
+            host_id, host_name, ..
+        } = receive_client_signal(&mut client).await
+        else {
+            panic!("expected stream info");
+        };
+        assert_eq!(host_id.as_deref(), Some("100"));
+        assert_eq!(host_name.as_deref(), Some("Host"));
+        client
+    }
+    async fn roster(client: &mut crate::SignalClient) -> WatchRoster {
+        let Signal::WatchRoster { roster } = receive_client_signal(client).await else {
+            panic!("expected roster");
+        };
+        roster
+    }
+    fn png(pixel: [u8; 4]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &pixel.repeat(64 * 64),
+                64,
+                64,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        bytes
+    }
+    fn pixels_match(encoded: &str, pixel: [u8; 4]) -> bool {
+        crate::decode_watch_avatar(encoded)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|actual| *actual == pixel)
+    }
+
+    let mut host = crate::connect(&url).await.unwrap();
+    authenticate(&mut host, "host-token").await;
+    host.outgoing
+        .send(Signal::Host { visible_to: vec![] })
+        .unwrap();
+    let Signal::Hosting { code, .. } = receive_client_signal(&mut host).await else {
+        panic!("expected room");
+    };
+    let (requested_host, complete_host) =
+        tokio::time::timeout(Duration::from_secs(2), fetches.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(requested_host.as_str(), host_url);
+
+    let mut viewer = join(&url, &code, Some("viewer-token"), true).await;
+    assert!(roster(&mut viewer).await.host_portrait.is_none());
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerJoined { .. }
+    ));
+    let mut legacy = join(&url, &code, None, false).await;
+    let Signal::ViewerJoined {
+        peer: legacy_peer, ..
+    } = receive_client_signal(&mut host).await
+    else {
+        panic!("expected legacy viewer");
+    };
+    assert!(rooms_for_test.lock().await[&code].viewers[&legacy_peer]
+        .roster
+        .is_none());
+    assert_eq!(roster(&mut viewer).await.others.len(), 1);
+    let mut observer = join(&url, &code, None, true).await;
+    assert_eq!(roster(&mut observer).await.others.len(), 2);
+    assert_eq!(roster(&mut viewer).await.others.len(), 2);
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerJoined { .. }
+    ));
+
+    viewer
+        .outgoing
+        .send(Signal::ShareViewerProfile { enabled: true })
+        .unwrap();
+    assert!(roster(&mut viewer).await.sharing_profile);
+    let before = roster(&mut observer).await;
+    let profile = before
+        .others
+        .iter()
+        .flatten()
+        .find(|profile| profile.name == "Viewer")
+        .unwrap();
+    assert!(profile.avatar.is_none());
+    let (requested_viewer, complete_viewer) =
+        tokio::time::timeout(Duration::from_secs(2), fetches.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(requested_viewer.as_str(), viewer_url);
+    let host_pixel = [201, 30, 17, 255];
+    let viewer_pixel = [12, 208, 77, 255];
+    complete_viewer.send(png(viewer_pixel)).unwrap();
+    let observed = roster(&mut observer).await;
+    let profile = observed
+        .others
+        .iter()
+        .flatten()
+        .find(|profile| profile.name == "Viewer")
+        .unwrap();
+    assert!(pixels_match(
+        profile.avatar.as_deref().unwrap(),
+        viewer_pixel
+    ));
+    assert!(observed.host_portrait.is_none());
+
+    complete_host.send(png(host_pixel)).unwrap();
+    for received in [roster(&mut viewer).await, roster(&mut observer).await] {
+        let portrait = received.host_portrait.as_deref().unwrap();
+        assert!(pixels_match(portrait, host_pixel));
+        assert!(!pixels_match(portrait, viewer_pixel));
+    }
+    // A non-roster viewer is not sent the portrait update. The SDP marker also
+    // confirms its socket is still alive after the host fetch completed.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), legacy.incoming.recv())
+            .await
+            .is_err()
+    );
+    host.outgoing
+        .send(Signal::Sdp {
+            peer: legacy_peer,
+            kind: "offer".into(),
+            sdp: "marker".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(receive_client_signal(&mut legacy).await, Signal::Sdp { sdp, .. } if sdp == "marker")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), legacy.incoming.recv())
+            .await
+            .is_err()
+    );
+    assert!(fetches.try_recv().is_err());
+    observer.close().await;
+    legacy.close().await;
+    viewer.close().await;
+    host.close().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn watching_receives_the_host_portrait_not_the_viewers_profile() {
     // StreamInfo identifies the authenticated host; a later normalized host
     // portrait must reach that same room without waiting for media negotiation.
