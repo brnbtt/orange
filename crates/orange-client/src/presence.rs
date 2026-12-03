@@ -22,7 +22,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const USER_AGENT: &str = concat!("orange/", env!("CARGO_PKG_VERSION"));
 
 /// Mirrors the relay's presence encoding without a dependency on the signal crate.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub(crate) enum Presence {
     Offline,
@@ -265,7 +265,7 @@ fn spawn_job<T: Send + 'static>(
 }
 
 /// Why a poll failed, when the difference changes what the user should do.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub(crate) enum PresenceError {
     /// The relay answered, and does not know this session.
     ///
