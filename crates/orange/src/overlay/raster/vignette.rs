@@ -1,156 +1,203 @@
+//! The edge vignette behind the controls.
+//!
+//! A soft, neutral darkening that falls off from every edge of the picture,
+//! deepest along the top and bottom where the controls sit, so their ink
+//! stays legible over bright video without tinting the picture. It replaced
+//! orange-tinted corner scrims that read as stains rather than shade.
+//!
+//! Four bands - top, bottom, left, right - each a tiny gradient texture the
+//! sink stretches along its edge. Where they overlap in the corners the shade
+//! compounds, as a lens vignette does. Nothing here grows with the stream's
+//! resolution: four 2x64 textures total 2 KiB.
+
 use super::{gst_video, Panel, Pixmap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
-pub(crate) enum VignetteTint {
-    /// Warm, compact corner shading.
+pub(crate) enum Vignette {
+    /// Soft neutral shade from every edge, deepest top and bottom.
     #[default]
-    Ember,
-    /// Softer violet shading with a wider horizontal feather.
-    Plum,
-    /// Cool blue-gray shading that tapers along the sides.
-    Slate,
+    Soft,
+    /// The same shape, darker, for very bright content.
+    Deep,
+    /// No edge shade; the controls rely on their own backdrops.
+    Off,
 }
 
-impl VignetteTint {
-    fn scrim(self) -> ([u8; 3], f32, (f32, f32)) {
-        // RGB, core opacity, and horizontal/vertical feather in logical pixels.
+/// Peak opacity at each edge.
+struct Strength {
+    top: f32,
+    bottom: f32,
+    side: f32,
+}
+
+impl Vignette {
+    fn strength(self) -> Option<Strength> {
         match self {
-            Self::Ember => ([72, 43, 35], 0.88, (48.0, 44.0)),
-            Self::Plum => ([72, 39, 101], 0.87, (94.0, 62.0)),
-            Self::Slate => ([41, 72, 99], 0.85, (39.0, 87.0)),
+            Self::Soft => Some(Strength {
+                top: 0.50,
+                bottom: 0.58,
+                side: 0.20,
+            }),
+            Self::Deep => Some(Strength {
+                top: 0.66,
+                bottom: 0.74,
+                side: 0.30,
+            }),
+            Self::Off => None,
         }
     }
-
-    pub(super) fn surface(self) -> (f32, f32, f32) {
-        match self {
-            Self::Ember => (0.25, 0.12, 0.10),
-            Self::Plum => (0.20, 0.11, 0.29),
-            Self::Slate => (0.11, 0.20, 0.29),
-        }
-    }
 }
 
-pub(super) enum Corner {
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-}
-
-// A smooth gradient needs far fewer samples than the foreground glyphs. The
-// sink scales these four small textures in display space, even for 4K video.
-const SAMPLES: u32 = 48;
+/// How far each band reaches into the picture, in logical pixels. Bottom is
+/// deepest: it carries two rows of controls' worth of reach.
+const TOP: f32 = 150.0;
+const BOTTOM: f32 = 170.0;
+const SIDE: f32 = 120.0;
+/// No band covers more than this share of the picture, so small windows keep
+/// a clear centre.
+const MAX_SHARE: f32 = 0.34;
+/// Near-black, a touch warm so it sits with the client's palette without
+/// reading as a colour.
+const INK: [u8; 3] = [8, 7, 6];
+const SAMPLES: u32 = 64;
 
 #[derive(Clone, Copy, PartialEq)]
 struct ScrimKey {
-    tint: VignetteTint,
+    vignette: Vignette,
     fade: u8,
     frame: (f32, f32),
-    extent: (f32, f32),
-    core: (f32, f32),
+    scale: f32,
 }
 
 #[derive(Default)]
 pub(in crate::overlay) struct ScrimCache {
-    // One rectangle per corner, not one per fade step or window size. Keep
-    // their identity when only the live dot changes so D3D11 can reuse the
-    // textures. Four 48x48 RGBA sources total 36 KiB.
-    entries: [Option<(ScrimKey, gst_video::VideoOverlayRectangle)>; 4],
+    // Keep the rectangles' identity between frames when nothing about them
+    // changed, so D3D11 reuses the textures instead of uploading new ones.
+    entry: Option<(ScrimKey, Vec<gst_video::VideoOverlayRectangle>)>,
+}
+
+#[derive(Clone, Copy)]
+enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Opacity along a band, 1 at the edge and exactly 0 at its inner end so no
+/// seam shows where the texture stops.
+fn falloff(index: u32) -> f32 {
+    let t = index as f32 / (SAMPLES - 1) as f32;
+    let open = 1.0 - t;
+    // A long soft tail rather than a linear ramp: the shade reads as light
+    // falling off, not as a band with an edge.
+    open * open * (3.0 - 2.0 * open) * open.sqrt()
+}
+
+fn band(edge: Edge, peak: f32) -> Option<Pixmap> {
+    let (w, h) = match edge {
+        Edge::Top | Edge::Bottom => (2, SAMPLES),
+        Edge::Left | Edge::Right => (SAMPLES, 2),
+    };
+    let mut pixmap = Pixmap::new(w, h)?;
+    for (index, pixel) in pixmap
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let (x, y) = (index as u32 % w, index as u32 / w);
+        let along = match edge {
+            Edge::Top => y,
+            Edge::Bottom => SAMPLES - 1 - y,
+            Edge::Left => x,
+            Edge::Right => SAMPLES - 1 - x,
+        };
+        let alpha = (peak * falloff(along) * 255.0).round() as u8;
+        let [r, g, b] =
+            INK.map(|channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8);
+        *pixel = [r, g, b, alpha];
+    }
+    Some(pixmap)
 }
 
 impl ScrimCache {
-    pub(super) fn rectangle(
+    /// The vignette's rectangles at `fade` (0..=64 of the controls' opacity).
+    pub(super) fn rectangles(
         &mut self,
-        corner: Corner,
-        panels: &[Panel],
         frame: (f32, f32),
         scale: f32,
-        tint: VignetteTint,
+        vignette: Vignette,
         fade: u8,
-    ) -> Option<gst_video::VideoOverlayRectangle> {
-        let (right, bottom) = match corner {
-            Corner::TopLeft => (false, false),
-            Corner::TopRight => (true, false),
-            Corner::BottomLeft => (false, true),
-            Corner::BottomRight => (true, true),
+    ) -> Vec<gst_video::VideoOverlayRectangle> {
+        let Some(strength) = vignette.strength().filter(|_| fade > 0) else {
+            self.entry = None;
+            return Vec::new();
         };
-        let slot = &mut self.entries[corner as usize];
-        if fade == 0 || panels.is_empty() {
-            *slot = None;
-            return None;
-        }
-
-        let (fw, fh) = frame;
-        let bounds = panels.iter().fold((0.0_f32, 0.0_f32), |(w, h), panel| {
-            let x = if right {
-                fw - panel.x
-            } else {
-                panel.x + panel.render_w
-            };
-            let y = if bottom {
-                fh - panel.y
-            } else {
-                panel.y + panel.render_h
-            };
-            (w.max(x), h.max(y))
-        });
-        let (rgb, opacity, feather) = tint.scrim();
-        // Start feathering near the far edge of the controls. This keeps the
-        // backing strong under the ink, but the clear center is untouched.
         let key = ScrimKey {
-            tint,
+            vignette,
             fade,
             frame,
-            extent: (bounds.0 + feather.0 * scale, bounds.1 + feather.1 * scale),
-            core: (
-                (bounds.0 - 10.0 * scale).max(0.0),
-                (bounds.1 - 10.0 * scale).max(0.0),
-            ),
+            scale,
         };
-        if let Some((cached, rectangle)) = slot {
+        if let Some((cached, rectangles)) = &self.entry {
             if *cached == key {
-                return Some(rectangle.clone());
+                return rectangles.clone();
             }
         }
-
-        let (w, h) = (key.extent.0.min(fw), key.extent.1.min(fh));
-        let horizontal = falloff(w, key.core.0, key.extent.0, right);
-        let vertical = falloff(h, key.core.1, key.extent.1, bottom);
-        let mut pixmap = Pixmap::new(SAMPLES, SAMPLES)?;
-        let peak = opacity * f32::from(fade) / 64.0 * 255.0;
-        let (rows, _) = pixmap
-            .data_mut()
-            .as_chunks_mut::<{ SAMPLES as usize * 4 }>();
-        for (row, y) in rows.iter_mut().zip(vertical) {
-            for (pixel, x) in row.as_chunks_mut::<4>().0.iter_mut().zip(horizontal) {
-                let alpha = (peak * x * y).round() as u8;
-                let [r, g, b] =
-                    rgb.map(|channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8);
-                *pixel = [r, g, b, alpha];
-            }
-        }
-        let rectangle = Panel {
-            pixmap,
-            x: if right { fw - w } else { 0.0 },
-            y: if bottom { fh - h } else { 0.0 },
-            render_w: w,
-            render_h: h,
-        }
-        .into_rectangle()?;
-        *slot = Some((key, rectangle.clone()));
-        Some(rectangle)
+        let (fw, fh) = frame;
+        let level = f32::from(fade) / 64.0;
+        let top = (TOP * scale).min(fh * MAX_SHARE);
+        let bottom = (BOTTOM * scale).min(fh * MAX_SHARE);
+        let side = (SIDE * scale).min(fw * MAX_SHARE);
+        let bands = [
+            (Edge::Top, strength.top, (0.0, 0.0, fw, top)),
+            (
+                Edge::Bottom,
+                strength.bottom,
+                (0.0, fh - bottom, fw, bottom),
+            ),
+            (Edge::Left, strength.side, (0.0, 0.0, side, fh)),
+            (Edge::Right, strength.side, (fw - side, 0.0, side, fh)),
+        ];
+        let rectangles: Vec<_> = bands
+            .into_iter()
+            .filter_map(|(edge, peak, (x, y, w, h))| {
+                Panel {
+                    pixmap: band(edge, peak * level)?,
+                    x,
+                    y,
+                    render_w: w,
+                    render_h: h,
+                }
+                .into_rectangle()
+            })
+            .collect();
+        self.entry = Some((key, rectangles.clone()));
+        rectangles
     }
 }
 
-fn falloff(span: f32, core: f32, extent: f32, mirror: bool) -> [f32; SAMPLES as usize] {
-    std::array::from_fn(|index| {
-        let index = if mirror {
-            SAMPLES as usize - 1 - index
-        } else {
-            index
-        };
-        let position = span * index as f32 / (SAMPLES - 1) as f32;
-        let t = ((position - core) / (extent - core)).clamp(0.0, 1.0);
-        1.0 - t * t * (3.0 - 2.0 * t)
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bands_fade_to_nothing_and_carry_no_colour() {
+        // An orange tint in the corners read as a stain; the shade must be
+        // neutral, and its inner edge must reach zero or it shows as a seam.
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            let pixmap = band(edge, 0.7).unwrap();
+            let pixels = pixmap.data().as_chunks::<4>().0;
+            let strongest = pixels.iter().map(|pixel| pixel[3]).max().unwrap();
+            assert!(strongest > 150);
+            assert!(pixels.iter().any(|pixel| pixel[3] == 0));
+            for pixel in pixels {
+                assert!(pixel[0] <= 8 && pixel[1] <= 8 && pixel[2] <= 8, "{pixel:?}");
+            }
+        }
+        assert_eq!(falloff(SAMPLES - 1), 0.0);
+        assert_eq!(falloff(0), 1.0);
+    }
 }

@@ -129,10 +129,6 @@ impl PlaybackProfile {
         matches!(self, Self::LiveMonitor)
     }
 
-    pub(crate) fn persistent_live_status(self) -> bool {
-        matches!(self, Self::LiveMonitor)
-    }
-
     pub(crate) fn always_on_top(self) -> bool {
         matches!(self, Self::LiveMonitor)
     }

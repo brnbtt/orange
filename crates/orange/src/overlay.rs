@@ -33,21 +33,30 @@ mod gst;
 mod raster;
 
 pub(crate) use gst::{attach, is_local_redraw, watch_presents, OverlayRefresh};
-pub(crate) use raster::VignetteTint;
+pub(crate) use raster::Vignette;
 
 #[cfg(test)]
 thread_local! {
     static LABEL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Keep the same idle delay before the controls start to leave.
-const HIDE_AFTER: Duration = Duration::from_millis(800);
+/// How long the controls stay after the pointer stops. Long enough to read
+/// them and reach for one without chasing a fade; the persistent status
+/// cluster keeps the essentials on screen after they go.
+const HIDE_AFTER: Duration = Duration::from_millis(3_500);
 const ROSTER_HIDE_AFTER: Duration = Duration::from_secs(6);
-const FADE_IN: Duration = Duration::from_millis(450);
-const FADE_OUT: Duration = Duration::from_millis(750);
-/// One breath of the live dot. The client's status dot uses the same period, so
-/// a host with both windows open sees one rhythm rather than two.
-const BREATH: Duration = Duration::from_millis(1_600);
+const FADE_IN: Duration = crate::motion::ENTER;
+const FADE_OUT: Duration = crate::motion::EXIT;
+/// How long a hover-opened co-viewer list survives the pointer leaving it,
+/// so crossing the gap from the chip into the list does not close it.
+const ROSTER_GRACE: Duration = Duration::from_millis(350);
+/// The persistent status cluster's opacity while the controls are hidden,
+/// with the window focused and unfocused. Never zero: the stream being live
+/// and who is watching are worth keeping on screen.
+const STATUS_IDLE: f32 = 0.45;
+const STATUS_IDLE_UNFOCUSED: f32 = 0.36;
+/// One breath of the live dot.
+const BREATH: Duration = crate::motion::BREATH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -60,11 +69,20 @@ pub enum Control {
     Stats,
     WatchRoster,
     ShareViewerProfile,
+    /// The open co-viewer list itself: holds the hover open, does nothing
+    /// when clicked.
+    RosterList,
 }
+
+/// Number of `Control` variants, for per-control hover transitions.
+const CONTROLS: usize = 10;
 
 impl Control {
     fn is_roster(self) -> bool {
-        matches!(self, Self::WatchRoster | Self::ShareViewerProfile)
+        matches!(
+            self,
+            Self::WatchRoster | Self::ShareViewerProfile | Self::RosterList
+        )
     }
 }
 
@@ -116,19 +134,27 @@ pub struct OverlayState {
     pub viewers: Option<usize>,
     watch_roster: Option<WatchRoster>,
     watch_avatars: Vec<Option<tiny_skia::Pixmap>>,
+    /// Opened by a click or the W key; stays until closed the same way.
     watch_roster_open: bool,
+    /// Opened by hovering the chip; closes `ROSTER_GRACE` after the pointer
+    /// leaves the chip and the list.
+    roster_hover: bool,
+    roster_left_at: Option<Instant>,
     share_viewer_profile_requested: Option<bool>,
     pub host: Option<String>,
     pub fps: Option<f64>,
     pub bitrate_kbps: Option<u32>,
     connection: Arc<crate::connection::ConnectionTracker>,
     profile: crate::window::PlaybackProfile,
-    pub(crate) vignette_tint: VignetteTint,
+    pub(crate) vignette: Vignette,
     scrims: raster::ScrimCache,
     shown_at: Instant,
     fade_in_at: Instant,
     fade_in_from: f32,
     pub(crate) animations_enabled: bool,
+    /// Whether the viewer window is the active window.
+    focused: bool,
+    transitions: Transitions,
     /// Fixed for the life of the overlay, so the live dot's breath is
     /// continuous rather than restarting whenever the controls wake.
     born: Instant,
@@ -146,6 +172,67 @@ pub struct OverlayState {
     /// Set by the sink's first present; see `watch_presents`.
     presented: Arc<std::sync::atomic::AtomicBool>,
     reveal: Reveal,
+}
+
+/// Eased values behind every overlay state change, so nothing on the
+/// overlay snaps: hover backdrops, icon swaps, the slider, the co-viewer
+/// list, the status cluster's expansion and its focus dimming.
+struct Transitions {
+    hover: [crate::motion::Tween; CONTROLS],
+    roster: crate::motion::Tween,
+    stats: crate::motion::Tween,
+    audio: crate::motion::Tween,
+    muted: crate::motion::Tween,
+    pinned: crate::motion::Tween,
+    fullscreen: crate::motion::Tween,
+    focus: crate::motion::Tween,
+    /// The viewer count that is leaving, the one arriving, and since when.
+    viewers: (Option<usize>, Option<usize>, Instant),
+}
+
+impl Transitions {
+    fn new() -> Self {
+        use crate::motion::Tween;
+        Self {
+            hover: [Tween::new(0.0); CONTROLS],
+            roster: Tween::new(0.0),
+            stats: Tween::new(0.0),
+            audio: Tween::new(0.0),
+            muted: Tween::new(0.0),
+            pinned: Tween::new(0.0),
+            fullscreen: Tween::new(0.0),
+            focus: Tween::new(1.0),
+            viewers: (None, None, Instant::now() - crate::motion::ENTER),
+        }
+    }
+
+    /// How far the viewer count has turned over to its new value.
+    fn viewers_turn(&self, now: Instant) -> f32 {
+        crate::motion::ease_out_quint(crate::motion::progress(
+            now.saturating_duration_since(self.viewers.2),
+            crate::motion::QUICK,
+        ))
+    }
+
+    /// Every eased value, coarsely quantised, for the cache key: a frame is
+    /// only re-rasterised when some transition moved a visible step.
+    fn signature(&self, now: Instant, hasher: &mut impl Hasher) {
+        let step = |value: f32| (value * 48.0).round() as u8;
+        for tween in self.hover.iter().chain([
+            &self.roster,
+            &self.stats,
+            &self.audio,
+            &self.muted,
+            &self.pinned,
+            &self.fullscreen,
+            &self.focus,
+        ]) {
+            step(tween.value(now)).hash(hasher);
+        }
+        self.viewers.0.hash(hasher);
+        self.viewers.1.hash(hasher);
+        step(self.viewers_turn(now)).hash(hasher);
+    }
 }
 
 /// The dissolve from the joining surface into the first video frames.
@@ -195,13 +282,15 @@ impl OverlayState {
             watch_roster: None,
             watch_avatars: Vec::new(),
             watch_roster_open: false,
+            roster_hover: false,
+            roster_left_at: None,
             share_viewer_profile_requested: None,
             host: None,
             fps: None,
             bitrate_kbps: None,
             connection,
             profile,
-            vignette_tint: VignetteTint::default(),
+            vignette: Vignette::default(),
             scrims: raster::ScrimCache::default(),
             // Start hidden; pointer activity or the first known source size
             // briefly reveals the controls.
@@ -209,6 +298,8 @@ impl OverlayState {
             fade_in_at: Instant::now(),
             fade_in_from: 0.0,
             animations_enabled: true,
+            focused: true,
+            transitions: Transitions::new(),
             born: Instant::now(),
             hot: None,
             hits: Vec::new(),
@@ -269,7 +360,7 @@ impl OverlayState {
     }
 
     fn hide_after(&self) -> Duration {
-        if self.watch_roster_open {
+        if self.roster_open() {
             ROSTER_HIDE_AFTER
         } else {
             HIDE_AFTER
@@ -297,14 +388,119 @@ impl OverlayState {
         if !self.animations_enabled {
             return f32::from(now.saturating_duration_since(self.shown_at) < self.hide_after());
         }
-        let progress = |elapsed: Duration, duration: Duration| {
-            (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
-        };
-        let enter = progress(now.saturating_duration_since(self.fade_in_at), FADE_IN);
-        let opacity = 1.0 - (1.0 - self.fade_in_from) * (1.0 - enter).powi(3);
+        let enter =
+            crate::motion::progress(now.saturating_duration_since(self.fade_in_at), FADE_IN);
+        let opacity =
+            self.fade_in_from + (1.0 - self.fade_in_from) * crate::motion::ease_out_quint(enter);
         let idle = now.saturating_duration_since(self.shown_at);
-        let leave = progress(idle.saturating_sub(self.hide_after()), FADE_OUT);
-        opacity * (1.0 - leave * leave * (3.0 - 2.0 * leave)).max(0.0)
+        let leave = crate::motion::progress(idle.saturating_sub(self.hide_after()), FADE_OUT);
+        // Leaving eases out like everything else: most of the fade happens
+        // early, then the last traces trail away over the longer exit.
+        opacity * (1.0 - leave).powi(3)
+    }
+
+    /// The persistent status cluster's opacity: dim while the controls are
+    /// hidden (dimmer still in an inactive window), full while they show.
+    fn status_alpha(&self, controls: f32, now: Instant) -> f32 {
+        let focus = self.transitions.focus.value(now);
+        let idle = STATUS_IDLE_UNFOCUSED + (STATUS_IDLE - STATUS_IDLE_UNFOCUSED) * focus;
+        idle + (1.0 - idle) * controls
+    }
+
+    /// The window gained or lost activation.
+    pub(crate) fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    /// The pointer left the window entirely: nothing is hovered any more.
+    pub(crate) fn on_mouse_leave(&mut self) {
+        self.hot = None;
+    }
+
+    /// Whether the co-viewer list is open, by click, key or hover.
+    fn roster_open(&self) -> bool {
+        self.displayed_watch_roster().is_some() && (self.watch_roster_open || self.roster_hover)
+    }
+
+    /// Point every transition at the state it should show now.
+    ///
+    /// Declarative on purpose: input handlers only change logical state, and
+    /// whatever the next frame finds is eased toward. A retarget mid-flight
+    /// starts from where the value is, so quick pointer passes never jump.
+    fn sync_transitions(&mut self, now: Instant) {
+        // Hover opens the co-viewer list; leaving it starts a short grace
+        // period, so the pointer can cross from the chip into the list.
+        let on_roster = self.hot.is_some_and(Control::is_roster);
+        if on_roster && self.displayed_watch_roster().is_some() {
+            self.roster_hover = true;
+            self.roster_left_at = None;
+        } else if self.roster_hover {
+            let left = *self.roster_left_at.get_or_insert(now);
+            if now.saturating_duration_since(left) >= ROSTER_GRACE {
+                self.roster_hover = false;
+                self.roster_left_at = None;
+            }
+        }
+        let open = self.roster_open();
+        let audio = self.audio_open();
+        let hot = self.hot;
+        let (muted, pinned, fullscreen, focused) = (
+            self.muted,
+            self.always_on_top,
+            self.fullscreen,
+            self.focused,
+        );
+        let viewers = self.viewers;
+        let animate = self.animations_enabled;
+        let t = &mut self.transitions;
+        let ease = |tween: &mut crate::motion::Tween, on: bool, enter, exit| {
+            let target = f32::from(u8::from(on));
+            if animate {
+                tween.set(target, now, if on { enter } else { exit });
+            } else {
+                tween.snap(target);
+            }
+        };
+        use crate::motion::{ENTER, EXIT, QUICK};
+        ease(&mut t.roster, open, ENTER, ENTER);
+        ease(&mut t.stats, hot == Some(Control::Stats), QUICK, ENTER);
+        ease(&mut t.audio, audio, QUICK, ENTER);
+        ease(&mut t.muted, muted, QUICK, QUICK);
+        ease(&mut t.pinned, pinned, QUICK, QUICK);
+        ease(&mut t.fullscreen, fullscreen, QUICK, QUICK);
+        ease(&mut t.focus, focused, ENTER, EXIT);
+        for (index, tween) in t.hover.iter_mut().enumerate() {
+            ease(
+                tween,
+                hot.is_some_and(|c| c as usize == index),
+                QUICK,
+                QUICK,
+            );
+        }
+        if viewers != t.viewers.1 {
+            // A count appearing for the first time simply shows; only a
+            // change from one number to another turns over.
+            let at = if animate && t.viewers.1.is_some() {
+                now
+            } else {
+                now - QUICK
+            };
+            t.viewers = (t.viewers.1, viewers, at);
+        }
+    }
+
+    /// A pending hover close is due, which needs a frame even with the
+    /// pointer and the video both still.
+    fn roster_close_due(&self, now: Instant) -> bool {
+        self.roster_hover
+            && !self.hot.is_some_and(Control::is_roster)
+            && self
+                .roster_left_at
+                .is_none_or(|left| now.saturating_duration_since(left) >= ROSTER_GRACE)
+    }
+
+    fn hover(&self, control: Control, now: Instant) -> f32 {
+        self.transitions.hover[control as usize].value(now)
     }
 
     /// One breath of the live dot, as an alpha multiplier.
@@ -367,6 +563,7 @@ impl OverlayState {
             let opacity = self.opacity_at(now);
             if idle >= self.hide_when_idle() {
                 self.watch_roster_open = false;
+                self.roster_hover = false;
             }
             self.fade_in_at = now;
             // A small first step makes the affordance respond on the first frame.
@@ -392,6 +589,7 @@ impl OverlayState {
         self.watch_roster = roster;
         if self.displayed_watch_roster().is_none() {
             self.watch_roster_open = false;
+            self.roster_hover = false;
             self.share_viewer_profile_requested = None;
             self.hits.retain(|hit| !hit.control.is_roster());
             if self.hot.is_some_and(Control::is_roster) {
@@ -407,13 +605,24 @@ impl OverlayState {
             .filter(|roster| !roster.others.is_empty() || roster.can_share_profile)
     }
 
-    /// Open or close the co-viewer list. False when there is no list to show.
+    /// Open or close the co-viewer list from a click or the W key. False when
+    /// there is no list to show.
+    ///
+    /// A list that hover already opened is kept open rather than closed: the
+    /// pointer has to hover the chip to click it, so closing there would make
+    /// every click look like it did nothing. Clicking a kept list closes it.
     pub(crate) fn toggle_watch_roster(&mut self) -> bool {
         if self.displayed_watch_roster().is_none() || self.connection_stage().is_some() {
             return false;
         }
         self.wake();
-        self.watch_roster_open = !self.watch_roster_open;
+        if self.watch_roster_open {
+            self.watch_roster_open = false;
+            self.roster_hover = false;
+            self.roster_left_at = None;
+        } else {
+            self.watch_roster_open = true;
+        }
         self.cache = None;
         true
     }
@@ -445,7 +654,7 @@ impl OverlayState {
 
     fn shareable_watch_roster(&self) -> Option<&WatchRoster> {
         self.displayed_watch_roster()
-            .filter(|roster| self.watch_roster_open && roster.can_share_profile)
+            .filter(|roster| self.roster_open() && roster.can_share_profile)
     }
 
     /// Feed a mouse position in display coordinates. Returns true if a redraw is
@@ -486,7 +695,7 @@ impl OverlayState {
             Control::Close => Activation::Close,
             Control::Pin => Activation::Pin(!self.always_on_top),
             Control::Fullscreen => Activation::Fullscreen,
-            Control::Stats | Control::AudioGap => return None,
+            Control::Stats | Control::AudioGap | Control::RosterList => return None,
             Control::WatchRoster if self.toggle_watch_roster() => Activation::WatchRoster,
             Control::WatchRoster => return None,
             Control::ShareViewerProfile => {
@@ -596,9 +805,8 @@ impl OverlayState {
         if let Some(host) = &self.host {
             parts.push(host.clone());
         }
-        if let Some(n) = self.viewers {
-            parts.push(format!("{n} watching"));
-        }
+        // The viewer count has its own place in the status cluster, beside
+        // the eye; repeating it here only made the expanded line longer.
         if parts.is_empty() {
             None
         } else {
@@ -627,8 +835,14 @@ impl OverlayState {
         self.fullscreen.hash(&mut hasher);
         self.always_on_top.hash(&mut hasher);
         self.profile.hash(&mut hasher);
-        self.vignette_tint.hash(&mut hasher);
+        self.vignette.hash(&mut hasher);
         self.hot.map(|c| c as u8).hash(&mut hasher);
+        self.roster_open().hash(&mut hasher);
+        self.focused.hash(&mut hasher);
+        self.viewers.hash(&mut hasher);
+        let now = Instant::now();
+        ((self.status_alpha(alpha, now) * 64.0) as u32).hash(&mut hasher);
+        self.transitions.signature(now, &mut hasher);
         // Cache hits run on every video frame, including hidden controls.
         // Hash borrowed metadata and the displayed numeric buckets rather
         // than allocating the labels just to discover they did not change.
@@ -646,13 +860,13 @@ impl OverlayState {
                 .map(|kbps| (kbps as f32 / 1000.0).round_ties_even() as u32)
                 .hash(&mut hasher);
             self.host.as_deref().hash(&mut hasher);
-            self.viewers.hash(&mut hasher);
         }
         hasher.finish()
     }
 
     fn needs_idle_redraw(&self) -> bool {
         self.revealing()
+            || self.roster_close_due(Instant::now())
             || self.cache.as_ref().is_none_or(|cached| {
                 cached.key != self.render_key(self.connection_stage(), self.opacity())
             })
@@ -822,6 +1036,109 @@ mod tests {
         );
         assert_ne!(state.signature(state.connection_stage()), signature);
         assert_eq!(state.quality_label(state.connection_stage()), "1080p60");
+    }
+
+    fn with_co_viewer(state: &mut OverlayState) {
+        state.set_watch_roster(Some(WatchRoster {
+            others: vec![Some(orange_signal::WatchProfile {
+                name: "Ana".into(),
+                avatar: None,
+            })],
+            can_share_profile: false,
+            sharing_profile: false,
+        }));
+    }
+
+    #[test]
+    fn hovering_the_co_viewer_chip_opens_the_list_and_leaving_closes_it_after_a_grace() {
+        // Viewers had to click to see who else was watching. Hover opens the
+        // list; a short grace lets the pointer cross the gap into it.
+        let mut state = state();
+        with_co_viewer(&mut state);
+        let start = Instant::now();
+        state.hot = Some(Control::WatchRoster);
+        state.sync_transitions(start);
+        assert!(state.roster_open());
+
+        // Crossing the gap between the chip and the list.
+        state.hot = None;
+        state.sync_transitions(start + ROSTER_GRACE / 2);
+        assert!(state.roster_open());
+        state.hot = Some(Control::RosterList);
+        state.sync_transitions(start + ROSTER_GRACE);
+        assert!(state.roster_open());
+
+        // Leaving for good closes it once the grace runs out, and the idle
+        // redraw knows a frame is due even if nothing else moves.
+        state.hot = None;
+        let left = start + ROSTER_GRACE * 2;
+        state.sync_transitions(left);
+        assert!(state.roster_open());
+        assert!(!state.roster_close_due(left + ROSTER_GRACE / 2));
+        assert!(state.roster_close_due(left + ROSTER_GRACE));
+        state.sync_transitions(left + ROSTER_GRACE);
+        assert!(!state.roster_open());
+        assert!(!state.roster_close_due(left + ROSTER_GRACE * 2));
+    }
+
+    #[test]
+    fn a_click_keeps_a_hovered_list_and_a_second_click_or_w_closes_it() {
+        // The pointer has to hover the chip to click it, so a click that
+        // closed the hover-opened list would look like it did nothing.
+        let mut state = state();
+        with_co_viewer(&mut state);
+        let start = Instant::now();
+        state.hot = Some(Control::WatchRoster);
+        state.sync_transitions(start);
+        assert!(state.toggle_watch_roster());
+        state.hot = None;
+        state.sync_transitions(start + ROSTER_GRACE * 4);
+        assert!(
+            state.roster_open(),
+            "a clicked list survives the pointer leaving"
+        );
+        assert!(state.toggle_watch_roster());
+        assert!(!state.roster_open());
+        // W opens it without any hover at all.
+        assert!(state.toggle_watch_roster());
+        assert!(state.roster_open());
+    }
+
+    #[test]
+    fn every_state_change_eases_and_settles_unless_motion_is_off() {
+        // Hover highlights, icon swaps and the slider used to snap. They now
+        // ease toward the state each frame finds, and stop when they arrive.
+        let mut state = state();
+        let start = Instant::now();
+        state.hot = Some(Control::Mute);
+        state.muted = true;
+        state.sync_transitions(start);
+        let mid = start + crate::motion::QUICK / 3;
+        for value in [
+            state.hover(Control::Mute, mid),
+            state.transitions.muted.value(mid),
+            state.transitions.audio.value(mid),
+        ] {
+            assert!(value > 0.0 && value < 1.0, "{value}");
+        }
+        let settled = start + crate::motion::ENTER;
+        assert_eq!(state.hover(Control::Mute, settled), 1.0);
+        let mut first = DefaultHasher::new();
+        state.transitions.signature(settled, &mut first);
+        let mut later = DefaultHasher::new();
+        state
+            .transitions
+            .signature(settled + crate::motion::EXIT, &mut later);
+        assert_eq!(
+            first.finish(),
+            later.finish(),
+            "settled transitions keep the key"
+        );
+
+        state.animations_enabled = false;
+        state.hot = None;
+        state.sync_transitions(settled);
+        assert_eq!(state.hover(Control::Mute, settled), 0.0);
     }
 
     #[test]

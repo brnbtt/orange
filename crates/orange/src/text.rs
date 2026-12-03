@@ -141,6 +141,33 @@ pub fn draw_tracked(
     color: Color,
     tracking: f32,
 ) {
+    draw_clipped(
+        pixmap,
+        x,
+        y,
+        text,
+        size,
+        weight,
+        color,
+        tracking,
+        f32::INFINITY,
+    );
+}
+
+/// Draw, keeping every pixel left of `clip`: for labels revealed by a panel
+/// that is still growing.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_clipped(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    color: Color,
+    tracking: f32,
+    clip: f32,
+) {
     let Some(font) = font(weight) else {
         return;
     };
@@ -165,13 +192,10 @@ pub fn draw_tracked(
                 && bounds.min.y < pixmap.height() as f32
             {
                 outlined.draw(|gx, gy, coverage| {
-                    blend(
-                        pixmap,
-                        bounds.min.x as i32 + gx as i32,
-                        bounds.min.y as i32 + gy as i32,
-                        color,
-                        coverage,
-                    );
+                    let px = bounds.min.x as i32 + gx as i32;
+                    if (px as f32) < clip {
+                        blend(pixmap, px, bounds.min.y as i32 + gy as i32, color, coverage);
+                    }
                 });
             }
         }

@@ -155,8 +155,8 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/window.rs` | Playback owner versus passive handle, dedicated window thread, DPI/refresh helpers, bounded shutdown policy |
 | `crates/orange/src/window_tests.rs` | The `window.rs` test module, in a sibling file because it outgrew the module |
 | `crates/orange/src/window/native.rs` | Win32 class/window/message loop, input, sizing/fullscreen, HWND context installation and destruction |
-| `crates/orange/src/overlay.rs` | Shared overlay state, visibility, hit testing, volume/fullscreen/close state, scale and cache identity |
-| `crates/orange/src/overlay/raster.rs` | Tiny-skia layout and rasterization of overlay clusters; fixed icon artwork cached independently of animation alpha, bounded to 32 rasters / 1 MiB per drawing thread |
+| `crates/orange/src/overlay.rs` | Shared overlay state, visibility, hit testing, volume/fullscreen/close state, scale and cache identity; eased transitions for every state change, hover-opened co-viewer list, focus-aware persistent status opacity |
+| `crates/orange/src/overlay/raster.rs` | Tiny-skia layout and rasterization of overlay clusters, including the always-visible LIVE/viewer-count status cluster; fixed icon artwork cached independently of animation alpha, bounded to 32 rasters / 1 MiB per drawing thread; `raster/vignette.rs` is the neutral edge shade behind the controls |
 | `crates/orange/src/overlay/gst.rs` | `overlaycomposition` callbacks, caps-to-overlay state, source aspect notification, composition draw callback |
 | `crates/orange/src/media_diagnostics.rs` | Facade for diagnostic writer, operation timing, progress probes, WebRTC monitor |
 | `crates/orange/src/media_diagnostics/writer.rs` | Bounded JSONL queue/file writer, metadata, size cap, process-global sink, joined shutdown |

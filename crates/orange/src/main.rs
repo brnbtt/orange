@@ -167,9 +167,13 @@ enum Command {
         /// Hold the controls open instead of fading after pointer activity stops.
         #[arg(long)]
         pin: bool,
-        /// Compare edge tints in the design harness.
-        #[arg(long, value_enum, default_value_t = overlay::VignetteTint::default())]
-        vignette: overlay::VignetteTint,
+        /// Edge shade behind the controls: soft (default), deep for very
+        /// bright content, or off.
+        #[arg(long, value_enum, default_value_t = overlay::Vignette::default())]
+        vignette: overlay::Vignette,
+        /// Stand-in viewer count for the persistent status cluster.
+        #[arg(long, default_value_t = 5)]
+        viewers: usize,
         /// Hold the video back and walk the joining surface through its six
         /// stages first, then reveal the picture with the real transition.
         #[arg(long)]
@@ -484,6 +488,7 @@ fn run(cli: Cli) -> Result<()> {
             fps,
             pin,
             vignette,
+            viewers,
             connecting,
             stage_seconds,
             fail_at,
@@ -506,7 +511,7 @@ fn run(cli: Cli) -> Result<()> {
             {
                 let mut state = playback.overlay().lock().unwrap();
                 state.pinned = pin;
-                state.vignette_tint = vignette;
+                state.vignette = vignette;
                 // Stand-in values so the status cluster has something to lay
                 // out. The real viewer fills these from the stream; with
                 // --connecting the name arrives with the stream details.
@@ -514,7 +519,7 @@ fn run(cli: Cli) -> Result<()> {
                     state.host = Some(String::from(PREVIEW_HOST));
                 }
                 state.bitrate_kbps = Some(29_000);
-                state.viewers = Some(5);
+                state.viewers = Some(viewers);
                 let profile = |name: &str| {
                     Some(orange_signal::WatchProfile {
                         name: name.into(),

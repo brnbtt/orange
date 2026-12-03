@@ -27,7 +27,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_F11,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    VK_ESCAPE, VK_F11,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -58,6 +59,7 @@ const WAIT_FOR_MESSAGES: u32 = WAIT_OBJECT_0.0 + 1;
 /// `WM_MOUSELEAVE`, which the `windows` crate files under a feature this
 /// crate does not otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
 
 pub(super) fn animations_enabled() -> bool {
     let mut enabled = BOOL(0);
@@ -1244,9 +1246,27 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 schedule_surface_frames(hwnd);
                 LRESULT(0)
             }
-            WM_MOUSELEAVE => {
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
                 set_surface_hover(hwnd, connection_surface::Hover::None);
+                // Moving between the client and captioned areas also reports
+                // a leave; only a pointer that really left clears the hover.
+                if !cursor_inside(hwnd) {
+                    if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+                        if let Ok(mut overlay) = overlay.lock() {
+                            overlay.on_mouse_leave();
+                        }
+                    }
+                }
                 LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
+                if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+                    if let Ok(mut overlay) = overlay.lock() {
+                        overlay.set_focused(active);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             ASPECT_MESSAGE => {
                 resize_to_video_aspect(hwnd, wparam.0 as u32, lparam.0 as u32);
@@ -1353,6 +1373,24 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         Some(overlay.hovered())
                     })
                     .unwrap_or(false);
+                // Ask to hear when the pointer leaves, so hover states (and a
+                // hover-opened co-viewer list) do not outlive it. Captioned
+                // areas are non-client, and report through their own message.
+                // Only for a pointer that is really here: a synthesised hit
+                // test would otherwise be answered by an immediate leave.
+                if cursor_inside(hwnd) {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: if hot {
+                            TME_LEAVE
+                        } else {
+                            TME_LEAVE | TME_NONCLIENT
+                        },
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut track);
+                }
 
                 if hot {
                     LRESULT(HTCLIENT as isize)
