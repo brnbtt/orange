@@ -1051,8 +1051,24 @@ mod tests {
                 state.hover_feedback_target(consent.x + 1.0, consent.y + 1.0),
                 Some(Control::ShareViewerProfile)
             );
-            state.on_click(consent.x + 1.0, consent.y + 1.0);
-            assert_eq!(state.take_share_viewer_profile_request(), Some(true));
+            let share = (consent.x + 1.0, consent.y + 1.0);
+            assert_eq!(
+                state.on_click(share.0, share.1),
+                Some(super::super::Activation::ShareViewerProfile)
+            );
+            // While the request is queued, a second click should not play a cue.
+            assert_eq!(state.on_click(share.0, share.1), None);
+            let mut roster = state.watch_roster.clone().unwrap();
+            let enabled = !roster.sharing_profile;
+            assert_eq!(state.take_share_viewer_profile_request(), Some(enabled));
+            // After forwarding, the action can be retried if no reply arrives.
+            assert_eq!(
+                state.on_click(share.0, share.1),
+                Some(super::super::Activation::ShareViewerProfile)
+            );
+            assert_eq!(state.take_share_viewer_profile_request(), Some(enabled));
+            roster.sharing_profile = enabled;
+            state.set_watch_roster(Some(roster));
             state.on_click(chip.x + 1.0, chip.y + 1.0);
         }
 

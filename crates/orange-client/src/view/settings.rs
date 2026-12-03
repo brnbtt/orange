@@ -1,15 +1,16 @@
 //! The settings screen: its collapsible sections and the cards inside them.
 
+use super::ActivateControl;
 use crate::{
     i18n,
-    sound::HoverStyle,
+    sound::{HoverStyle, UiCue},
     supervisor::{FRAME_RATES, QUALITIES},
     troubleshoot::{CheckStatus, LastConnectionStatus, UploadUiState},
     ui::*,
     update, Orange, Screen,
 };
 
-use gpui::{div, prelude::*, px, rgb, Context, KeyDownEvent, SharedString};
+use gpui::{div, prelude::*, px, rgb, Context, SharedString};
 
 /// Indices into `Orange::settings_open`.
 const SECTION_ACCOUNT: usize = 0;
@@ -59,17 +60,17 @@ impl Orange {
             .child(match signed_in {
                 Some(_) => ghost("so", copy.settings.sign_out)
                     .with_hover_style(HoverStyle::Dismiss)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Back, |this, _, _, cx| {
                         this.sign_out(None);
                         cx.notify();
-                    }))
+                    })
                     .into_any_element(),
                 None => ghost("si", copy.settings.sign_in)
                     .with_hover_style(HoverStyle::Navigation)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
                         this.screen = Screen::SignedOut;
                         cx.notify();
-                    }))
+                    })
                     .into_any_element(),
             })
             .into_any_element()
@@ -89,11 +90,11 @@ impl Orange {
                     // Same rising pitches as the share picker's resolution pills.
                     2 * index as u8,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_activate(cx, UiCue::Press, move |this, _, _, cx| {
                     this.quality = index;
                     this.save_preferences();
                     cx.notify();
-                }))
+                })
                 .into_any_element()
             })
             .collect();
@@ -123,11 +124,11 @@ impl Orange {
                     fps == selected,
                     9 + 4 * index as u8,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_activate(cx, UiCue::Press, move |this, _, _, cx| {
                     this.fps = fps;
                     this.save_preferences();
                     cx.notify();
-                }))
+                })
                 .into_any_element()
             })
             .collect();
@@ -161,11 +162,11 @@ impl Orange {
                     locale == selected,
                     26 + 4 * index as u8,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_activate(cx, UiCue::Press, move |this, _, _, cx| {
                     this.locale = locale;
                     this.save_preferences();
                     cx.notify();
-                }))
+                })
                 .into_any_element()
             })
             .collect();
@@ -197,10 +198,10 @@ impl Orange {
                 enabled == self.audio_haptics,
                 hover_variant,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_activate(cx, UiCue::Press, move |this, _, _, cx| {
                 this.set_audio_haptics(enabled);
                 cx.notify();
-            }))
+            })
             .into_any_element()
         })
         .collect();
@@ -223,10 +224,10 @@ impl Orange {
         let action = if action.is_some() {
             button
                 .with_hover_haptic()
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
                     this.updates.activate_settings_action();
                     cx.notify();
-                }))
+                })
                 .into_any_element()
         } else {
             // Dimmed by colour, not opacity. Opacity 0.35 over already-dim text
@@ -252,10 +253,10 @@ impl Orange {
             self.copy().settings.logs_recent,
             quiet("open-diagnostics", self.copy().settings.open_folder)
                 .with_hover_haptic()
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_activate(cx, UiCue::Press, |this, _, _, cx| {
                     this.open_diagnostics();
                     cx.notify();
-                }))
+                })
                 .into_any_element(),
         )
         .into_any_element()
@@ -280,9 +281,7 @@ impl Orange {
             copy.settings.troubleshoot
         };
 
-        let action = quiet("run-troubleshoot", action_label)
-            .tab_index(0)
-            .focus(|style| style.border_color(rgb(ORANGE_DIM)).text_color(rgb(TEXT)));
+        let action = quiet("run-troubleshoot", action_label);
         let action = if cancelling {
             action
                 .text_color(rgb(FAINT))
@@ -290,22 +289,28 @@ impl Orange {
                 .cursor_default()
                 .into_any_element()
         } else {
-            // GPUI emits keyboard clicks for this focusable control. A second
-            // key handler started a check and immediately cancelled it on Space.
             action
                 .with_hover_style(if running || sending {
                     HoverStyle::Dismiss
                 } else {
                     HoverStyle::Control
                 })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.troubleshoot.is_running() || this.troubleshoot.is_uploading() {
-                        this.cancel_troubleshoot();
+                .on_activate(
+                    cx,
+                    if running || sending {
+                        UiCue::Back
                     } else {
-                        this.start_troubleshoot();
-                    }
-                    cx.notify();
-                }))
+                        UiCue::Confirm
+                    },
+                    |this, _, _, cx| {
+                        if this.troubleshoot.is_running() || this.troubleshoot.is_uploading() {
+                            this.cancel_troubleshoot();
+                        } else {
+                            this.start_troubleshoot();
+                        }
+                        cx.notify();
+                    },
+                )
                 .into_any_element()
         };
 
@@ -394,59 +399,36 @@ impl Orange {
                                 .flex_col()
                                 .gap_1()
                                 .child(label(copy.settings.windows_may_ask, MUTED).text_xs())
-                                .child(
-                                    {
-                                        let button = quiet(
-                                            "repair-network",
-                                            if cancelling {
-                                                copy.settings.stopping
-                                            } else if repair_running {
-                                                copy.settings.fixing
-                                            } else {
-                                                copy.settings.fix_connection
-                                            },
-                                        )
-                                        .tab_index(0)
-                                        .focus(|style| {
-                                            style
-                                                .border_color(rgb(ORANGE_DIM))
-                                                .text_color(rgb(TEXT))
-                                        });
-                                        if running || sending || cancelling {
-                                            button
-                                                .text_color(rgb(FAINT))
-                                                .border_color(rgb(BORDER_DIM))
-                                                .cursor_default()
-                                                .into_any_element()
+                                .child({
+                                    let button = quiet(
+                                        "repair-network",
+                                        if cancelling {
+                                            copy.settings.stopping
+                                        } else if repair_running {
+                                            copy.settings.fixing
                                         } else {
-                                            button
-                                                .with_hover_style(HoverStyle::Action)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.troubleshoot.start_repair(
-                                                        &this.server,
-                                                        crate::supervisor::diagnostics_directory(),
-                                                    );
-                                                    cx.notify();
-                                                }))
-                                                .on_key_down(cx.listener(
-                                                    |this, event: &KeyDownEvent, _, cx| {
-                                                        if matches!(
-                                                            event.keystroke.key.as_str(),
-                                                            "enter" | "space"
-                                                        ) {
-                                                            this.troubleshoot.start_repair(
-                                                                &this.server,
-                                                                crate::supervisor::diagnostics_directory(),
-                                                            );
-                                                            cx.stop_propagation();
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                ))
-                                                .into_any_element()
-                                        }
-                                    },
-                                )
+                                            copy.settings.fix_connection
+                                        },
+                                    );
+                                    if running || sending || cancelling {
+                                        button
+                                            .text_color(rgb(FAINT))
+                                            .border_color(rgb(BORDER_DIM))
+                                            .cursor_default()
+                                            .into_any_element()
+                                    } else {
+                                        button
+                                            .with_hover_style(HoverStyle::Action)
+                                            .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+                                                this.troubleshoot.start_repair(
+                                                    &this.server,
+                                                    crate::supervisor::diagnostics_directory(),
+                                                );
+                                                cx.notify();
+                                            })
+                                            .into_any_element()
+                                    }
+                                })
                                 .into_any_element()
                         })),
                 );
@@ -470,9 +452,7 @@ impl Orange {
                 } else {
                     copy.settings.send_report
                 },
-            )
-            .tab_index(0)
-            .focus(|style| style.border_color(rgb(ORANGE_DIM)).text_color(rgb(TEXT)));
+            );
 
             content = content.child(if running || sending || sent || cancelling {
                 send_button
@@ -483,17 +463,10 @@ impl Orange {
             } else {
                 send_button
                     .with_hover_style(HoverStyle::Action)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
                         this.send_troubleshoot_report();
                         cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.send_troubleshoot_report();
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }))
+                    })
                     .into_any_element()
             });
 
@@ -510,19 +483,10 @@ impl Orange {
             content = content.child(
                 quiet("copy-troubleshoot", copy.settings.copy_report)
                     .with_hover_haptic()
-                    .tab_index(0)
-                    .focus(|style| style.border_color(rgb(ORANGE_DIM)).text_color(rgb(TEXT)))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
                         this.copy_troubleshoot_report(cx);
                         cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.copy_troubleshoot_report(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    })),
+                    }),
             );
         }
 
@@ -547,14 +511,18 @@ impl Orange {
             .flex_col()
             .flex_shrink_0()
             .gap_3()
-            .child(
-                section_header(id, title, readout, open).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.settings_open[index] = !this.settings_open[index];
-                        cx.notify();
-                    },
-                )),
-            )
+            .child(section_header(id, title, readout, open).on_activate(
+                cx,
+                if open {
+                    UiCue::BackScreen
+                } else {
+                    UiCue::OpenScreen
+                },
+                move |this, _, _, cx| {
+                    this.settings_open[index] = !this.settings_open[index];
+                    cx.notify();
+                },
+            ))
             // Keyed on the open state so re-expanding replays the fade rather
             // than reusing an animation that already finished.
             .children(open.then(|| section_body(id, cards)))
@@ -652,10 +620,10 @@ impl Orange {
                     .w_full()
                     .h(px(44.0))
                     .text_size(px(13.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Back, |this, _, _, cx| {
                         this.screen = Screen::Home;
                         cx.notify();
-                    })),
+                    }),
             )
     }
 }

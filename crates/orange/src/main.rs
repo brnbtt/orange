@@ -400,14 +400,15 @@ fn run(cli: Cli) -> Result<()> {
             profile,
         } => {
             gst::init()?;
-            let (hover_tx, mut hover_rx) = tokio::sync::mpsc::channel(1);
+            // Leave room for an activation even when a hover is pending.
+            let (feedback_tx, mut feedback_rx) = tokio::sync::mpsc::channel(2);
             // Only a desktop-supervised playback window has a consumer for UI cues.
-            let hover = std::env::var_os("ORANGE_UI_PID")
+            let feedback = std::env::var_os("ORANGE_UI_PID")
                 .is_some()
-                .then_some(hover_tx);
+                .then_some(feedback_tx);
             let output = match out {
                 Some(path) => {
-                    drop(hover);
+                    drop(feedback);
                     webrtc::Output::File(path)
                 }
                 None => {
@@ -418,7 +419,7 @@ fn run(cli: Cli) -> Result<()> {
                     let playback = window::PlaybackWindow::spawn_watch(
                         watch_window_title(),
                         playback_profile,
-                        hover,
+                        feedback,
                     )?;
                     webrtc::Output::Window(playback)
                 }
@@ -426,11 +427,12 @@ fn run(cli: Cli) -> Result<()> {
             runtime()?.block_on(async {
                 // Read as soon as the window has a cue, including while it is
                 // still connecting. Pipe writes never run on the HWND thread.
-                let report_hovers = tokio::spawn(async move {
-                    while let Some(entry) = hover_rx.recv().await {
+                let report_feedback = tokio::spawn(async move {
+                    while let Some(entry) = feedback_rx.recv().await {
+                        let marker = entry.kind.marker();
                         let target = entry.target.marker_key();
-                        if entry.entered_at.elapsed() <= std::time::Duration::from_millis(100)
-                            && writeln!(io::stdout().lock(), "[watch-hover] {target}").is_err()
+                        if entry.at.elapsed() <= std::time::Duration::from_millis(100)
+                            && writeln!(io::stdout().lock(), "{marker} {target}").is_err()
                         {
                             break;
                         }
@@ -438,7 +440,7 @@ fn run(cli: Cli) -> Result<()> {
                 });
                 let result = peer::run_watch(&code, &server, output).await;
                 // Dropping the playback window closes the sender.
-                let _ = report_hovers.await;
+                let _ = report_feedback.await;
                 result
             })
         }

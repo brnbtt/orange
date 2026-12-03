@@ -1,11 +1,8 @@
-//! Short, dry cues inspired by the tactile clicks in comprimo. A little
-//! band-limited texture leads a falling-pitch body, with more weight on
-//! session cues than on an individual viewer's arrival or departure.
-//! Distinct rhythms help the cues read while the user is looking at a game.
-//! Hover cues use the same materials, at a much smaller scale: each control
-//! keeps its own pitch, contact and decay within an audible family.
+//! Stream notifications and the shared Windows playback gate for UI sounds.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+mod interaction;
+
+pub(crate) use interaction::{HoverCue, HoverStyle, UiCue};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,94 +18,41 @@ const PEER_PEAK: f32 = 0.28;
 const ALERT_PEAK: f32 = 0.32;
 const HOVER_INTERVAL: Duration = Duration::from_millis(55);
 static HAPTICS_ENABLED: AtomicBool = AtomicBool::new(true);
-static LAST_HOVER: Mutex<Option<Instant>> = Mutex::new(None);
+static PLAYBACK: Mutex<Playback> = Mutex::new(Playback {
+    last_hover: None,
+    notification_until: None,
+});
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HoverStyle {
-    Control,
-    Navigation,
-    Choice,
-    Action,
-    Playback,
-    Dismiss,
+#[derive(Default)]
+struct Playback {
+    last_hover: Option<Instant>,
+    notification_until: Option<Instant>,
 }
 
-impl HoverStyle {
-    const COUNT: usize = Self::Dismiss as usize + 1;
-
-    fn voice(self) -> HoverVoice {
-        match self {
-            // Secondary tools have a soft, unassuming contact.
-            Self::Control => HoverVoice::new(1_010.0, 0.16, 25, 0.075),
-            // Tabs and links have a lighter, brighter edge.
-            Self::Navigation => HoverVoice::new(1_130.0, 0.05, 24, 0.079),
-            // Options settle quickly, like stops on a small switch.
-            Self::Choice => HoverVoice::new(980.0, 0.22, 21, 0.080),
-            // Primary actions have a rounder, more substantial contact.
-            Self::Action => HoverVoice::new(860.0, 0.43, 30, 0.094),
-            Self::Playback => HoverVoice::new(1_070.0, 0.24, 23, 0.076),
-            // Close and cancel stay low and soft, separate from the error cue.
-            Self::Dismiss => HoverVoice::new(740.0, 0.54, 28, 0.081),
+impl Playback {
+    fn allow_hover(&mut self, now: Instant) -> bool {
+        if self.notification_active(now)
+            || self
+                .last_hover
+                .is_some_and(|last| now.duration_since(last) < HOVER_INTERVAL)
+        {
+            return false;
         }
+        self.last_hover = Some(now);
+        true
     }
-}
 
-struct HoverVoice {
-    hz: f32,
-    weight: f32,
-    duration_ms: u32,
-    peak: f32,
-}
-
-impl HoverVoice {
-    const fn new(hz: f32, weight: f32, duration_ms: u32, peak: f32) -> Self {
-        Self {
-            hz,
-            weight,
-            duration_ms,
-            peak,
+    fn allow_interaction(&mut self, now: Instant) -> bool {
+        if self.notification_active(now) {
+            return false;
         }
-    }
-}
-
-const HOVER_PITCHES: [f32; 8] = [0.80, 0.87, 0.94, 1.00, 1.06, 1.13, 1.21, 1.30];
-const HOVER_TEXTURES: [TapShape; 4] = [
-    TapShape::new(0.92, 0.0016),
-    TapShape::new(1.28, 0.0011),
-    TapShape::new(0.65, 0.0023),
-    TapShape::new(1.52, 0.00095),
-];
-const HOVER_VARIANTS: usize = HOVER_PITCHES.len() * HOVER_TEXTURES.len() * 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HoverCue {
-    style: HoverStyle,
-    variant: u8,
-}
-
-impl HoverCue {
-    /// Assign a deliberate pitch and texture to a fixed control.
-    pub(crate) const fn with_variant(style: HoverStyle, variant: u8) -> Self {
-        Self {
-            style,
-            variant: variant % HOVER_VARIANTS as u8,
-        }
+        // A pointer entering the new screen should not produce a bonus tick.
+        self.last_hover = Some(now);
+        true
     }
 
-    /// Keep a dynamic control's voice consistent across redraws and sessions.
-    pub(crate) fn for_control(style: HoverStyle, key: impl Hash) -> Self {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        Self::with_variant(style, hasher.finish() as u8)
-    }
-
-    fn wave(self) -> &'static [u8] {
-        // A finite, lazy bank keeps the PCM live for PlaySound's asynchronous
-        // read without holding on to an unbounded number of dynamic row IDs.
-        static WAVES: [OnceLock<Vec<u8>>; HoverStyle::COUNT * HOVER_VARIANTS] =
-            [const { OnceLock::new() }; HoverStyle::COUNT * HOVER_VARIANTS];
-        let index = self.style as usize * HOVER_VARIANTS + usize::from(self.variant);
-        WAVES[index].get_or_init(|| render_hover(self))
+    fn notification_active(&self, now: Instant) -> bool {
+        self.notification_until.is_some_and(|until| now < until)
     }
 }
 
@@ -127,21 +71,6 @@ const fn tap(at_ms: u32, hz: f32, level: f32, weight: f32) -> Tap {
         hz,
         level,
         weight,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TapShape {
-    contact_gain: f32,
-    attack_seconds: f32,
-}
-
-impl TapShape {
-    const fn new(contact_gain: f32, attack_seconds: f32) -> Self {
-        Self {
-            contact_gain,
-            attack_seconds,
-        }
     }
 }
 
@@ -234,7 +163,14 @@ impl Cue {
 /// For sounds this brief that is the behaviour you want: rapid events collapse
 /// into the most recent one rather than queuing into a stutter.
 pub fn play(cue: Cue) {
-    play_wave(cue.wave(), SND_FLAGS(0));
+    let wave = cue.wave();
+    let mut playback = PLAYBACK.lock().unwrap_or_else(|error| error.into_inner());
+    if play_wave(wave, SND_FLAGS(0)) {
+        let last = cue.taps().last().expect("every cue has at least one tap");
+        // Allow a little time for the device to start the asynchronous buffer.
+        let duration = Duration::from_millis(u64::from(last.at_ms + TAP_MS + 12));
+        playback.notification_until = Some(Instant::now() + duration);
+    }
 }
 
 pub(crate) fn set_haptics_enabled(enabled: bool) {
@@ -248,35 +184,39 @@ pub(crate) fn hover(cue: HoverCue) {
     if !HAPTICS_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let Ok(mut last) = LAST_HOVER.try_lock() else {
+    let Ok(mut playback) = PLAYBACK.try_lock() else {
         return;
     };
-    if !allow_hover(&mut last, Instant::now()) {
+    if playback.allow_hover(Instant::now()) {
+        play_wave(cue.wave(), SND_NOSTOP);
+    }
+}
+
+/// A deliberate action can interrupt a hover so an immediate click still
+/// feels responsive. Stream and alert feedback keeps priority over both.
+pub(crate) fn interact(cue: UiCue) {
+    if !HAPTICS_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    drop(last);
-
-    play_wave(cue.wave(), SND_NOSTOP);
-}
-
-fn allow_hover(last: &mut Option<Instant>, now: Instant) -> bool {
-    if last.is_some_and(|last| now.duration_since(last) < HOVER_INTERVAL) {
-        return false;
+    let Ok(mut playback) = PLAYBACK.try_lock() else {
+        return;
+    };
+    if playback.allow_interaction(Instant::now()) {
+        play_wave(cue.wave(), SND_FLAGS(0));
     }
-    *last = Some(now);
-    true
 }
 
-fn play_wave(wave: &'static [u8], flags: SND_FLAGS) {
+fn play_wave(wave: &'static [u8], flags: SND_FLAGS) -> bool {
     // SAFETY: the buffer is static, so it stays valid for the whole
     // asynchronous playback. SND_MEMORY means the pointer is data rather than a
     // name, so the PCWSTR type is only how PlaySound spells "some bytes".
     unsafe {
-        let _ = PlaySoundW(
+        PlaySoundW(
             PCWSTR(wave.as_ptr().cast()),
             None,
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT | flags,
-        );
+        )
+        .as_bool()
     }
 }
 
@@ -287,35 +227,22 @@ fn samples_for_ms(ms: u32) -> usize {
 /// Mix the taps into a 16-bit mono cue. Each has a short, dry decay, so later
 /// contacts can start before earlier ones have finished without any echo.
 fn render(cue: Cue) -> Vec<u8> {
-    render_taps(cue.taps(), TAP_MS, cue.peak(), TapShape::new(1.0, 0.0015))
+    render_taps(cue.taps(), TAP_MS, cue.peak(), mix_tap)
 }
 
-fn render_hover(cue: HoverCue) -> Vec<u8> {
-    let voice = cue.style.voice();
-    let variant = usize::from(cue.variant);
-    let pitch = HOVER_PITCHES[variant % HOVER_PITCHES.len()];
-    let texture = HOVER_TEXTURES[variant / HOVER_PITCHES.len() % HOVER_TEXTURES.len()];
-    let (extra_ms, extra_weight) = if variant < HOVER_VARIANTS / 2 {
-        (0, 0.0)
-    } else {
-        (6, 0.11)
-    };
-    render_taps(
-        &[tap(0, voice.hz * pitch, 1.0, voice.weight + extra_weight)],
-        voice.duration_ms + extra_ms,
-        voice.peak,
-        texture,
-    )
-}
-
-fn render_taps(taps: &[Tap], tap_ms: u32, target_peak: f32, shape: TapShape) -> Vec<u8> {
+fn render_taps(
+    taps: &[Tap],
+    tap_ms: u32,
+    target_peak: f32,
+    mix: impl Fn(&mut [f32], &Tap, &mut u32),
+) -> Vec<u8> {
     let tap_len = samples_for_ms(tap_ms);
     let last = taps.last().expect("every cue has at least one tap");
     let mut buffer = vec![0.0; samples_for_ms(last.at_ms) + tap_len];
     let mut seed = 0x5EED_1234u32;
     for tap in taps {
         let start = samples_for_ms(tap.at_ms);
-        mix_tap(&mut buffer[start..start + tap_len], tap, &mut seed, shape);
+        mix(&mut buffer[start..start + tap_len], tap, &mut seed);
     }
 
     let peak = buffer
@@ -330,7 +257,7 @@ fn render_taps(taps: &[Tap], tap_ms: u32, target_peak: f32, shape: TapShape) -> 
     wav(&buffer)
 }
 
-fn mix_tap(out: &mut [f32], tap: &Tap, seed: &mut u32, shape: TapShape) {
+fn mix_tap(out: &mut [f32], tap: &Tap, seed: &mut u32) {
     use std::f32::consts::TAU;
 
     // The difference between two low-pass filters gives the click a soft
@@ -356,9 +283,9 @@ fn mix_tap(out: &mut [f32], tap: &Tap, seed: &mut u32, shape: TapShape) {
         let contact =
             (0.50 - 0.29 * tap.weight) * (leading_edge - smoothed_edge) * (-t / 0.0045).exp();
 
-        let attack = (t / shape.attack_seconds).min(1.0);
+        let attack = (t / 0.0015).min(1.0);
         let tail = ((last - index) as f32 / (SAMPLE_RATE * 0.007)).min(1.0);
-        *sample += tap.level * attack * tail * (body + weight + contact * shape.contact_gain);
+        *sample += tap.level * attack * tail * (body + weight + contact);
     }
 }
 
@@ -394,6 +321,7 @@ fn wav(samples: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::interaction::HOVER_VARIANTS;
     use super::*;
 
     const CUES: [Cue; 6] = [
@@ -586,10 +514,25 @@ mod tests {
     #[test]
     fn desktop_and_native_hover_events_share_a_cooldown() {
         let start = Instant::now();
-        let mut last = None;
-        assert!(allow_hover(&mut last, start));
-        assert!(!allow_hover(&mut last, start + Duration::from_millis(6)));
-        assert!(allow_hover(&mut last, start + HOVER_INTERVAL));
+        let mut playback = Playback::default();
+        assert!(playback.allow_hover(start));
+        assert!(!playback.allow_hover(start + Duration::from_millis(6)));
+        assert!(playback.allow_hover(start + HOVER_INTERVAL));
+    }
+
+    #[test]
+    fn a_press_can_replace_a_hover_and_neither_can_replace_a_notification() {
+        let start = Instant::now();
+        let end = start + Duration::from_millis(180);
+        let mut playback = Playback::default();
+        assert!(playback.allow_hover(start));
+        assert!(playback.allow_interaction(start + Duration::from_millis(10)));
+        assert!(!playback.allow_hover(start + HOVER_INTERVAL));
+
+        playback.notification_until = Some(end);
+        assert!(!playback.allow_interaction(start + Duration::from_millis(100)));
+        assert!(!playback.allow_hover(start + Duration::from_millis(100)));
+        assert!(playback.allow_interaction(end));
     }
 
     #[test]
@@ -602,7 +545,7 @@ mod tests {
                 assert!(heard.insert(wave), "reused waveform for {cue:?}");
                 let samples = wave[44..].as_chunks::<2>().0;
                 assert!(
-                    (samples_for_ms(21)..=samples_for_ms(36)).contains(&samples.len()),
+                    (samples_for_ms(24)..=samples_for_ms(35)).contains(&samples.len()),
                     "{cue:?} has {} samples",
                     samples.len()
                 );
@@ -613,7 +556,35 @@ mod tests {
                     .map(|bytes| i16::from_le_bytes(*bytes).saturating_abs())
                     .max()
                     .unwrap();
-                assert!((2_400..3_200).contains(&peak), "{cue:?} peaks at {peak}");
+                assert!((2_650..3_300).contains(&peak), "{cue:?} peaks at {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn presses_and_navigation_are_distinct_and_firmer_than_hover() {
+        let mut heard = std::collections::HashSet::new();
+        for cue in UiCue::ALL {
+            let wave = cue.wave();
+            let samples = wave[44..].as_chunks::<2>().0;
+            assert!(heard.insert(wave), "reused waveform for {cue:?}");
+            assert!(samples.len() <= samples_for_ms(70), "{cue:?} drags on");
+            assert_eq!(samples[0], [0, 0]);
+            assert_eq!(samples.last(), Some(&[0, 0]));
+
+            let peak = |samples: &[[u8; 2]]| {
+                samples
+                    .iter()
+                    .map(|bytes| i16::from_le_bytes(*bytes).saturating_abs())
+                    .max()
+                    .unwrap()
+            };
+            assert!((4_500..6_000).contains(&peak(samples)), "{cue:?}");
+            if matches!(cue, UiCue::OpenScreen | UiCue::BackScreen) {
+                // Both impacts must be audible, not just the first one and its tail.
+                let gap = peak(&samples[samples_for_ms(18)..samples_for_ms(23)]);
+                let arrival = peak(&samples[samples_for_ms(27)..samples_for_ms(40)]);
+                assert!(arrival > gap * 2, "{cue:?} lost its second impact");
             }
         }
     }
@@ -632,11 +603,7 @@ mod tests {
     fn export_cues_for_listening() {
         // cargo test -p orange-client export_cues -- --ignored --nocapture
         //
-        // A timbre is not something anyone can settle by reading a struct
-        // literal. This existed alongside a table of alternatives while the
-        // voice was being chosen; the alternatives are gone, but writing the
-        // shipping set out is still the only way to hear a change to it without
-        // launching the app and provoking each event.
+        // Audition the exact clips without launching the app or provoking events.
         let directory = std::env::temp_dir().join("orange-cues");
         std::fs::create_dir_all(&directory).unwrap();
         for cue in CUES {
@@ -651,9 +618,10 @@ mod tests {
                 std::fs::write(path, HoverCue::with_variant(style, variant).wave()).unwrap();
             }
         }
-        println!(
-            "{} (hover voices by style and variant)",
-            directory.display()
-        );
+        for cue in UiCue::ALL {
+            let path = directory.join(format!("ui-{cue:?}.wav").to_lowercase());
+            std::fs::write(path, cue.wave()).unwrap();
+        }
+        println!("{} (hover voices and UI cues)", directory.display());
     }
 }

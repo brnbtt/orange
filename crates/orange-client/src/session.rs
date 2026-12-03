@@ -98,7 +98,6 @@ pub struct Preferences {
     pub own_codes: Vec<String>,
     pub friends: Vec<Friend>,
     pub friend_accounts: std::collections::HashMap<String, AccountFriends>,
-    pub friends_panel_collapsed: bool,
     pub audio_haptics: bool,
     /// Explicit UI language. Absent on older files; the client then follows
     /// the Windows display language and writes the choice on the next save.
@@ -134,7 +133,6 @@ impl Default for Preferences {
             own_codes: Vec::new(),
             friends: Vec::new(),
             friend_accounts: Default::default(),
-            friends_panel_collapsed: false,
             audio_haptics: true,
             locale: None,
         }
@@ -377,15 +375,11 @@ mod tests {
         assert_eq!(preferences.quality, 1);
         assert_eq!(preferences.fps, None);
         assert!(preferences.own_codes.is_empty());
-        assert!(!preferences.friends_panel_collapsed);
     }
 
     #[test]
-    fn friend_mutes_and_panel_state_persist_per_account() {
-        let mut preferences = Preferences {
-            friends_panel_collapsed: true,
-            ..Preferences::default()
-        };
+    fn friend_mutes_persist_per_account() {
+        let mut preferences = Preferences::default();
         preferences.friend_accounts.insert(
             "1".into(),
             AccountFriends {
@@ -404,7 +398,6 @@ mod tests {
         let json = serde_json::to_string(&preferences).unwrap();
         let mut loaded: Preferences = serde_json::from_str(&json).unwrap();
 
-        assert!(loaded.friends_panel_collapsed);
         assert_eq!(
             loaded.friend_account("1").muted_stream_alert_friend_ids,
             vec!["42".to_string()]
@@ -427,12 +420,12 @@ mod tests {
     }
 
     #[test]
-    fn preferences_with_the_retired_bitrate_field_still_load_and_clean_up() {
+    fn preferences_with_retired_fields_still_load_and_clean_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.json");
         std::fs::write(
             &path,
-            r#"{"quality":2,"fps":120,"bitrate":2,"own_codes":["ORANGE"]}"#,
+            r#"{"quality":2,"fps":120,"bitrate":2,"friends_panel_collapsed":true,"own_codes":["ORANGE"]}"#,
         )
         .unwrap();
 
@@ -445,6 +438,7 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert!(saved.get("bitrate").is_none());
+        assert!(saved.get("friends_panel_collapsed").is_none());
     }
 
     #[test]

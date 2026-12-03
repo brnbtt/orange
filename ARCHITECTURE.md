@@ -103,7 +103,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/ui/controls.rs` | Reusable GPUI controls: buttons, pills, cards, rows, titlebar |
 | `crates/orange-client/src/ui/mark.rs` | The logo, its states, and the glow behind it |
 | `crates/orange-client/src/ui/decor.rs`, `ui/decor/field.rs` | Ambient layer: pointer-reactive orange ASCII field, controller motifs, viewfinder brackets, registration marks |
-| `crates/orange-client/src/sound.rs` | Synthesised stream and alert cues, per-control hover voices, and the shared hover cooldown |
+| `crates/orange-client/src/sound.rs`, `sound/interaction.rs` | Stream and alert cues, per-control hover, press and navigation sounds, and shared playback priority |
 | `crates/orange-client/src/background.rs` | Owned discovery, thumbnail and avatar jobs; nonblocking cancellation, coalesced replacement, joined cleanup, bounded avatar download/decode and failed-avatar retry backoff |
 | `crates/orange-client/src/background_tests.rs` | Background-job ownership, cancellation, retry and HTTP reuse regression tests |
 | `crates/orange-client/src/presence.rs` | Bounded `/presence` long-polling off the UI thread with a reusable HTTP client, legacy polling fallback, signed-out versus unreachable, decoding friend state and profile |
@@ -241,9 +241,9 @@ host client            relay                       viewer client
 - A short cue marks an observed transition from offline or watching to
   streaming, including a stream already full when observed. Initial snapshots,
   room-capacity changes, and transitions into watching are silent. Per-friend
-  stream-alert mutes are stored by signed-in account on this device. Home's
-  friend-management panel can be collapsed; its saved state leaves friend rows
-  and request navigation available.
+  stream-alert mutes are stored by signed-in account on this device. Home keeps
+  both friend-code actions above the Friends and Requests lists and shows
+  clipboard guidance when Add friend needs it.
 - `watching=true` opts into the `watching` presence state. It is derived from
   an authenticated viewer's attachment to another stream and is shown only
   to accepted friends who have no visible live or full room for that account.
@@ -412,7 +412,7 @@ are named in the test that owns them.
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Watch stdout markers `[watch-status] ended`, `[watch-host] <json>` and exact `[watch] ice: Failed/Connected/Completed` lines; normal exit 1 qualifies initial ICE failure for one client retry | producer: `crates/orange/src/peer.rs`, `peer/watch.rs`; consumer: `crates/orange-client/src/supervisor.rs` and `main.rs` |
-| Supervised watch stdout `[watch-hover] <control-id>` on pointer entry into a playback control; the bare `[watch-hover]` line uses a generic cue | producer: `crates/orange/src/main.rs`, `window.rs`, `window/native.rs`; consumer: `crates/orange-client/src/supervisor.rs`, which allowlists control IDs and calls the client sound gate directly from the reader |
+| Supervised watch stdout `[watch-hover] <control-id>` on pointer entry and `[watch-press] <control-id>` on activation; a bare `[watch-hover]` uses a generic cue | producer: `crates/orange/src/main.rs`, `window.rs`, `window/native.rs`; consumer: `crates/orange-client/src/supervisor.rs`, which allowlists control IDs and plays cues directly from the reader |
 | `ORANGE_TABLE_ACCOUNT`, `ORANGE_TABLE_KEY`, `ORANGE_TABLE_NAME`, and the session row schema | producer: `deploy/azure.ps1`; consumer: `crates/orange-signal/src/store.rs` |
 | `ORANGE_UI_PID`, so whole-screen capture can exclude the client's own cues | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/peer/host.rs` |
 | Session file `%APPDATA%\orange\session.json` | writer: `crates/orange/src/auth.rs`; reader: `crates/orange-client/src/session.rs` |
@@ -497,8 +497,8 @@ prepared disposable capture fixture (see `website/capture/README.md`). This
 Windows desktop check uses real mouse input and measures window movement:
 `HTCAPTION` alone still passed when the 1.0.1 focus handler blocked dragging.
 `website/capture/test-friend-controls.py` uses native mouse/keyboard input and
-checks saved preferences for disclosure and per-friend mute changes. It caught
-the double toggle caused by adding key handlers alongside GPUI's keyboard clicks.
+checks friend-menu focus, dismissal and saved per-friend mute changes. GPUI
+already dispatches Enter and Space through its click handlers.
 
 Run from a PowerShell prompt at the repository root:
 

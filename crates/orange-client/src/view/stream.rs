@@ -1,7 +1,8 @@
 //! The two live-session screens: hosting a stream and watching one.
 
+use super::ActivateControl;
 use crate::{
-    sound::{self, HoverStyle},
+    sound::{self, HoverStyle, UiCue},
     ui::*,
     Orange, Screen,
 };
@@ -139,6 +140,7 @@ impl Orange {
                     .py_3()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE_DIM)))
+                    .focus(|s| s.border_color(rgb(ORANGE)))
                     .child(
                         div()
                             .flex()
@@ -164,11 +166,11 @@ impl Orange {
                             .font_weight(FontWeight::BOLD)
                             .child(code.clone()),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_activate(cx, UiCue::Confirm, move |this, _, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
                         this.copied_at = Some(Instant::now());
                         cx.notify();
-                    }))
+                    })
                     .into_any_element(),
                 None => card()
                     .items_center()
@@ -222,23 +224,24 @@ impl Orange {
             .child(
                 secondary("back-streaming", copy.stream.back, HoverStyle::Navigation)
                     .flex_shrink_0()
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Back, |this, _, _, cx| {
                         this.screen = Screen::Home;
                         cx.notify();
-                    })),
+                    }),
             )
             .child(
                 secondary("stop", copy.stream.stop_streaming, HoverStyle::Dismiss)
                     .flex_shrink_0()
                     .text_color(rgb(DANGER))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Back, |this, _, window, cx| {
                         this.stop_host();
-                        // The cue lives here rather than inside stop_host,
-                        // which is also how an update tears the session down on
-                        // its way out. Quitting should not chime.
-                        sound::play(sound::Cue::Ended);
+                        // The screen's Back sound already marks this action
+                        // when haptics are on. Otherwise keep the stream cue.
+                        if !this.audio_haptics || !window.is_window_active() {
+                            sound::play(sound::Cue::Ended);
+                        }
                         cx.notify();
-                    })),
+                    }),
             )
     }
 
@@ -271,11 +274,12 @@ impl Orange {
                             .text_color(rgb(FAINT))
                             .cursor_pointer()
                             .hover(|style| style.text_color(rgb(DANGER)))
+                            .focus(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(DANGER)))
                             .child(copy.stream.close)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_activate(cx, UiCue::Back, move |this, _, _, cx| {
                                 this.stop_watch(index);
                                 cx.notify();
-                            })),
+                            }),
                     )
             })
             .collect::<Vec<_>>();
@@ -321,30 +325,32 @@ impl Orange {
                     copy.stream.watch_another,
                     HoverStyle::Playback,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_activate(cx, None, |this, _, _, cx| {
                     let code = cx
                         .read_from_clipboard()
                         .and_then(|item| item.text())
                         .unwrap_or_default();
                     this.join(code);
                     cx.notify();
-                })),
+                }),
             )
             .child(
-                secondary("back-watching", copy.stream.back, HoverStyle::Navigation).on_click(
-                    cx.listener(|this, _, _, cx| {
+                secondary("back-watching", copy.stream.back, HoverStyle::Navigation).on_activate(
+                    cx,
+                    UiCue::Back,
+                    |this, _, _, cx| {
                         this.screen = Screen::Home;
                         cx.notify();
-                    }),
+                    },
                 ),
             )
             .child(
                 secondary("leave-all", copy.stream.close_all, HoverStyle::Dismiss)
                     .text_color(rgb(DANGER))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_activate(cx, UiCue::Back, |this, _, _, cx| {
                         this.stop_all_watches();
                         cx.notify();
-                    })),
+                    }),
             )
     }
 }

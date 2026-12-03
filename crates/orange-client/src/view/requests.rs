@@ -1,12 +1,13 @@
 //! Incoming and outgoing friend requests share the Home list's scroll area.
 
+use super::ActivateControl;
 use crate::{
     friends::{Action, Contact},
-    sound::HoverStyle,
+    sound::{HoverStyle, UiCue},
     ui::*,
     Orange,
 };
-use gpui::{div, prelude::*, px, rgb, Context, SharedString};
+use gpui::{div, prelude::*, px, Context, SharedString};
 
 impl Orange {
     fn request_row(&self, contact: &Contact, incoming: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -60,16 +61,24 @@ impl Orange {
                         let revision = revision.clone();
                         quiet("request-action", text)
                             .id(SharedString::from(format!("request-{id}-{action:?}")))
-                            .when(!busy, |button| button.with_hover_style(style))
-                            .tab_index(0)
-                            .focus(|style| style.border_color(rgb(ORANGE)))
                             .when(busy, |element| element.opacity(0.5).cursor_default())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.friend_sync.busy() {
-                                    this.change_friend(action, &id, Some(revision.clone()));
-                                }
-                                cx.notify();
-                            }))
+                            .when(!busy, |button| {
+                                let cue = if action == Action::Accept {
+                                    UiCue::Confirm
+                                } else {
+                                    UiCue::Back
+                                };
+                                button.with_hover_style(style).on_activate(
+                                    cx,
+                                    cue,
+                                    move |this, _, _, cx| {
+                                        if !this.friend_sync.busy() {
+                                            this.change_friend(action, &id, Some(revision.clone()));
+                                        }
+                                        cx.notify();
+                                    },
+                                )
+                            })
                     })),
             )
     }

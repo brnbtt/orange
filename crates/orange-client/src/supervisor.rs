@@ -10,7 +10,7 @@
 //! look for the handful of things the UI needs to know.
 
 use crate::session::Friend;
-use crate::sound::{HoverCue, HoverStyle};
+use crate::sound::{self, HoverCue, HoverStyle, UiCue};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read};
@@ -552,10 +552,10 @@ impl Supervisor {
 
         if let Some(stdout) = child.stdout.take() {
             let status = status.clone();
-            let on_hover = matches!(kind, StreamChild::Watch).then_some(crate::sound::hover);
+            let on_cue = matches!(kind, StreamChild::Watch).then_some(play_watch_cue);
             readers.push(std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    read_stdout_line(&line, &status, on_hover);
+                    read_stdout_line(&line, &status, on_cue);
                 }
             }));
         }
@@ -662,20 +662,47 @@ const WATCH_ENDED: &str = "[watch-status] ended";
 const WATCH_ICE_FAILED: &str = "[watch] ice: Failed";
 const WATCH_ICE_CONNECTED: &str = "[watch] ice: Connected";
 const WATCH_ICE_COMPLETED: &str = "[watch] ice: Completed";
-// Matches the desktop-supervised playback marker written by orange watch.
+// Matches the desktop-supervised playback markers written by orange watch.
 const WATCH_HOVER: &str = "[watch-hover]";
+const WATCH_PRESS: &str = "[watch-press]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchCue {
+    Hover(HoverCue),
+    Press(UiCue),
+}
+
+fn play_watch_cue(cue: WatchCue) {
+    match cue {
+        WatchCue::Hover(hover) => sound::hover(hover),
+        WatchCue::Press(press) => sound::interact(press),
+    }
+}
 
 fn read_stdout_line(
     line: &str,
     status: &Arc<Mutex<StreamStatus>>,
-    on_hover: Option<impl FnOnce(HoverCue)>,
+    on_cue: Option<impl FnOnce(WatchCue)>,
 ) {
-    let Some(suffix) = line.strip_prefix(WATCH_HOVER) else {
+    let cue = if let Some(suffix) = line.strip_prefix(WATCH_HOVER) {
+        watch_hover_cue(suffix).map(WatchCue::Hover)
+    } else if let Some(suffix) = line.strip_prefix(WATCH_PRESS) {
+        watch_press_cue(suffix).map(WatchCue::Press)
+    } else {
         return parse_line(line, status);
     };
-    // Hover feedback must not wait for the UI's stream status poll.
-    if let (Some(on_hover), Some(cue)) = (on_hover, watch_hover_cue(suffix)) {
-        on_hover(cue);
+    // Playback feedback must not wait for the UI's stream status poll.
+    if let (Some(on_cue), Some(cue)) = (on_cue, cue) {
+        on_cue(cue);
+    }
+}
+
+fn watch_press_cue(suffix: &str) -> Option<UiCue> {
+    match suffix {
+        " connection-close" | " close" => Some(UiCue::Back),
+        " share-profile" => Some(UiCue::Confirm),
+        " mute" | " volume" | " pin" | " fullscreen" | " roster" => Some(UiCue::Press),
+        _ => None,
     }
 }
 
@@ -1171,29 +1198,32 @@ mod tests {
     }
 
     #[test]
-    fn watch_hover_reaches_the_sound_gate_without_taking_stream_status() {
-        // A hover tick cannot wait behind status parsing or the next UI poll.
+    fn watch_feedback_reaches_the_sound_gate_without_taking_stream_status() {
+        // Hover and press cues cannot wait behind status parsing or the UI poll.
         let status = Arc::new(Mutex::new(StreamStatus::default()));
         let held = status.lock().unwrap();
         let (send, received) = mpsc::channel();
         let reader = std::thread::spawn({
             let status = status.clone();
             move || {
-                read_stdout_line(
-                    "[watch-hover] pin",
-                    &status,
-                    Some(|cue| send.send(cue).unwrap()),
-                );
-                read_stdout_line("[watch-hover] pin", &status, None::<fn(HoverCue)>);
+                for marker in ["[watch-hover] pin", "[watch-press] close"] {
+                    read_stdout_line(marker, &status, Some(|cue| send.send(cue).unwrap()));
+                    read_stdout_line(marker, &status, None::<fn(WatchCue)>);
+                }
             }
         });
         let prompt_delivery = received.recv_timeout(Duration::from_secs(1));
+        let close = received.recv_timeout(Duration::from_secs(1));
         drop(held);
         reader.join().unwrap();
         assert_eq!(
             prompt_delivery,
-            Ok(HoverCue::with_variant(HoverStyle::Control, 43))
+            Ok(WatchCue::Hover(HoverCue::with_variant(
+                HoverStyle::Control,
+                43
+            )))
         );
+        assert_eq!(close, Ok(WatchCue::Press(UiCue::Back)));
     }
 
     #[test]
@@ -1216,7 +1246,7 @@ mod tests {
             read_stdout_line(marker, &status, Some(|hover| cue = Some(hover)));
             assert_eq!(
                 cue,
-                Some(HoverCue::with_variant(style, variant)),
+                Some(WatchCue::Hover(HoverCue::with_variant(style, variant))),
                 "{marker}"
             );
         }
@@ -1237,6 +1267,40 @@ mod tests {
             read_stdout_line(line, &status, Some(|_| panic!("unexpected cue: {line}")));
         }
         assert!(status.lock().unwrap().ended);
+    }
+
+    #[test]
+    fn watch_press_requires_an_exact_action_marker() {
+        let status = Arc::new(Mutex::new(StreamStatus::default()));
+        for (marker, expected) in [
+            ("[watch-press] connection-close", UiCue::Back),
+            ("[watch-press] close", UiCue::Back),
+            ("[watch-press] mute", UiCue::Press),
+            ("[watch-press] volume", UiCue::Press),
+            ("[watch-press] pin", UiCue::Press),
+            ("[watch-press] fullscreen", UiCue::Press),
+            ("[watch-press] roster", UiCue::Press),
+            ("[watch-press] share-profile", UiCue::Confirm),
+        ] {
+            let mut cue = None;
+            read_stdout_line(marker, &status, Some(|received| cue = Some(received)));
+            assert_eq!(cue, Some(WatchCue::Press(expected)), "{marker}");
+        }
+        // Unlike the legacy hover line, a press must name a real activation.
+        for marker in [
+            WATCH_PRESS,
+            "[watch-press] stats",
+            "[watch-press] audio-gap",
+            "[watch-press]  close",
+            "[watch-press] close extra",
+            "debug: [watch-press] close",
+        ] {
+            read_stdout_line(
+                marker,
+                &status,
+                Some(|_| panic!("unexpected cue: {marker}")),
+            );
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub(crate) fn toast_toggle(id: &'static str, glyph: &'static str) -> gpui::State
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(TEXT)))
+        .focus(|style| style.bg(rgb(SURFACE_HOVER)).text_color(rgb(ORANGE)))
         .child(glyph)
 }
 
@@ -108,6 +109,7 @@ pub(crate) fn primary(
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|s| s.bg(rgb(ORANGE_HOT)))
+        .focus(|s| s.bg(rgb(ORANGE_HOT)))
         // Press feedback: without it, a click feels like nothing happened
         // until the screen changes.
         .active(|s| s.bg(rgb(ORANGE_DIM)))
@@ -146,6 +148,7 @@ pub(crate) fn secondary(
         .text_size(px(13.0))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(BORDER_HOVER)))
+        .focus(|s| s.border_color(rgb(ORANGE)))
         .active(|s| s.bg(rgb(BG)))
         .child(content)
 }
@@ -228,6 +231,7 @@ pub(crate) fn ghost(id: &'static str, text: impl Into<SharedString>) -> gpui::St
         .text_color(rgb(ORANGE))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(ORANGE_WASH)).border_color(rgb(ORANGE)))
+        .focus(|s| s.border_color(rgb(ORANGE)).bg(rgb(ORANGE_WASH)))
         .active(|s| s.bg(rgb(BG)))
         .child(text.into())
 }
@@ -262,6 +266,7 @@ pub(crate) fn quiet(id: &'static str, text: impl Into<SharedString>) -> gpui::St
                 .border_color(rgb(ORANGE_DIM))
                 .text_color(rgb(TEXT))
         })
+        .focus(|s| s.border_color(rgb(ORANGE)).text_color(rgb(TEXT)))
         .child(text.into())
 }
 
@@ -415,6 +420,7 @@ pub(crate) fn section_header(
         // made the top of the hierarchy the second-dimmest thing on it.
         .text_color(rgb(ORANGE))
         .hover(|style| style.text_color(rgb(ORANGE_HOT)))
+        .focus(|style| style.bg(rgb(SURFACE_HOVER)))
         .child(accent_rule(12.0))
         .child(div().child(title))
         // The same rule the streaming header uses between its label and its
@@ -452,6 +458,7 @@ pub(crate) fn update_action(
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|style| style.bg(rgb(ORANGE_HOT)))
+        .focus(|style| style.bg(rgb(ORANGE_HOT)))
         .active(|style| style.bg(rgb(ORANGE_DIM)))
         .child(text.into())
 }
@@ -483,6 +490,7 @@ pub(crate) fn option_pill(
                     .text_color(rgb(TEXT))
             })
         })
+        .focus(|style| style.border_color(rgb(if active { TEXT } else { ORANGE })))
         .child(text.into())
 }
 
@@ -635,6 +643,49 @@ pub(crate) fn scroll_fade(scroll: &gpui::ScrollHandle) -> Option<gpui::Div> {
     )
 }
 
+/// Paint inside the scroll viewport after layout, so the fades reflect the
+/// current clipped rows even on the first frame and leave input to the list.
+pub(crate) fn scroll_edge_fades(scroll: &gpui::ScrollHandle) -> impl IntoElement {
+    let scroll = scroll.clone();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let bounds = scroll.bounds();
+            let height = px(20.0).min(bounds.size.height / 2.0);
+            if height <= px(0.0) {
+                return;
+            }
+            let travelled = -scroll.offset().y;
+            let base: gpui::Hsla = rgb(BG).into();
+            for (clipped, y, angle) in [
+                (travelled, bounds.top(), 180.0),
+                (
+                    scroll.max_offset().height - travelled,
+                    bounds.bottom() - height,
+                    0.0,
+                ),
+            ] {
+                if clipped > px(0.5) {
+                    let edge = gpui::Bounds {
+                        origin: gpui::point(bounds.left(), y),
+                        size: gpui::size(bounds.size.width, height),
+                    };
+                    window.paint_quad(gpui::fill(
+                        edge,
+                        gpui::linear_gradient(
+                            angle,
+                            gpui::linear_color_stop(base.opacity(0.88), 0.0),
+                            gpui::linear_color_stop(base.opacity(0.0), 1.0),
+                        ),
+                    ));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 /// A dot that breathes, for "this is live right now".
 pub(crate) fn live_dot(moving: bool) -> impl IntoElement {
     match live_dot_animation(moving) {
@@ -700,6 +751,7 @@ pub(crate) fn titlebar_button(
         .text_color(rgb(MUTED))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(TEXT)))
+        .focus(move |s| s.bg(rgb(hover_bg)).text_color(rgb(ORANGE)))
         .child(glyph)
 }
 

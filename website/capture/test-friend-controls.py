@@ -1,4 +1,4 @@
-"""Verify disclosure and per-friend mute with native mouse and keyboard input."""
+"""Verify the friend menu and per-friend mute with native mouse and keyboard input."""
 import argparse
 import ctypes as C
 from ctypes import wintypes as W
@@ -79,14 +79,15 @@ def menu_has_orange_outline(hwnd, x, y):
     # The upper edge is still visible when the anchored menu opens below it.
     rect = W.RECT(); u.GetClientRect(hwnd, C.byref(rect))
     column = round(x * rect.right / 480)
-    edge = round((y - 13) * rect.bottom / 660)
+    top = round((y - 21) * rect.bottom / 660)
+    bottom = round((y + 21) * rect.bottom / 660)
     dc = u.GetDC(hwnd)
     memory = gdi.CreateCompatibleDC(dc)
     bitmap = gdi.CreateCompatibleBitmap(dc, rect.right, rect.bottom)
     old = gdi.SelectObject(memory, bitmap)
     try:
         assert u.PrintWindow(hwnd, memory, 3), "Could not capture the fixture window"
-        for row in range(edge - 2, edge + 4):
+        for row in range(top, bottom):
             rgb = gdi.GetPixel(memory, column, row)
             red, green = rgb & 255, (rgb >> 8) & 255
             if red >= 185 and red - green >= 80:
@@ -119,17 +120,7 @@ try:
     key(0x12)
     assert u.SetForegroundWindow(hwnd)
     time.sleep(1)
-    code_toggle = (410, 110)
-    first_friend_menu = (434, 197)
-    click(hwnd, *code_toggle)
-    assert preferences()["friends_panel_collapsed"] is True
-    # GPUI already emits clicks for Space/Enter. An extra key handler toggled
-    # twice, leaving the panel unchanged; Rust state-only tests missed it.
-    key(0x20)
-    assert preferences()["friends_panel_collapsed"] is False, "Space toggled twice or did nothing"
-    key(0x0D)
-    assert preferences()["friends_panel_collapsed"] is True, "Enter toggled twice or did nothing"
-    print("PASS: mouse, Space and Enter toggle and persist the panel exactly once")
+    first_friend_menu = (434, 207)
     click(hwnd, *first_friend_menu)
     assert menu_has_orange_outline(hwnd, *first_friend_menu), "Open friend menu has no selected accent"
     key(0x1B)

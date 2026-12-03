@@ -1,8 +1,9 @@
 //! The share picker: the quality choice, the whole-display row, and the grid
 //! of capturable windows.
 
+use super::ActivateControl;
 use crate::{
-    sound::HoverStyle,
+    sound::{HoverStyle, UiCue},
     supervisor::{WindowTarget, QUALITIES},
     ui::*,
     Orange, Screen,
@@ -66,10 +67,10 @@ impl Orange {
                     .child(
                         ghost("refresh", copy.pick.refresh)
                             .with_hover_haptic()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_activate(cx, UiCue::Press, |this, _, _, cx| {
                                 this.refresh_windows();
                                 cx.notify();
-                            })),
+                            }),
                     ),
             )
             .children(
@@ -149,13 +150,15 @@ impl Orange {
                                         // Same rising pitches as the Settings resolution pills.
                                         2 * index as u8,
                                     )
-                                    .on_click(cx.listener(
+                                    .on_activate(
+                                        cx,
+                                        UiCue::Press,
                                         move |this, _, _, cx| {
                                             this.quality = index;
                                             this.save_preferences();
                                             cx.notify();
                                         },
-                                    ))
+                                    )
                                 })
                                 .collect::<Vec<_>>(),
                         ),
@@ -169,10 +172,10 @@ impl Orange {
                     .child(
                         ghost("back", copy.pick.back)
                             .with_hover_style(HoverStyle::Navigation)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_activate(cx, UiCue::Back, |this, _, _, cx| {
                                 this.leave_picker(Screen::Home);
                                 cx.notify();
-                            })),
+                            }),
                     ),
             )
     }
@@ -214,6 +217,7 @@ impl Orange {
             .border_color(rgb(BORDER))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE)))
+            .focus(|s| s.border_color(rgb(ORANGE)))
             .active(|s| s.bg(rgb(BG)).border_color(rgb(ORANGE_DIM)))
             .child(
                 div()
@@ -257,10 +261,10 @@ impl Orange {
                     .group_hover(group, |s| s.opacity(1.0))
                     .child(go_badge()),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_activate(cx, None, move |this, _, _, cx| {
                 this.start_stream(target.clone());
                 cx.notify();
-            }))
+            })
     }
 
     /// One card in the picker grid.
@@ -305,6 +309,7 @@ impl Orange {
             .border_color(rgb(BORDER))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(SURFACE_HOVER)).border_color(rgb(ORANGE)))
+            .focus(|s| s.border_color(rgb(ORANGE)))
             .active(|s| s.bg(rgb(BG)).border_color(rgb(ORANGE_DIM)))
             .child(
                 div()
@@ -402,9 +407,9 @@ impl Orange {
                             .child(meta),
                     ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_activate(cx, None, move |this, _, _, cx| {
                 this.start_stream(target.clone());
                 cx.notify();
-            }))
+            })
     }
 }

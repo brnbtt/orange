@@ -56,6 +56,21 @@ enum Screen {
     Settings,
 }
 
+impl Screen {
+    fn transition_cue(self, to: Self) -> Option<sound::UiCue> {
+        use sound::UiCue::{BackScreen, OpenScreen};
+
+        if self == to {
+            return None;
+        }
+        Some(match (self, to) {
+            (Self::SignedOut, Self::Home) | (Self::Settings, Self::SignedOut) => OpenScreen,
+            (Self::Streaming, Self::Watching) | (_, Self::Home | Self::SignedOut) => BackScreen,
+            (_, Self::PickWindow | Self::Streaming | Self::Watching | Self::Settings) => OpenScreen,
+        })
+    }
+}
+
 struct WatchSession {
     code: String,
     server: String,
@@ -251,7 +266,6 @@ struct Orange {
     requests_open: bool,
     friend_menu: Option<FriendMenu>,
     muted_stream_alert_friend_ids: std::collections::HashSet<String>,
-    friends_panel_collapsed: bool,
     friend_code_help: bool,
     audio_haptics: bool,
     /// Last answer from the relay, keyed by Discord id. Absent means "not
@@ -346,6 +360,18 @@ struct Digest {
 }
 
 impl Orange {
+    fn play_interaction(&self, before: Screen, active: bool, fallback: Option<sound::UiCue>) {
+        // The root focus handle is assigned on the first frame. Check before
+        // that and at the time of the change, so restoring the window never
+        // plays catch-up sounds for transitions that happened in the tray.
+        if !active || self.root_focus.is_none() {
+            return;
+        }
+        if let Some(cue) = before.transition_cue(self.screen).or(fallback) {
+            sound::interact(cue);
+        }
+    }
+
     fn copy(&self) -> &'static i18n::Catalog {
         self.locale.catalog()
     }
@@ -555,12 +581,6 @@ impl Orange {
         self.close_friend_menu();
         self.set_friend_stream_alerts_muted(&friend_id, muted);
         return_focus
-    }
-
-    fn toggle_friends_panel_collapsed(&mut self) {
-        self.friends_panel_collapsed = !self.friends_panel_collapsed;
-        self.friend_code_help = false;
-        self.save_preferences();
     }
 
     fn poll_friends(&mut self) {
@@ -865,13 +885,20 @@ impl Orange {
 }
 
 impl Orange {
-    fn new(cx: &mut Context<Self>, client_available: bool) -> Self {
+    fn new(window: &Window, cx: &mut Context<Self>, client_available: bool) -> Self {
         update::cleanup_helpers();
         // The UI reflects state owned by child processes, so poll rather than
         // trying to push updates across process boundaries.
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             Timer::after(Duration::from_millis(500)).await;
-            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+            if this
+                .update_in(cx, |this, window, cx| {
+                    let before = this.screen;
+                    this.tick(cx);
+                    this.play_interaction(before, window.is_window_active(), None);
+                })
+                .is_err()
+            {
                 break;
             }
         })
@@ -953,7 +980,6 @@ impl Orange {
                 .muted_stream_alert_friend_ids
                 .into_iter()
                 .collect(),
-            friends_panel_collapsed: preferences.friends_panel_collapsed,
             friend_code_help: false,
             audio_haptics: preferences.audio_haptics,
             presence: std::collections::HashMap::new(),
@@ -1337,7 +1363,6 @@ impl Orange {
             own_codes: self.own_codes.clone(),
             friends: self.legacy_friends.clone(),
             friend_accounts: self.friend_accounts.clone(),
-            friends_panel_collapsed: self.friends_panel_collapsed,
             audio_haptics: self.audio_haptics,
             locale: Some(self.locale),
         };
@@ -1780,7 +1805,7 @@ fn main() {
                     is_resizable: false,
                     ..Default::default()
                 },
-                |_, cx| cx.new(|cx| Orange::new(cx, client_available)),
+                |window, cx| cx.new(|cx| Orange::new(window, cx, client_available)),
             )
             .unwrap();
         cx.activate(true);
@@ -1831,6 +1856,7 @@ fn main() {
                             client::show_main_window();
                             let _ = cx.update(|cx| {
                                 let _ = window.update(cx, |view, window, cx| {
+                                    let before = view.screen;
                                     if event == client::ClientEvent::Settings {
                                         if view.screen == Screen::PickWindow {
                                             view.leave_picker(Screen::Settings);
@@ -1841,6 +1867,13 @@ fn main() {
                                     view.logo_epoch = view.logo_epoch.wrapping_add(1);
                                     cx.notify();
                                     window.activate_window();
+                                    if event == client::ClientEvent::Settings {
+                                        view.play_interaction(
+                                            before,
+                                            window.is_window_active(),
+                                            Some(sound::UiCue::Confirm),
+                                        );
+                                    }
                                 });
                             });
                         }
@@ -1869,6 +1902,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_cues_distinguish_entering_and_backing_out() {
+        use sound::UiCue::{BackScreen, OpenScreen};
+
+        assert_eq!(Screen::Home.transition_cue(Screen::Home), None);
+        assert_eq!(
+            Screen::Home.transition_cue(Screen::Settings),
+            Some(OpenScreen)
+        );
+        assert_eq!(
+            Screen::Settings.transition_cue(Screen::Home),
+            Some(BackScreen)
+        );
+        assert_eq!(
+            Screen::PickWindow.transition_cue(Screen::Streaming),
+            Some(OpenScreen)
+        );
+        assert_eq!(
+            Screen::Streaming.transition_cue(Screen::Watching),
+            Some(BackScreen)
+        );
+        assert_eq!(
+            Screen::SignedOut.transition_cue(Screen::Home),
+            Some(OpenScreen)
+        );
+        assert_eq!(
+            Screen::Home.transition_cue(Screen::SignedOut),
+            Some(BackScreen)
+        );
+    }
 
     fn friend_test_app() -> Orange {
         Orange {
@@ -1907,7 +1971,6 @@ mod tests {
             requests_open: false,
             friend_menu: None,
             muted_stream_alert_friend_ids: Default::default(),
-            friends_panel_collapsed: false,
             friend_code_help: false,
             audio_haptics: true,
             presence: Default::default(),
@@ -2737,25 +2800,6 @@ mod tests {
         panic!("icon has no {size}px frame");
     }
 
-    fn most_scanline_runs(image: &image::RgbaImage) -> usize {
-        (0..image.width())
-            .map(|x| {
-                let mut previous = false;
-                let mut runs = 0;
-                for y in 0..image.height() {
-                    let [r, g, b, a] = image.get_pixel(x, y).0;
-                    let orange = r >= 200 && (45..=150).contains(&g) && b <= 80 && a >= 128;
-                    if orange && !previous {
-                        runs += 1;
-                    }
-                    previous = orange;
-                }
-                runs
-            })
-            .max()
-            .unwrap_or_default()
-    }
-
     fn login_session() -> session::Session {
         session::Session {
             name: "Orange User".into(),
@@ -2772,24 +2816,36 @@ mod tests {
     }
 
     #[test]
-    fn app_icon_contains_optically_tuned_windows_frames() {
-        let frames = [
-            (16, 3, 7),
-            (20, 4, 8),
-            (24, 5, 9),
-            (32, 5, 10),
-            (48, 6, 11),
-            (64, 7, 12),
-            (128, 10, 17),
-            (256, 12, 18),
-        ];
-        for (size, minimum, maximum) in frames {
+    fn app_icon_keeps_a_bold_open_mark_across_windows_sizes() {
+        for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
             let frame = icon_frame(size);
-            assert_eq!(frame.dimensions(), (u32::from(size), u32::from(size)));
-            let runs = most_scanline_runs(&frame);
+            let size = u32::from(size);
+            assert_eq!(frame.dimensions(), (size, size));
+
+            let edge = size - 1;
             assert!(
-                (minimum..=maximum).contains(&runs),
-                "{size}px mark has {runs} scanlines"
+                [(0, 0), (0, edge), (edge, 0), (edge, edge)]
+                    .into_iter()
+                    .all(|(x, y)| frame.get_pixel(x, y).0[3] == 0),
+                "{size}px frame should have transparent corners"
+            );
+            assert!(
+                (size / 2..size).all(|x| frame.get_pixel(x, size / 2).0[3] == 0),
+                "{size}px frame should open through to its right edge"
+            );
+
+            // Count the bright, mostly opaque artwork. The old thin lines
+            // occupied less than 8% of the frame and faded on the taskbar.
+            let orange_pixels = frame
+                .pixels()
+                .filter(|pixel| {
+                    let [red, green, blue, alpha] = pixel.0;
+                    alpha >= 224 && red >= 200 && green >= 60 && red > green && green > blue
+                })
+                .count() as u32;
+            assert!(
+                orange_pixels >= size * size / 3,
+                "{size}px mark is too sparse ({orange_pixels} bright orange pixels)"
             );
         }
     }

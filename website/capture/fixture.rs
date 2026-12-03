@@ -135,7 +135,6 @@ fn state() -> Orange {
         requests_open: capture_screen == "requests",
         friend_menu: None,
         muted_stream_alert_friend_ids: Default::default(),
-        friends_panel_collapsed: false,
         friend_code_help: false,
         audio_haptics: true,
         presence: [

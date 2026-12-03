@@ -15,7 +15,12 @@ pub(super) fn close_hit_test(x: f32, y: f32, width: u32, height: u32, dpi: f32) 
     let scale = surface_scale(width, height, dpi);
     let left = width as f32 - (MARGIN + BUTTON) * scale;
     let top = MARGIN * scale;
-    x >= left && x <= left + BUTTON * scale && y >= top && y <= top + BUTTON * scale
+    x >= left.max(0.0)
+        && x <= left + BUTTON * scale
+        && x < width as f32
+        && y >= top
+        && y <= top + BUTTON * scale
+        && y < height as f32
 }
 
 pub(super) fn render(width: u32, height: u32, dpi: f32, stage: ConnectionStage) -> Option<Pixmap> {
@@ -196,5 +201,8 @@ mod tests {
         assert!(close_hit_test(1222.0, 18.0, 1280, 720, 1.0));
         assert!(!close_hit_test(640.0, 360.0, 1280, 720, 1.0));
         assert!(!close_hit_test(1215.0, 65.0, 1280, 720, 1.0));
+        // In a narrow window the close rectangle can start before the clip.
+        assert!(close_hit_test(1.0, 15.0, 30, 30, 1.0));
+        assert!(!close_hit_test(-1.0, 15.0, 30, 30, 1.0));
     }
 }

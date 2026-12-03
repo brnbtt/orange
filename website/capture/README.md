@@ -93,8 +93,7 @@ prevented the native mouse-down default; hit-test assertions alone missed it.
 ## Friend controls regression
 
 Against a current prepared fixture, run `test-friend-controls.py` with the same
-worktree and optional `--binary` arguments. It checks mouse/Space/Enter collapse
-and persisted per-account mute changes. GPUI already emits keyboard clicks;
-adding explicit Enter/Space handlers made the disclosure toggle twice.
+worktree and optional `--binary` arguments. It checks mouse activation, keyboard
+dismissal, and persisted per-account mute changes with Enter and Space.
 Run native input checks separately from the workspace tests, which also open
 Windows and can take focus.

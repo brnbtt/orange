@@ -20,9 +20,33 @@ mod settings;
 mod stream;
 mod toast;
 
-use crate::{ui::*, Orange, Screen};
+use crate::{sound::UiCue, ui::*, Orange, Screen};
 
-use gpui::{div, prelude::*, px, rgb, Context, Window};
+use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, Window};
+
+/// Use GPUI's same activation for the mouse and for Enter/Space on a focused
+/// control. Sound follows the dispatched action, so empty surfaces do not
+/// click and opening a screen does not play an extra button sound.
+trait ActivateControl: StatefulInteractiveElement {
+    fn on_activate(
+        self,
+        cx: &Context<Orange>,
+        cue: impl Into<Option<UiCue>>,
+        action: impl Fn(&mut Orange, &ClickEvent, &mut Window, &mut Context<Orange>) + 'static,
+    ) -> Self {
+        let cue = cue.into();
+        self.tab_index(0)
+            .on_click(cx.listener(move |this, event, window, cx| {
+                let before = this.screen;
+                let active = window.is_window_active();
+                action(this, event, window, cx);
+                cx.stop_propagation();
+                this.play_interaction(before, active, cue);
+            }))
+    }
+}
+
+impl<T: StatefulInteractiveElement> ActivateControl for T {}
 
 /// Per-screen view metadata.
 ///

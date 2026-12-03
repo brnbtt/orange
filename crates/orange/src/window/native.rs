@@ -1,8 +1,10 @@
 use super::{
     connection_surface, fail_fast_native_cleanup, finish_window_startup, CleanupFailure,
-    CleanupResult, HoverEntry, HoverSender, HoverTarget, NativeWindowState, PlaybackProfile,
-    ShutdownEvent, WorkerFinish, ASPECT_MESSAGE, CONNECTION_MESSAGE, PIN_MESSAGE, REVEAL_MESSAGE,
+    CleanupResult, FeedbackKind, FeedbackSender, FeedbackTarget, NativeWindowState,
+    PlaybackFeedback, PlaybackProfile, ShutdownEvent, WorkerFinish, ASPECT_MESSAGE,
+    CONNECTION_MESSAGE, PIN_MESSAGE, REVEAL_MESSAGE,
 };
+use crate::overlay::Activation;
 use anyhow::{bail, Result};
 use std::cell::Cell;
 use std::io::Write;
@@ -29,6 +31,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetri
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     VK_ESCAPE, VK_F11,
+};
+use windows::Win32::UI::Input::{
+    GetCurrentInputMessageSource, IMDT_UNAVAILABLE, IMO_HARDWARE, IMO_INJECTED,
+    INPUT_MESSAGE_SOURCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -111,7 +117,7 @@ pub(super) fn spawn_window(
     overlay: crate::overlay::SharedOverlay,
     connection: Arc<crate::connection::ConnectionTracker>,
     native: Arc<NativeWindowState>,
-    hover: Option<HoverSender>,
+    feedback: Option<FeedbackSender>,
 ) -> Result<SpawnedWindow> {
     let (tx, rx) = mpsc::sync_channel::<Result<isize>>(1);
     let (completion, completed) = mpsc::sync_channel::<CleanupResult>(1);
@@ -130,7 +136,7 @@ pub(super) fn spawn_window(
                 overlay,
                 connection,
                 native.clone(),
-                hover,
+                feedback,
             ) {
                 Ok(hwnd) => {
                     native.install(hwnd.0 as isize);
@@ -163,7 +169,7 @@ struct WindowContext {
     overlay: crate::overlay::SharedOverlay,
     connection: Arc<crate::connection::ConnectionTracker>,
     native: Arc<NativeWindowState>,
-    hover: Option<HoverFeedback>,
+    feedback: Option<ControlFeedback>,
     revealed: std::cell::Cell<bool>,
     profile: PlaybackProfile,
     envelope: std::cell::Cell<(i32, i32)>,
@@ -174,15 +180,15 @@ struct WindowContext {
     restore: std::cell::Cell<Option<(WINDOW_STYLE, RECT)>>,
 }
 
-struct HoverFeedback {
-    sender: HoverSender,
+struct ControlFeedback {
+    sender: FeedbackSender,
     position: Cell<Option<POINT>>,
-    active: Cell<Option<HoverTarget>>,
+    active: Cell<Option<FeedbackTarget>>,
     last_sent: Cell<Option<Instant>>,
 }
 
-impl HoverFeedback {
-    fn new(sender: HoverSender, position: Option<POINT>) -> Self {
+impl ControlFeedback {
+    fn new(sender: FeedbackSender, position: Option<POINT>) -> Self {
         Self {
             sender,
             position: Cell::new(position),
@@ -191,7 +197,7 @@ impl HoverFeedback {
         }
     }
 
-    fn moved(&self, position: POINT, target: Option<HoverTarget>, now: Instant) -> bool {
+    fn moved(&self, position: POINT, target: Option<FeedbackTarget>, now: Instant) -> bool {
         // Windows can send mouse-move messages at a stationary cursor after
         // layout changes. Only real movement into a new affordance ticks.
         if self.position.replace(Some(position)) == Some(position) {
@@ -201,14 +207,17 @@ impl HoverFeedback {
         let Some(target) = target.filter(|&target| previous != Some(target)) else {
             return false;
         };
-        if self
-            .last_sent
-            .get()
-            .is_none_or(|last| now.duration_since(last) >= HOVER_REPORT_INTERVAL)
+        // A pending hover must never occupy the whole feedback queue.
+        if self.sender.capacity() == self.sender.max_capacity()
+            && self
+                .last_sent
+                .get()
+                .is_none_or(|last| now.duration_since(last) >= HOVER_REPORT_INTERVAL)
             && self
                 .sender
-                .try_send(HoverEntry {
-                    entered_at: now,
+                .try_send(PlaybackFeedback {
+                    at: now,
+                    kind: FeedbackKind::Hover,
                     target,
                 })
                 .is_ok()
@@ -218,38 +227,65 @@ impl HoverFeedback {
         true
     }
 
+    fn pressed(&self, target: FeedbackTarget, at: Instant) {
+        let _ = self.sender.try_send(PlaybackFeedback {
+            at,
+            kind: FeedbackKind::Press,
+            target,
+        });
+    }
+
     fn left(&self, nonclient: bool) {
         // Crossing from caption to client (or back) can queue a leave for
         // the region we just left, even while still inside the window.
         if self
             .active
             .get()
-            .is_some_and(|target| (target == HoverTarget::Stats) == nonclient)
+            .is_some_and(|target| (target == FeedbackTarget::Stats) == nonclient)
         {
             self.active.set(None);
         }
     }
 }
 
+unsafe fn input_has_device() -> bool {
+    // Keep press cues on input events, including accessibility input. A
+    // programmatically posted or sent window message has no input device.
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    GetCurrentInputMessageSource(&mut source).is_ok()
+        && matches!(source.originId, IMO_HARDWARE | IMO_INJECTED)
+        && source.deviceType != IMDT_UNAVAILABLE
+}
+
+unsafe fn report_press(hwnd: HWND, target: FeedbackTarget) {
+    with_context(hwnd, |ctx| {
+        if let Some(feedback) = &ctx.feedback {
+            if ctx.native.alive.load(Ordering::Acquire) && input_has_device() {
+                feedback.pressed(target, Instant::now());
+            }
+        }
+    });
+}
+
 fn video_hover_target(
     hwnd: HWND,
     overlay: &crate::overlay::OverlayState,
     point: POINT,
-) -> Option<HoverTarget> {
+) -> Option<FeedbackTarget> {
     let (x, y) = client_to_video(hwnd, point.x as f32, point.y as f32, overlay.display_size())?;
     overlay
         .hover_feedback_target(x, y)
-        .and_then(HoverTarget::from_overlay)
+        .and_then(FeedbackTarget::from_overlay)
 }
 
 unsafe fn report_hover_move(
     hwnd: HWND,
     mut point: POINT,
     nonclient: bool,
-    target: Option<HoverTarget>,
+    target: Option<FeedbackTarget>,
 ) {
     let entered = with_context(hwnd, |ctx| {
-        let Some(hover) = &ctx.hover else {
+        let Some(feedback) = &ctx.feedback else {
             return false;
         };
         if !ctx.native.alive.load(Ordering::Acquire)
@@ -257,7 +293,7 @@ unsafe fn report_hover_move(
         {
             return false;
         }
-        hover.moved(point, target, Instant::now())
+        feedback.moved(point, target, Instant::now())
     });
     if entered == Some(true) {
         let mut tracking = TRACKMOUSEEVENT {
@@ -466,14 +502,16 @@ unsafe fn set_always_on_top(hwnd: HWND, enabled: bool) -> bool {
     .is_ok()
 }
 
-unsafe fn apply_always_on_top(hwnd: HWND, enabled: bool) {
-    if set_always_on_top(hwnd, enabled) {
-        if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
-            if let Ok(mut overlay) = overlay.lock() {
-                overlay.always_on_top = enabled;
-            }
+unsafe fn apply_always_on_top(hwnd: HWND, enabled: bool) -> bool {
+    if !set_always_on_top(hwnd, enabled) {
+        return false;
+    }
+    if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+        if let Ok(mut overlay) = overlay.lock() {
+            overlay.always_on_top = enabled;
         }
     }
+    true
 }
 
 /// Fill the monitor the window is currently on, or go back to where it was.
@@ -481,9 +519,9 @@ unsafe fn apply_always_on_top(hwnd: HWND, enabled: bool) {
 /// Borderless already, so this is only a matter of dropping the resize frame
 /// and taking the monitor's bounds - and of using *this* window's monitor
 /// rather than the primary one, which is the part people notice.
-unsafe fn toggle_fullscreen(hwnd: HWND) {
+unsafe fn toggle_fullscreen(hwnd: HWND) -> bool {
     let Some(restore) = with_context(hwnd, |ctx| ctx.restore.take()) else {
-        return;
+        return false;
     };
     let was_fullscreen = restore.is_some();
 
@@ -509,11 +547,11 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
             ..Default::default()
         };
         if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return;
+            return false;
         }
 
         if with_context(hwnd, |ctx| ctx.restore.set(Some((style, bounds)))).is_none() {
-            return;
+            return false;
         }
         SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !WS_THICKFRAME).0 as isize);
         let screen = info.rcMonitor;
@@ -531,7 +569,7 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
     let Some((overlay, fullscreen)) = with_context(hwnd, |ctx| {
         (ctx.overlay.clone(), ctx.restore.get().is_some())
     }) else {
-        return;
+        return false;
     };
     if let Ok(mut overlay) = overlay.lock() {
         overlay.fullscreen = fullscreen;
@@ -540,10 +578,11 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
     set_corner_style(hwnd, fullscreen);
     if was_fullscreen {
         let Some((width, height)) = with_context(hwnd, |ctx| ctx.source.get()) else {
-            return;
+            return false;
         };
         resize_to_video_aspect(hwnd, width, height);
     }
+    true
 }
 
 /// Map a client point to the sink's PAR-corrected display coordinate space.
@@ -715,7 +754,7 @@ unsafe fn create_window(
     overlay: crate::overlay::SharedOverlay,
     connection: Arc<crate::connection::ConnectionTracker>,
     native: Arc<NativeWindowState>,
-    hover: Option<HoverSender>,
+    feedback: Option<FeedbackSender>,
 ) -> Result<HWND> {
     let instance = GetModuleHandleW(None)?;
     let class_name = w!("orange_viewer");
@@ -776,10 +815,10 @@ unsafe fn create_window(
         overlay,
         connection,
         native,
-        hover: hover.map(|sender| {
+        feedback: feedback.map(|sender| {
             let mut cursor = POINT::default();
             let position = GetCursorPos(&mut cursor).ok().map(|()| cursor);
-            HoverFeedback::new(sender, position)
+            ControlFeedback::new(sender, position)
         }),
         revealed: std::cell::Cell::new(false),
         profile,
@@ -915,6 +954,42 @@ unsafe fn connection_close_hit_test(hwnd: HWND, x: f32, y: f32) -> bool {
     let height = (rect.bottom - rect.top).max(0) as u32;
     let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
     connection_surface::close_hit_test(x, y, width, height, dpi)
+}
+
+unsafe fn close_from_input(hwnd: HWND, target: FeedbackTarget) {
+    if with_context(hwnd, |ctx| ctx.native.alive.load(Ordering::Acquire)) == Some(true)
+        && PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+    {
+        report_press(hwnd, target);
+    }
+}
+
+unsafe fn handle_click(hwnd: HWND, point: POINT) {
+    let (x, y) = (point.x as f32, point.y as f32);
+    if connection_close_hit_test(hwnd, x, y) {
+        close_from_input(hwnd, FeedbackTarget::ConnectionClose);
+        return;
+    }
+    let activation = with_context(hwnd, |ctx| ctx.overlay.clone()).and_then(|overlay| {
+        let mut overlay = overlay.lock().ok()?;
+        let (vx, vy) = client_to_video(hwnd, x, y, overlay.display_size())?;
+        overlay.on_click(vx, vy)
+    });
+    // Outside the overlay lock: changing native window state takes it again.
+    let target = match activation {
+        Some(Activation::Close) => return close_from_input(hwnd, FeedbackTarget::Close),
+        Some(Activation::Pin(enabled)) if apply_always_on_top(hwnd, enabled) => FeedbackTarget::Pin,
+        Some(Activation::Fullscreen) if toggle_fullscreen(hwnd) => FeedbackTarget::Fullscreen,
+        Some(Activation::StartVolumeDrag) => {
+            SetCapture(hwnd);
+            FeedbackTarget::Volume
+        }
+        Some(Activation::Mute) => FeedbackTarget::Mute,
+        Some(Activation::WatchRoster) => FeedbackTarget::Roster,
+        Some(Activation::ShareViewerProfile) => FeedbackTarget::ShareProfile,
+        _ => return,
+    };
+    report_press(hwnd, target);
 }
 
 #[cfg(test)]
@@ -1263,46 +1338,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 }
             }
             WM_LBUTTONDOWN => {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                if connection_close_hit_test(hwnd, x, y) {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    return LRESULT(0);
-                }
-                let mut close = false;
-                let mut fullscreen = false;
-                let mut pin = None;
-                let mut volume_dragging = false;
-                if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
-                    if let Ok(mut overlay) = overlay.lock() {
-                        let video = overlay.display_size();
-                        if let Some((vx, vy)) = client_to_video(hwnd, x, y, video) {
-                            if with_context(hwnd, |_| ()).is_some() {
-                                overlay.on_click(vx, vy);
-                                close = overlay.close_requested;
-                                fullscreen = std::mem::take(&mut overlay.fullscreen_requested);
-                                pin = overlay.pin_requested.take();
-                                volume_dragging = overlay.volume_dragging();
-                            }
-                        }
-                    }
-                }
-                // Outside the lock: changing native window state takes it again.
-                if close {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                } else if let Some(enabled) = pin {
-                    apply_always_on_top(hwnd, enabled);
-                } else if fullscreen {
-                    toggle_fullscreen(hwnd);
-                } else if volume_dragging {
-                    SetCapture(hwnd);
-                }
+                handle_click(hwnd, mouse_point(lparam));
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 let point = mouse_point(lparam);
                 let (mut target, mut dragging) = (None, false);
-                let state = with_context(hwnd, |ctx| (ctx.overlay.clone(), ctx.hover.is_some()));
+                let state = with_context(hwnd, |ctx| (ctx.overlay.clone(), ctx.feedback.is_some()));
                 if let Some((overlay, report_hover)) = state {
                     if let Ok(mut overlay) = overlay.lock() {
                         dragging = overlay.volume_dragging();
@@ -1317,14 +1359,14 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             }
                         } else if report_hover {
                             target = video_hover_target(hwnd, &overlay, point)
-                                .filter(|&target| target != HoverTarget::Stats);
+                                .filter(|&target| target != FeedbackTarget::Stats);
                         }
                     }
                     if report_hover {
                         if !dragging
                             && connection_close_hit_test(hwnd, point.x as f32, point.y as f32)
                         {
-                            target = Some(HoverTarget::ConnectionClose);
+                            target = Some(FeedbackTarget::ConnectionClose);
                         }
                         report_hover_move(hwnd, point, false, target);
                     }
@@ -1333,9 +1375,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_NCMOUSEMOVE => {
                 let screen = mouse_point(lparam);
-                let overlay =
-                    with_context(hwnd, |ctx| ctx.hover.as_ref().map(|_| ctx.overlay.clone()))
-                        .flatten();
+                let overlay = with_context(hwnd, |ctx| {
+                    ctx.feedback.as_ref().map(|_| ctx.overlay.clone())
+                })
+                .flatten();
                 if let Some(overlay) = overlay {
                     let mut point = screen;
                     if wparam.0 == HTCAPTION as usize && ScreenToClient(hwnd, &mut point).as_bool()
@@ -1344,7 +1387,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         // waits for a second overlay lock on caption movement.
                         let target = overlay.try_lock().ok().map(|overlay| {
                             video_hover_target(hwnd, &overlay, point)
-                                .filter(|&target| target == HoverTarget::Stats)
+                                .filter(|&target| target == FeedbackTarget::Stats)
                         });
                         if let Some(target) = target {
                             report_hover_move(hwnd, screen, true, target);
@@ -1357,8 +1400,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
                 with_context(hwnd, |ctx| {
-                    if let Some(hover) = &ctx.hover {
-                        hover.left(msg == WM_NCMOUSELEAVE);
+                    if let Some(feedback) = &ctx.feedback {
+                        feedback.left(msg == WM_NCMOUSELEAVE);
                     }
                 });
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1399,14 +1442,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_KEYDOWN if wparam.0 == VK_F11.0 as usize => {
-                toggle_fullscreen(hwnd);
+                if lparam.0 & (1 << 30) == 0 && toggle_fullscreen(hwnd) {
+                    report_press(hwnd, FeedbackTarget::Fullscreen);
+                }
                 LRESULT(0)
             }
             WM_KEYDOWN if wparam.0 == b'W' as usize && lparam.0 & (1 << 30) == 0 => {
-                if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
-                    if let Ok(mut overlay) = overlay.lock() {
-                        overlay.toggle_watch_roster();
-                    }
+                let activated = with_context(hwnd, |ctx| ctx.overlay.clone())
+                    .and_then(|overlay| overlay.lock().ok().map(|mut o| o.toggle_watch_roster()));
+                if activated == Some(true) {
+                    report_press(hwnd, FeedbackTarget::Roster);
                 }
                 LRESULT(0)
             }
@@ -1422,12 +1467,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // Escape leaves fullscreen if we are in it, and only closes the
             // viewer otherwise. Quitting outright would be a nasty surprise.
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-                let fullscreen =
-                    with_context(hwnd, |ctx| ctx.restore.get().is_some()).unwrap_or(false);
-                if fullscreen {
-                    toggle_fullscreen(hwnd);
-                } else {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                if lparam.0 & (1 << 30) == 0 {
+                    let fullscreen =
+                        with_context(hwnd, |ctx| ctx.restore.get().is_some()).unwrap_or(false);
+                    if fullscreen {
+                        if toggle_fullscreen(hwnd) {
+                            report_press(hwnd, FeedbackTarget::Fullscreen);
+                        }
+                    } else {
+                        close_from_input(hwnd, FeedbackTarget::Close);
+                    }
                 }
                 LRESULT(0)
             }
@@ -1533,9 +1582,9 @@ mod tests {
     use super::{
         aspect_locked_size, classify_wait_result, cleanup_decision, complete_destroyed_window,
         fit_aspect, message_result, should_drain_another_message, CleanupDecision, CompletionAck,
-        HoverEntry, HoverFeedback, HoverTarget, MessageResult, NativeWindowState, WaitResult,
-        WindowLoopState, HOVER_REPORT_INTERVAL, MESSAGE_BATCH_LIMIT, WAIT_FOR_MESSAGES,
-        WINDOW_WAIT_MS,
+        ControlFeedback, FeedbackKind, FeedbackTarget, MessageResult, NativeWindowState,
+        PlaybackFeedback, WaitResult, WindowLoopState, HOVER_REPORT_INTERVAL, MESSAGE_BATCH_LIMIT,
+        WAIT_FOR_MESSAGES, WINDOW_WAIT_MS,
     };
     use crate::window::{
         join_after_worker_completion, CleanupFailure, CleanupResult, WorkerFinish,
@@ -1553,46 +1602,55 @@ mod tests {
     fn hover_reports_moved_entries_and_discards_debounced_or_buffered_entries() {
         // Windows can post mouse moves at a stationary position when the
         // layout changes. Rapid entries should not queue ticks for later.
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
         let position = |x| POINT { x, y: 1 };
-        let hover = HoverFeedback::new(sender, Some(position(0)));
+        let feedback = ControlFeedback::new(sender, Some(position(0)));
         let first = Instant::now();
         let later = first + HOVER_REPORT_INTERVAL;
         let last = later + HOVER_REPORT_INTERVAL;
-        let moved_to = |x, control, now| hover.moved(position(x), control, now);
+        let moved_to = |x, control, now| feedback.moved(position(x), control, now);
 
-        assert!(!moved_to(0, Some(HoverTarget::Close), first));
-        assert!(moved_to(1, Some(HoverTarget::Close), first));
+        assert!(!moved_to(0, Some(FeedbackTarget::Close), first));
+        assert!(moved_to(1, Some(FeedbackTarget::Close), first));
         assert_eq!(
             receiver.try_recv(),
-            Ok(HoverEntry {
-                entered_at: first,
-                target: HoverTarget::Close,
+            Ok(PlaybackFeedback {
+                at: first,
+                kind: FeedbackKind::Hover,
+                target: FeedbackTarget::Close,
             })
         );
-        assert!(!moved_to(2, Some(HoverTarget::Close), first));
-        assert!(moved_to(3, Some(HoverTarget::Pin), first));
-        assert!(!moved_to(4, Some(HoverTarget::Pin), later));
+        assert!(!moved_to(2, Some(FeedbackTarget::Close), first));
+        assert!(moved_to(3, Some(FeedbackTarget::Pin), first));
+        assert!(!moved_to(4, Some(FeedbackTarget::Pin), later));
         assert!(receiver.try_recv().is_err(), "no delayed tick on dwell");
 
         assert!(!moved_to(5, None, later)); // A slider drag suppresses the target.
-        assert!(!moved_to(5, Some(HoverTarget::Volume), later));
-        assert!(moved_to(6, Some(HoverTarget::Stats), later));
-        hover.left(false); // a client-leave message cannot clear caption hover
-        assert!(!moved_to(7, Some(HoverTarget::Stats), last));
-        hover.left(true);
-        assert!(moved_to(8, Some(HoverTarget::Stats), last));
+        assert!(!moved_to(5, Some(FeedbackTarget::Volume), later));
+        assert!(moved_to(6, Some(FeedbackTarget::Stats), later));
+        feedback.left(false); // a client-leave message cannot clear caption hover
+        assert!(!moved_to(7, Some(FeedbackTarget::Stats), last));
+        feedback.left(true);
+        assert!(moved_to(8, Some(FeedbackTarget::Stats), last));
+        // Even while a hover is pending, a real activation gets a slot.
+        feedback.pressed(FeedbackTarget::ConnectionClose, last);
         assert_eq!(
             receiver.try_recv(),
-            Ok(HoverEntry {
-                entered_at: later,
-                target: HoverTarget::Stats,
+            Ok(PlaybackFeedback {
+                at: later,
+                kind: FeedbackKind::Hover,
+                target: FeedbackTarget::Stats,
             })
         );
-        assert!(
-            receiver.try_recv().is_err(),
-            "full channel drops the newer entry"
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(PlaybackFeedback {
+                at: last,
+                kind: FeedbackKind::Press,
+                target: FeedbackTarget::ConnectionClose,
+            })
         );
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

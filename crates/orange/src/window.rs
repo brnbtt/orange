@@ -107,16 +107,32 @@ const ASPECT_MESSAGE: u32 = WM_APP + 2;
 const CONNECTION_MESSAGE: u32 = WM_APP + 3;
 const PIN_MESSAGE: u32 = WM_APP + 4;
 const WORKER_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
-type HoverSender = tokio::sync::mpsc::Sender<HoverEntry>;
+type FeedbackSender = tokio::sync::mpsc::Sender<PlaybackFeedback>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HoverEntry {
-    pub(crate) entered_at: Instant,
-    pub(crate) target: HoverTarget,
+pub(crate) struct PlaybackFeedback {
+    pub(crate) at: Instant,
+    pub(crate) kind: FeedbackKind,
+    pub(crate) target: FeedbackTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HoverTarget {
+pub(crate) enum FeedbackKind {
+    Hover,
+    Press,
+}
+
+impl FeedbackKind {
+    pub(crate) fn marker(self) -> &'static str {
+        match self {
+            Self::Hover => "[watch-hover]",
+            Self::Press => "[watch-press]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedbackTarget {
     ConnectionClose,
     Close,
     Mute,
@@ -128,7 +144,7 @@ pub(crate) enum HoverTarget {
     ShareProfile,
 }
 
-impl HoverTarget {
+impl FeedbackTarget {
     fn from_overlay(control: Control) -> Option<Self> {
         Some(match control {
             Control::Close => Self::Close,
@@ -364,9 +380,9 @@ impl PlaybackWindow {
     pub(crate) fn spawn_watch(
         title: &str,
         profile: PlaybackProfile,
-        hover: Option<HoverSender>,
+        feedback: Option<FeedbackSender>,
     ) -> Result<Self> {
-        Self::spawn_with_envelope(title, profile, profile.envelope(), hover)
+        Self::spawn_with_envelope(title, profile, profile.envelope(), feedback)
     }
 
     /// The design harness can request a particular shell size while retaining
@@ -384,7 +400,7 @@ impl PlaybackWindow {
         title: &str,
         profile: PlaybackProfile,
         envelope: (i32, i32),
-        hover: Option<HoverSender>,
+        feedback: Option<FeedbackSender>,
     ) -> Result<Self> {
         let connection = Arc::new(ConnectionTracker::default());
         let mut state = crate::overlay::OverlayState::with_connection(profile, connection.clone());
@@ -398,7 +414,7 @@ impl PlaybackWindow {
             overlay.clone(),
             connection.clone(),
             native.clone(),
-            hover,
+            feedback,
         )?;
         Ok(Self {
             handle: PlaybackWindowHandle {

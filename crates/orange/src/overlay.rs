@@ -69,6 +69,17 @@ impl Control {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activation {
+    Mute,
+    StartVolumeDrag,
+    Pin(bool),
+    Fullscreen,
+    Close,
+    WatchRoster,
+    ShareViewerProfile,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Hit {
     control: Control,
@@ -126,9 +137,6 @@ pub struct OverlayState {
     hits: Vec<Hit>,
     /// Cached rasterisation, invalidated when anything visible changes.
     cache: Option<((u64, u32), gst_video::VideoOverlayComposition)>,
-    pub close_requested: bool,
-    pub fullscreen_requested: bool,
-    pub pin_requested: Option<bool>,
     /// Hold the controls open instead of hiding them. Only the design harness
     /// sets this; chasing a fading overlay with the mouse makes layout work
     /// impossible.
@@ -180,9 +188,6 @@ impl OverlayState {
             hot: None,
             hits: Vec::new(),
             cache: None,
-            close_requested: false,
-            fullscreen_requested: false,
-            pin_requested: None,
             pinned: false,
         }
     }
@@ -330,12 +335,18 @@ impl OverlayState {
             .filter(|roster| !roster.others.is_empty() || roster.can_share_profile)
     }
 
-    pub(crate) fn toggle_watch_roster(&mut self) {
-        if self.displayed_watch_roster().is_some() && self.connection_stage().is_none() {
-            self.wake();
-            self.watch_roster_open = !self.watch_roster_open;
-            self.cache = None;
+    pub(crate) fn toggle_watch_roster(&mut self) -> bool {
+        if self.displayed_watch_roster().is_none() || self.connection_stage().is_some() {
+            return false;
         }
+        self.wake();
+        self.watch_roster_open = !self.watch_roster_open;
+        self.cache = None;
+        // The W shortcut can wake the overlay at any size, but there is no
+        // actionable roster affordance in a layout too small to draw it.
+        self.hits
+            .iter()
+            .any(|hit| hit.control == Control::WatchRoster)
     }
 
     pub(crate) fn take_share_viewer_profile_request(&mut self) -> Option<bool> {
@@ -353,6 +364,10 @@ impl OverlayState {
     }
 
     fn hit_at(&self, x: f32, y: f32, visible: bool) -> Option<Hit> {
+        let (width, height) = self.display_size();
+        if x < 0.0 || x >= width as f32 || y < 0.0 || y >= height as f32 {
+            return None;
+        }
         self.hits
             .iter()
             .find(|h| h.contains(x, y) && (visible || !h.control.is_roster()))
@@ -365,7 +380,12 @@ impl OverlayState {
         let control = self.hit_at(x, y, self.visible())?.control;
         match control {
             Control::AudioGap => None,
-            Control::ShareViewerProfile if self.shareable_watch_roster().is_none() => None,
+            Control::ShareViewerProfile
+                if self.share_viewer_profile_requested.is_some()
+                    || self.shareable_watch_roster().is_none() =>
+            {
+                None
+            }
             _ => Some(control),
         }
     }
@@ -397,33 +417,43 @@ impl OverlayState {
         previous != self.hot
     }
 
-    /// Handle a click in display coordinates.
-    pub fn on_click(&mut self, x: f32, y: f32) {
+    /// Return the control that accepted a click in display coordinates.
+    pub(crate) fn on_click(&mut self, x: f32, y: f32) -> Option<Activation> {
+        if self.volume_dragging || self.connection_stage().is_some() {
+            return None;
+        }
         let visible = self.visible();
         self.wake();
-        let Some(hit) = self.hit_at(x, y, visible) else {
-            return;
-        };
-        match hit.control {
-            Control::Mute => self.muted = !self.muted,
-            Control::Close => self.close_requested = true,
-            Control::Pin => self.pin_requested = Some(!self.always_on_top),
-            Control::Fullscreen => self.fullscreen_requested = true,
-            Control::Stats | Control::AudioGap => {}
-            Control::WatchRoster => self.toggle_watch_roster(),
+        let hit = self.hit_at(x, y, visible)?;
+        let activation = match hit.control {
+            Control::Mute => {
+                self.muted = !self.muted;
+                Activation::Mute
+            }
+            Control::Close => Activation::Close,
+            Control::Pin => Activation::Pin(!self.always_on_top),
+            Control::Fullscreen => Activation::Fullscreen,
+            Control::Stats | Control::AudioGap => return None,
+            Control::WatchRoster if self.toggle_watch_roster() => Activation::WatchRoster,
+            Control::WatchRoster => return None,
             Control::ShareViewerProfile => {
-                if let Some(roster) = self.shareable_watch_roster() {
-                    self.share_viewer_profile_requested = Some(!roster.sharing_profile);
+                if self.share_viewer_profile_requested.is_some() {
+                    return None;
                 }
+                let enabled = !self.shareable_watch_roster()?.sharing_profile;
+                self.share_viewer_profile_requested = Some(enabled);
+                Activation::ShareViewerProfile
             }
             Control::VolumeTrack => {
                 let t = ((x - hit.x) / hit.w).clamp(0.0, 1.0);
                 self.volume = t as f64;
                 self.muted = false;
                 self.volume_dragging = true;
+                Activation::StartVolumeDrag
             }
-        }
+        };
         self.cache = None;
+        Some(activation)
     }
 
     /// Whether the audio cluster should show its slider. Hovering either the
@@ -620,13 +650,29 @@ mod tests {
             h: 40.0,
         });
 
-        state.on_click(30.0, 40.0);
-        assert_eq!(state.pin_requested, Some(true));
+        assert_eq!(state.on_click(30.0, 40.0), Some(Activation::Pin(true)));
 
         state.always_on_top = true;
-        state.pin_requested = None;
-        state.on_click(30.0, 40.0);
-        assert_eq!(state.pin_requested, Some(false));
+        assert_eq!(state.on_click(30.0, 40.0), Some(Activation::Pin(false)));
+    }
+
+    #[test]
+    fn clipped_and_decorative_hits_cannot_activate_a_control() {
+        // A hit rectangle can overlap the letterbox after a size change. The
+        // status chip and the mute-to-slider corridor also have hit geometry.
+        let mut state = state();
+        for control in [Control::Mute, Control::Stats, Control::AudioGap] {
+            state.hits = vec![Hit {
+                control,
+                x: -10.0,
+                y: 0.0,
+                w: 40.0,
+                h: 40.0,
+            }];
+            assert_eq!(state.on_click(-5.0, 10.0), None);
+            let expected = (control == Control::Mute).then_some(Activation::Mute);
+            assert_eq!(state.on_click(5.0, 10.0), expected);
+        }
     }
 
     #[test]

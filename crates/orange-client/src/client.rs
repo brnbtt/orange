@@ -6,7 +6,7 @@
 //! Clicks are reported back through a channel rather than touching the UI
 //! directly, so the GPUI side stays in charge of its own state.
 
-use crate::sound::{HoverCue, HoverStyle};
+use crate::sound::{self, HoverCue, HoverStyle, UiCue};
 use crate::{i18n::Locale, ui};
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
@@ -1020,6 +1020,9 @@ unsafe fn show_menu(hwnd: HWND, anchor: Option<WPARAM>) {
 
     // TrackPopupMenu is finished and its HMENU is gone before a command can
     // trigger GPUI or start closing the tray worker.
+    if let Some(cue) = menu_selection_cue(command).filter(|_| icon_added) {
+        sound::interact(cue);
+    }
     match command {
         ID_SHOW => emit(hwnd, ClientEvent::Show),
         ID_SETTINGS => emit(hwnd, ClientEvent::Settings),
@@ -1047,6 +1050,15 @@ unsafe fn show_menu(hwnd: HWND, anchor: Option<WPARAM>) {
     }
 }
 
+fn menu_selection_cue(command: u32) -> Option<UiCue> {
+    match command {
+        ID_SHOW => Some(UiCue::Confirm),
+        ID_QUIT => Some(UiCue::Back),
+        // Settings gets its cue from the GPUI screen transition.
+        _ => None,
+    }
+}
+
 struct PopupMenu(HMENU);
 
 impl Drop for PopupMenu {
@@ -1065,7 +1077,7 @@ struct MenuHover {
 fn play_menu_hovers(entries: Receiver<MenuHover>) {
     while let Ok(entry) = entries.recv() {
         if entry.entered_at.elapsed() <= Duration::from_millis(100) {
-            crate::sound::hover(entry.cue);
+            sound::hover(entry.cue);
         }
     }
 }

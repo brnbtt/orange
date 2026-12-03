@@ -5,7 +5,12 @@
 
 mod dither;
 
-use crate::{sound::HoverStyle, ui::*, update, NoticeKind, Orange};
+use super::ActivateControl;
+use crate::{
+    sound::{HoverStyle, UiCue},
+    ui::*,
+    update, NoticeKind, Orange,
+};
 
 use gpui::{div, point, prelude::*, px, rgb, BoxShadow, Context, FontWeight, Hsla, Window};
 
@@ -104,10 +109,10 @@ impl Orange {
                 .child(
                     toast_toggle("dismiss-error", "\u{2715}")
                         .with_hover_style(HoverStyle::Dismiss)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_activate(cx, UiCue::Back, |this, _, _, cx| {
                             this.clear_error();
                             cx.notify();
-                        })),
+                        }),
                 ),
         )
     }
@@ -171,10 +176,14 @@ impl Orange {
                         }),
                 )
                 .children(action.filter(|_| !collapsed).map(|text| {
-                    update_action("apply-update", text).on_click(cx.listener(|this, _, _, cx| {
-                        this.updates.request_update();
-                        cx.notify();
-                    }))
+                    update_action("apply-update", text).on_activate(
+                        cx,
+                        UiCue::Confirm,
+                        |this, _, _, cx| {
+                            this.updates.request_update();
+                            cx.notify();
+                        },
+                    )
                 }))
                 .child(
                     toast_toggle(
@@ -182,10 +191,18 @@ impl Orange {
                         if collapsed { "\u{25be}" } else { "\u{25b4}" },
                     )
                     .with_hover_style(HoverStyle::Navigation)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.update_collapsed = !this.update_collapsed;
-                        cx.notify();
-                    })),
+                    .on_activate(
+                        cx,
+                        if collapsed {
+                            UiCue::OpenScreen
+                        } else {
+                            UiCue::BackScreen
+                        },
+                        |this, _, _, cx| {
+                            this.update_collapsed = !this.update_collapsed;
+                            cx.notify();
+                        },
+                    ),
                 ),
         )
     }
