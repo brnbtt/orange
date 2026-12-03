@@ -443,11 +443,16 @@ pub(in crate::overlay) struct CachedComposition {
     /// `OverlayState::render_key` for everything except the live mark.
     pub(in crate::overlay) key: u64,
     /// The live mark's quantized beat.
-    pulse: u32,
+    pub(in crate::overlay) pulse: u32,
     pub(in crate::overlay) composition: gst_video::VideoOverlayComposition,
     /// Index of the status cluster's rectangle: the only artwork the breath
     /// changes.
     status: Option<usize>,
+}
+
+/// Quantize the live mark's breath once for both painting and idle refresh.
+pub(super) fn live_beat_step(phase: Option<f32>) -> u32 {
+    phase.map_or(0, |phase| (phase * BEAT_STEPS) as u32)
 }
 
 /// Rasterise the controls and wrap them as an overlay composition.
@@ -480,12 +485,11 @@ fn render_controls(state: &mut OverlayState) -> Option<gst_video::VideoOverlayCo
     let alpha = state.opacity();
     let pulse = state.live_phase();
     let key = state.render_key(connection, alpha);
-    // The beat is kept out of `key` because idle redraws compare only the
-    // key: decorative breathing rides on incoming frames without keeping a
-    // stalled source's presentation active forever. It advances in steps
-    // fine enough for the ripple to travel smoothly, and each step repaints
-    // only the status pill.
-    let pulse_step = pulse.map_or(0, |phase| (phase * BEAT_STEPS) as u32);
+    // Keep the beat out of the full-layout key: the idle-refresh worker checks
+    // it separately and replays the last GPU frame only when this small status
+    // texture changes. That keeps the live mark moving when capture has no new
+    // desktop pixels, without repainting the rest of the overlay.
+    let pulse_step = live_beat_step(pulse);
     let layout = Layout {
         frame: (vw as f32, vh as f32),
         render_scale: state.scale(),

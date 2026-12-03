@@ -908,10 +908,12 @@ impl OverlayState {
     }
 
     fn needs_idle_redraw(&self) -> bool {
+        let live_beat = raster::live_beat_step(self.live_phase());
         self.revealing()
             || self.roster_close_due(Instant::now())
             || self.cache.as_ref().is_none_or(|cached| {
                 cached.key != self.render_key(self.connection_stage(), self.opacity())
+                    || cached.pulse != live_beat
             })
     }
 }
@@ -946,6 +948,36 @@ mod tests {
         state.video = (1920, 1080);
         state.client = (1280, 720);
         state
+    }
+
+    #[test]
+    fn a_live_status_beat_requests_an_idle_redraw_without_invalidating_the_layout() {
+        // A static desktop supplies no new buffers to animate the live mark;
+        // compare its small cached beat separately from the full layout key.
+        gstreamer::init().unwrap();
+        let mut state = state();
+        state.pinned = true;
+        state.born = Instant::now() - Duration::from_millis(210);
+        raster::render(&mut state).expect("the status cluster should render");
+        let cached = state
+            .cache
+            .as_ref()
+            .expect("render should cache the composition");
+        let key = cached.key;
+        let beat = cached.pulse;
+
+        assert!(!state.needs_idle_redraw());
+
+        state.born = Instant::now() - Duration::from_millis(250);
+        assert_eq!(state.render_key(None, state.opacity()), key);
+        assert_ne!(raster::live_beat_step(state.live_phase()), beat);
+        assert!(state.needs_idle_redraw());
+
+        // Reduced-motion users keep the same still mark without scheduling a
+        // periodic presentation redraw.
+        state.animations_enabled = false;
+        raster::render(&mut state).expect("the still status cluster should render");
+        assert!(!state.needs_idle_redraw());
     }
 
     #[test]

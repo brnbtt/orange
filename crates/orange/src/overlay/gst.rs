@@ -223,13 +223,13 @@ mod tests {
     }
 
     #[test]
-    fn last_picture_recomposes_the_fade_when_live_input_stops() {
+    fn last_picture_recomposes_live_overlay_animations_when_input_stops() {
         check_idle_fade(false);
     }
 
     #[test]
     #[ignore = "requires a visible Windows desktop and D3D11 hardware"]
-    fn d3d11_presents_idle_overlay_fades_without_another_source_frame() {
+    fn d3d11_presents_live_overlay_animations_without_another_source_frame() {
         check_idle_fade(true);
     }
 
@@ -296,8 +296,13 @@ mod tests {
             .add_probe(gst::PadProbeType::BUFFER, move |_, probe| {
                 if let Some(gst::PadProbeData::Buffer(frame)) = &probe.data {
                     let state = overlay.lock().unwrap();
-                    let rectangles = state.cache.as_ref().unwrap().composition.n_rectangles();
-                    let _ = output.send((frame.pts(), state.opacity(), rectangles));
+                    let composition = &state.cache.as_ref().unwrap().composition;
+                    let rectangles = composition.n_rectangles();
+                    let sequences = composition
+                        .iter()
+                        .map(|rectangle| rectangle.seqnum())
+                        .collect::<Vec<_>>();
+                    let _ = output.send((frame.pts(), state.opacity(), rectangles, sequences));
                 }
                 gst::PadProbeReturn::Ok
             })
@@ -314,8 +319,8 @@ mod tests {
         assert_eq!(real_frame.0, Some(gst::ClockTime::ZERO));
         assert!(real_frame.2 > 1);
 
-        // The source is still playing but never sends a second frame. Both
-        // halves of the fade must reach the sink on untimed local redraws.
+        // The source is still playing but never sends a second frame. The fade
+        // and live status beat must reach the sink on untimed local redraws.
         let deadline = Instant::now()
             + crate::overlay::HIDE_AFTER
             + crate::overlay::FADE_IN
@@ -324,12 +329,14 @@ mod tests {
         let mut increasing = false;
         let mut decreasing = false;
         let mut previous = real_frame.1;
+        let settled_sequences;
         loop {
-            let (pts, opacity, rectangles) = received
+            let (pts, opacity, rectangles, sequences) = received
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap();
             assert_eq!(pts, None);
             if rectangles == 1 {
+                settled_sequences = sequences;
                 break;
             }
             increasing |= opacity > previous + 0.02;
@@ -337,10 +344,15 @@ mod tests {
             previous = opacity;
         }
         assert!(increasing && decreasing);
-        assert!(matches!(
-            received.recv_timeout(Duration::from_millis(150)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
+        // Once the controls have faded, only the small live-status texture
+        // changes. Its pulse must still reach the sink without another source
+        // frame; otherwise the animation freezes on an idle desktop.
+        let (pts, _, rectangles, sequences) = received
+            .recv_timeout(Duration::from_millis(200))
+            .expect("the live status beat should redraw over the last picture");
+        assert_eq!(pts, None);
+        assert_eq!(rectangles, 1);
+        assert_ne!(sequences, settled_sequences);
         let snapshot = serde_json::to_value(progress.snapshot()).unwrap();
         assert_eq!(snapshot["video_sink_input"]["buffers"], 1);
         if hardware {

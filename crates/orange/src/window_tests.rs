@@ -247,6 +247,27 @@ fn connection_window_reveals_and_responds_before_any_video_sink_attaches() {
 }
 
 #[test]
+fn joining_window_shows_local_feedback_without_media_or_host_setup() {
+    // The Join path creates this window before GStreamer initialization and
+    // before run_watch opens a signaling connection.
+    let owner = PlaybackWindow::spawn_connecting(
+        "orange immediate join feedback test",
+        PlaybackProfile::FriendViewer { cascade: 0 },
+    )
+    .unwrap();
+    let handle = owner.handle();
+    let hwnd = handle.hwnd().expect("window did not publish its HWND");
+
+    assert_eq!(
+        handle.connection_stage(),
+        Some(ConnectionStage::JoiningRoom)
+    );
+    assert!(wait_until_visible(hwnd));
+    assert!(handle.is_responsive());
+    shutdown_hidden(owner);
+}
+
+#[test]
 fn connection_surface_is_actually_presented_to_the_native_client() {
     let owner = hidden_window("orange native connection paint test");
     let handle = owner.handle();

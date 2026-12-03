@@ -305,6 +305,17 @@ impl PlaybackWindow {
         Self::spawn_with_envelope(title, profile, profile.envelope())
     }
 
+    /// Show local connection feedback before initializing GStreamer or
+    /// contacting the host. A slow plugin scan or network must not leave Join
+    /// looking like it did nothing.
+    pub fn spawn_connecting(title: &str, profile: PlaybackProfile) -> Result<Self> {
+        let playback = Self::spawn(title, profile)?;
+        let handle = playback.handle();
+        handle.begin_connection();
+        handle.reveal();
+        Ok(playback)
+    }
+
     /// The design harness can request a particular shell size while retaining
     /// the friend-viewer presentation and interaction behavior.
     pub fn spawn_preview(title: &str, width: i32, height: i32) -> Result<Self> {

@@ -461,7 +461,6 @@ fn run(cli: Cli) -> Result<()> {
             cascade,
             profile,
         } => {
-            gst::init()?;
             let output = match out {
                 Some(path) => webrtc::Output::File(path),
                 None => {
@@ -469,11 +468,16 @@ fn run(cli: Cli) -> Result<()> {
                         PlaybackKind::Friend => window::PlaybackProfile::FriendViewer { cascade },
                         PlaybackKind::Monitor => window::PlaybackProfile::LiveMonitor,
                     };
-                    let playback =
-                        window::PlaybackWindow::spawn(watch_window_title(), playback_profile)?;
+                    // Reveal the local joining surface before GStreamer scans
+                    // plugins or any signaling request can wait on the host.
+                    let playback = window::PlaybackWindow::spawn_connecting(
+                        watch_window_title(),
+                        playback_profile,
+                    )?;
                     webrtc::Output::Window(playback)
                 }
             };
+            gst::init()?;
             runtime()?.block_on(peer::run_watch(&code, &server, output))
         }
         Command::Troubleshoot { server } => runtime()?.block_on(troubleshoot::run(&server)),
