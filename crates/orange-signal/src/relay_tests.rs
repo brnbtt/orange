@@ -8,6 +8,38 @@ use serde_json::Value;
 use std::time::Duration;
 
 #[test]
+fn hosting_collision_preserves_live_room_and_uses_next_code() {
+    let (messages, _rx) = mpsc::channel(1);
+    let (disconnect, _disconnect_rx) = tokio::sync::watch::channel(false);
+    let mut rooms = HashMap::from([(
+        "ABC-234".to_string(),
+        Room {
+            host: Some(Tx {
+                messages,
+                disconnect,
+            }),
+            host_name: Some("existing host".into()),
+            diagnostic_session: "existing session".into(),
+            viewers: HashMap::new(),
+            ..Room::default()
+        },
+    )]);
+    let mut codes = ["ABC-234", "XYZ-789"].into_iter();
+
+    let code = insert_room_with_code(&mut rooms, Room::default(), || {
+        codes.next().expect("code generator exhausted").to_string()
+    });
+
+    assert_eq!(code, "XYZ-789");
+    assert_eq!(rooms.len(), 2);
+    let existing = rooms.get("ABC-234").expect("existing room was removed");
+    assert!(existing.host.is_some());
+    assert_eq!(existing.host_name.as_deref(), Some("existing host"));
+    assert_eq!(existing.diagnostic_session, "existing session");
+    assert!(rooms.contains_key("XYZ-789"));
+}
+
+#[test]
 fn relay_outbound_queue_is_bounded() {
     let (messages, _rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
     let (disconnect, disconnect_rx) = tokio::sync::watch::channel(false);

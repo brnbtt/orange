@@ -230,11 +230,12 @@ host client            relay                       viewer client
 - Stream presence uses a separate bounded HTTP long-poll: `wait=20` opts into
   a `revision` in the response, and `since=<revision>` waits for the caller's
   visible snapshot to change. The relay checks in-memory room state every
-  250 ms during the wait, releases the social I/O permit while idle, and
-  rechecks authentication and relationships before returning. Idle waits do
-  not issue Azure Table queries. Legacy requests retain their original JSON;
-  clients talking to an older relay retain 15-second polling. Faster discovery
-  requires both the updated relay and updated desktop client.
+  250 ms during the wait, skipping the check without taking the room lock
+  when the table's change count has not moved, releases the social I/O permit
+  while idle, and rechecks authentication and relationships before returning.
+  Idle waits do not issue Azure Table queries. Legacy requests retain their
+  original JSON; clients talking to an older relay retain 15-second polling.
+  Faster discovery requires both the updated relay and updated desktop client.
   Already-admitted waits queue up to five seconds for a social I/O permit on
   refresh, so a burst of simultaneous wakeups does not immediately reject
   everyone beyond the 32 active readers.
