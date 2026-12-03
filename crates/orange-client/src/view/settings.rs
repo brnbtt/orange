@@ -14,7 +14,7 @@ use gpui::{div, prelude::*, px, rgb, Context, FontWeight, SharedString};
 
 /// Choice keys for `Orange::choice_motion`. Quality is shared with the share
 /// picker, which edits the same preference.
-const QUALITY: &str = "quality";
+pub(super) const QUALITY: &str = "quality";
 const FRAME_RATE: &str = "frame-rate";
 const LANGUAGE: &str = "language";
 const SOUNDS: &str = "interface-sounds";
@@ -307,7 +307,7 @@ impl Orange {
         let text = action
             .or_else(|| self.updates.settings_busy_label(copy))
             .unwrap_or(copy.update.check_now);
-        let button = quiet(
+        let button = row_action(
             "check-updates",
             stable_label(
                 text,
@@ -318,9 +318,7 @@ impl Orange {
                     copy.update.downloading_short,
                 ],
             ),
-        )
-        .h(px(30.0))
-        .px_3();
+        );
         let button = if action.is_some() {
             button
                 .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
@@ -348,9 +346,7 @@ impl Orange {
             copy.settings.diagnostics,
             copy.settings.logs_recent,
             Some(
-                quiet("open-diagnostics", copy.settings.open_folder)
-                    .h(px(30.0))
-                    .px_3()
+                row_action("open-diagnostics", copy.settings.open_folder)
                     .on_activate(cx, None, |this, _, _, cx| {
                         this.open_diagnostics();
                         cx.notify();
@@ -376,7 +372,7 @@ impl Orange {
         } else {
             copy.settings.troubleshoot
         };
-        let button = quiet(
+        let button = row_action(
             "run-troubleshoot",
             stable_label(
                 action_label,
@@ -387,9 +383,7 @@ impl Orange {
                     copy.settings.run_again,
                 ],
             ),
-        )
-        .h(px(30.0))
-        .px_3();
+        );
         let button = if cancelling {
             inert(button).into_any_element()
         } else {
@@ -578,7 +572,7 @@ impl Orange {
                 content.child(label(message, if success { SUCCESS } else { DANGER }).text_xs());
         }
 
-        let send = quiet(
+        let send = row_action(
             "send-troubleshoot-report",
             stable_label(
                 if cancelling {
@@ -597,9 +591,7 @@ impl Orange {
                     copy.settings.stopping,
                 ],
             ),
-        )
-        .h(px(30.0))
-        .px_3();
+        );
         let send = if running || sending || sent || cancelling {
             inert(send).into_any_element()
         } else {
@@ -609,13 +601,14 @@ impl Orange {
             })
             .into_any_element()
         };
-        let copy_report = quiet("copy-troubleshoot", copy.settings.copy_report)
-            .h(px(30.0))
-            .px_3()
-            .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+        let copy_report = row_action("copy-troubleshoot", copy.settings.copy_report).on_activate(
+            cx,
+            UiCue::Confirm,
+            |this, _, _, cx| {
                 this.copy_troubleshoot_report(cx);
                 cx.notify();
-            });
+            },
+        );
 
         let upload_message = upload_state.message_for(copy).map(|message| {
             let color = match upload_state {

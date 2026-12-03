@@ -124,6 +124,27 @@ pub(crate) fn primary(
         })
 }
 
+/// `primary` at the size of a row rather than a screen: Join on a live
+/// friend, Send request on a friend offer.
+pub(crate) fn compact_primary(
+    id: impl Into<gpui::ElementId>,
+    content: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(rgb(ORANGE))
+        .text_color(rgb(INK))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(ORANGE_HOT)))
+        .focus_ring(|style| style.bg(rgb(ORANGE_HOT)))
+        .child(content)
+}
+
 pub(crate) fn secondary(id: &'static str, content: impl IntoElement) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -240,7 +261,10 @@ pub(crate) fn ghost(id: &'static str, text: impl Into<SharedString>) -> gpui::St
 /// Neutral rather than orange, unlike `ghost`: several of these can be on
 /// screen at once, and the board's own first rule is that orange is an accent
 /// and not the dominant colour.
-pub(crate) fn quiet(id: &'static str, content: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn quiet(
+    id: impl Into<gpui::ElementId>,
+    content: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         // Without this a long description in the same row squeezes the action
@@ -265,6 +289,15 @@ pub(crate) fn quiet(id: &'static str, content: impl IntoElement) -> gpui::Statef
         })
         .focus_ring(|s| s.border_color(rgb(ORANGE)).text_color(rgb(TEXT)))
         .child(content)
+}
+
+/// `quiet` at the height of `ghost`, for the action at the end of a settings
+/// row or one sitting beside a `ghost`, so neighbouring buttons line up.
+pub(crate) fn row_action(
+    id: impl Into<gpui::ElementId>,
+    content: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    quiet(id, content).h(px(30.0)).px_3()
 }
 
 /// A settings row: a title with supporting text, and an action on the right.
@@ -502,7 +535,8 @@ pub(crate) fn segment(
 }
 
 /// An on/off switch. The knob slides and the orange fill fades in under it
-/// when `origin` says it was just flipped; otherwise it is drawn at rest.
+/// when `just_flipped` says the user just changed it; otherwise it is drawn at
+/// rest, so opening Settings never replays an old flip.
 pub(crate) fn switch(id: &'static str, on: bool, just_flipped: bool) -> gpui::Stateful<gpui::Div> {
     const WIDTH: f32 = 38.0;
     const KNOB: f32 = 16.0;
@@ -760,7 +794,8 @@ pub(crate) fn live_dot(moving: bool) -> impl IntoElement {
 
 fn live_dot_animation(moving: bool) -> Option<Animation> {
     // A repeating animation invalidates the entire screen, even though this
-    // dot is tiny. Use the same active-window gate as the grid and logo aura.
+    // dot is tiny. Use the same active-window gate as the ambient field and
+    // the logo aura.
     moving.then(|| {
         Animation::new(motion::BREATH)
             .repeat()
