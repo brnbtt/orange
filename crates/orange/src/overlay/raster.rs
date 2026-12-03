@@ -3,6 +3,7 @@ use gstreamer_video as gst_video;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
 use super::{Control, Hit, OverlayState};
+use crate::connection::ConnectionStage;
 use crate::text::{self, Weight};
 
 mod roster;
@@ -300,10 +301,6 @@ fn speaker(pixmap: &mut Pixmap, x: f32, y: f32, s: f32, muted: bool, level: f32,
     draw_svg_icon(pixmap, x, y, s, speaker_icon(muted, level), color);
 }
 
-fn cross(pixmap: &mut Pixmap, x: f32, y: f32, s: f32, color: Color) {
-    draw_svg_icon(pixmap, x, y, s, Icon::Close, color);
-}
-
 /// The live dot.
 ///
 /// A filled circle and nothing else. This was briefly a crescent inside
@@ -311,25 +308,6 @@ fn cross(pixmap: &mut Pixmap, x: f32, y: f32, s: f32, color: Color) {
 /// competing with the one word the chip exists to say.
 fn live_mark(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: Color) {
     circle(pixmap, cx, cy, radius, color);
-}
-
-fn expand(pixmap: &mut Pixmap, x: f32, y: f32, s: f32, exiting: bool, color: Color) {
-    draw_svg_icon(
-        pixmap,
-        x,
-        y,
-        s,
-        if exiting {
-            Icon::ArrowsIn
-        } else {
-            Icon::ArrowsOut
-        },
-        color,
-    );
-}
-
-fn pin(pixmap: &mut Pixmap, x: f32, y: f32, s: f32, color: Color) {
-    draw_svg_icon(pixmap, x, y, s, Icon::Pin, color);
 }
 
 // --- layout -----------------------------------------------------------------
@@ -368,6 +346,50 @@ fn cluster(
     })
 }
 
+/// Where one render places and paints its clusters.
+///
+/// Placement is in sink display coordinates; painting is at the output's
+/// physical DPI. If both used video scale, tiny-skia's antialiasing would be
+/// filtered again when the sink fits the stream to the window, which softens
+/// every icon.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// The sink's display frame, in display pixels.
+    frame: (f32, f32),
+    /// Display pixels per logical pixel.
+    render_scale: f32,
+    /// Raster pixels per logical pixel.
+    raster_scale: f32,
+    /// The controls' fade. The live monitor's status chip ignores it.
+    alpha: f32,
+}
+
+impl Layout {
+    fn logical_width(self) -> f32 {
+        self.frame.0 / self.render_scale
+    }
+}
+
+/// The last composition handed to the sink and what it was drawn from.
+pub(in crate::overlay) struct CachedComposition {
+    /// `OverlayState::render_key` for everything except the live dot.
+    pub(in crate::overlay) key: u64,
+    /// The live dot's quantized breath.
+    pulse: u32,
+    pub(in crate::overlay) composition: gst_video::VideoOverlayComposition,
+    /// Index of the status chip's rectangle: the only artwork the breath
+    /// changes.
+    status: Option<usize>,
+}
+
+fn hot_alpha(state: &OverlayState, control: Control) -> f32 {
+    if state.hot == Some(control) {
+        1.0
+    } else {
+        0.94
+    }
+}
+
 /// Rasterise the controls and wrap them as an overlay composition.
 ///
 /// Hidden controls become one transparent pixel. The element's `draw` signal
@@ -390,12 +412,31 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     } else {
         0.0
     };
-    // Let decorative breathing ride on incoming frames without keeping a
+    let key = state.render_key(connection, alpha);
+    // The breath is kept out of `key` because idle redraws compare only the
+    // key: decorative breathing rides on incoming frames without keeping a
     // stalled source's presentation active forever.
-    let signature = (state.render_key(connection, alpha), (pulse * 20.0) as u32);
-    if let Some((cached, composition)) = &state.cache {
-        if *cached == signature {
-            return Some(composition.clone());
+    let pulse_step = (pulse * 20.0) as u32;
+    let layout = Layout {
+        frame: (vw as f32, vh as f32),
+        render_scale: state.scale(),
+        raster_scale: state.dpi.max(1.0),
+        alpha,
+    };
+    let breathing_status = match &state.cache {
+        Some(cached) if cached.key == key => {
+            if cached.pulse == pulse_step {
+                return Some(cached.composition.clone());
+            }
+            cached.status
+        }
+        _ => None,
+    };
+    if let Some(index) = breathing_status {
+        if let Some(composition) =
+            repaint_status(state, index, connection, layout, pulse, pulse_step)
+        {
+            return Some(composition);
         }
     }
 
@@ -405,460 +446,45 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     if alpha == 0.0 && !persistent_live {
         state.scrims = ScrimCache::default();
         let composition = transparent_composition()?;
-        state.cache = Some((signature, composition.clone()));
+        state.cache = Some(CachedComposition {
+            key,
+            pulse: pulse_step,
+            composition: composition.clone(),
+            status: None,
+        });
         return Some(composition);
     }
 
-    let status_alpha = if persistent_live { 1.0 } else { alpha };
-    // Placement is in sink display coordinates; painting is at the output's physical
-    // DPI. If both use video scale, tiny-skia's antialiasing is filtered again
-    // when the sink fits the stream to the window, which softens every icon.
-    let render_scale = state.scale();
-    let raster_scale = state.dpi.max(1.0);
-    let (fw, fh) = (vw as f32, vh as f32);
-    let logical_width = fw / render_scale;
-
-    let ink = rgba(CREAM, alpha);
-    let status_ink = rgba(CREAM, status_alpha);
     let mut hits: Vec<Hit> = Vec::new();
     let mut panels: Vec<Panel> = Vec::new();
-
-    let hot_alpha = |control: Control| {
-        if state.hot == Some(control) {
-            1.0
-        } else {
-            0.94
-        }
-    };
-
-    // --- status, top-left ---------------------------------------------------
-    // A compact stream mark at rest; hovering expands into real receive data.
-    {
-        let expanded = status_expanded(state.hot == Some(Control::Stats));
-        let has_text = (expanded || persistent_live) && text::available();
-        let received = if expanded && has_text {
-            state.quality_label(connection)
-        } else {
-            String::new()
-        };
-        let quality = if persistent_live {
-            "LIVE"
-        } else {
-            received.as_str()
-        };
-        let mut detail = if expanded && has_text {
-            let detail = state.detail_label(connection);
-            if persistent_live {
-                Some(match detail {
-                    Some(detail) => format!("{received}  \u{00b7}  {detail}"),
-                    None => received.clone(),
-                })
-            } else {
-                detail
-            }
-        } else {
-            None
-        };
-        // Logical dimensions first; each is independently converted for the
-        // destination rectangle and for the source pixmap.
-        let h = if persistent_live { 28.0 } else { CHIP };
-        let leading = h;
-        let show_label = (expanded || persistent_live) && has_text;
-        let label_gap = if persistent_live { 4.0 } else { 8.0 };
-        let end_pad = if persistent_live { 10.0 } else { PAD };
-        let max_w = status_max_width(logical_width).max(h);
-        let label_size = LABEL * raster_scale;
-        let measure = |detail: Option<&String>| {
-            let mut width = text::width(quality, label_size, Weight::Semibold) / raster_scale;
-            if let Some(detail) = detail {
-                width += text::width(
-                    &format!("  \u{00b7}  {detail}"),
-                    label_size,
-                    Weight::Regular,
-                ) / raster_scale;
-            }
-            width
-        };
-        let mut text_w = if show_label {
-            measure(detail.as_ref())
-        } else {
-            0.0
-        };
-        if expanded && persistent_live && leading + label_gap + text_w + end_pad > max_w {
-            detail = Some(received.clone());
-            text_w = measure(detail.as_ref());
-        }
-        if expanded && leading + label_gap + text_w + end_pad > max_w {
-            detail = None;
-            text_w = measure(None);
-        }
-        let w = if show_label {
-            (leading + label_gap + text_w + end_pad).min(max_w)
-        } else {
-            h
-        };
-        // Centred on the close button's axis rather than sharing its top
-        // edge: the chip is shorter, and aligning tops leaves it looking
-        // like it slipped.
-        let x = MARGIN * render_scale;
-        let y = (MARGIN + (BUTTON - h) / 2.0) * render_scale;
-
-        if let Some(p) = cluster(
-            x,
-            y,
-            w * render_scale,
-            h * render_scale,
-            w * raster_scale,
-            h * raster_scale,
-            |pixmap| {
-                let (raster_w, raster_h) = (w * raster_scale, h * raster_scale);
-                if persistent_live {
-                    tinted_panel(
-                        pixmap,
-                        raster_w,
-                        raster_h,
-                        10.0 * raster_scale,
-                        state.vignette_tint,
-                        status_alpha,
-                    );
-                }
-                // Centred in the leading box, so the label always clears it
-                // whatever height the chip is.
-                let lead = leading * raster_scale;
-                live_mark(
-                    pixmap,
-                    lead / 2.0,
-                    raster_h / 2.0,
-                    dot_radius(h) * raster_scale,
-                    rgba(ORANGE, status_alpha * pulse),
-                );
-                if !show_label {
-                    return;
-                }
-                let baseline = raster_h / 2.0 + text::cap_height(label_size) / 2.0;
-                let mut caret = status_text_origin(leading, label_gap, raster_scale);
-                text::draw(
-                    pixmap,
-                    caret,
-                    baseline,
-                    quality,
-                    label_size,
-                    Weight::Semibold,
-                    if persistent_live {
-                        rgba(ORANGE, status_alpha)
-                    } else {
-                        status_ink
-                    },
-                );
-                if let Some(detail) = &detail {
-                    caret += text::width(quality, label_size, Weight::Semibold);
-                    let joined = format!("  \u{00b7}  {detail}");
-                    text::draw(
-                        pixmap,
-                        caret,
-                        baseline,
-                        &joined,
-                        label_size,
-                        Weight::Regular,
-                        rgba(CREAM, 0.88 * status_alpha),
-                    );
-                }
-            },
-        ) {
-            panels.push(p);
-            hits.push(Hit {
-                control: Control::Stats,
-                x,
-                y,
-                w: w * render_scale,
-                h: h * render_scale,
-            });
-        }
-    }
+    place(
+        &mut panels,
+        &mut hits,
+        status_chip(state, connection, layout, pulse),
+    );
     let status_end = panels.len();
-
-    // --- close, top-right ---------------------------------------------------
-    // Where a window's close button would be, since this frame has no title
-    // bar of its own. Tinted red on hover: it ends the session.
     if alpha > 0.0 {
-        let (w, h) = (BUTTON * render_scale, BUTTON * render_scale);
-        let (x, y) = (fw - MARGIN * render_scale - w, MARGIN * render_scale);
-        let hovered = state.hot == Some(Control::Close);
-        if let Some(p) = cluster(
-            x,
-            y,
-            w,
-            h,
-            BUTTON * raster_scale,
-            BUTTON * raster_scale,
-            |pixmap| {
-                let w = BUTTON * raster_scale;
-                let h = w;
-                let icon = ICON * raster_scale;
-                let control_radius = CONTROL_RADIUS * raster_scale;
-                if hovered {
-                    fill_round(
-                        pixmap,
-                        0.0,
-                        0.0,
-                        w,
-                        h,
-                        control_radius,
-                        rgba(DANGER, 0.16 * alpha),
-                    );
-                }
-                let color = if hovered { rgba(DANGER, alpha) } else { ink };
-                cross(pixmap, (w - icon) / 2.0, (h - icon) / 2.0, icon, color);
-            },
-        ) {
-            panels.push(p);
-            hits.push(Hit {
-                control: Control::Close,
-                x,
-                y,
-                w,
-                h,
-            });
-        }
+        close_button(state, layout, &mut panels, &mut hits);
     }
-
     let roster_menu = if connection.is_none() && alpha > 0.0 {
         roster::render(
             state,
             &mut panels,
             &mut hits,
-            (fw, fh),
-            (render_scale, raster_scale),
+            layout.frame,
+            (layout.render_scale, layout.raster_scale),
             alpha,
         )
     } else {
         None
     };
     let top_end = panels.len();
-
-    // --- audio, bottom-left -------------------------------------------------
-    // A speaker on its own until pointed at, then the slider grows out of it
-    // to the right. The volume control is the one thing a viewer actually
-    // reaches for, so it gets the largest target of the four.
     if alpha > 0.0 {
-        let track = audio_track_width(logical_width);
-        let open = state.audio_open() && track >= 36.0;
-        let gap = 12.0;
-        let h = BUTTON;
-        // The slider grows out to the right of the speaker, which stays
-        // exactly where it was. Recentring the icon in a wider pill would
-        // make it jump sideways under the cursor that just opened it.
-        let w = if open {
-            BUTTON + gap + track + PAD
-        } else {
-            BUTTON
-        };
-        let x = MARGIN * render_scale;
-        let y = fh - (MARGIN + h) * render_scale;
-
-        let level = if state.muted {
-            0.0
-        } else {
-            state.volume as f32
-        };
-        let muted = state.muted;
-
-        if let Some(p) = cluster(
-            x,
-            y,
-            w * render_scale,
-            h * render_scale,
-            w * raster_scale,
-            h * raster_scale,
-            |pixmap| {
-                let w = w * raster_scale;
-                let h = h * raster_scale;
-                let button = BUTTON * raster_scale;
-                let gap = gap * raster_scale;
-                let track = track * raster_scale;
-                let icon = ICON * raster_scale;
-                if open || state.hot == Some(Control::Mute) {
-                    fill_round(pixmap, 0.0, 0.0, w, h, h * 0.36, rgba(CREAM, 0.08 * alpha));
-                }
-                speaker(
-                    pixmap,
-                    (button - icon) / 2.0,
-                    (h - icon) / 2.0,
-                    icon,
-                    muted,
-                    level,
-                    rgba(CREAM, hot_alpha(Control::Mute) * alpha),
-                );
-                if !open {
-                    return;
-                }
-                let tx = button + gap;
-                let th = TRACK_HEIGHT * raster_scale;
-                let ty = h / 2.0 - th / 2.0;
-                fill_round(
-                    pixmap,
-                    tx,
-                    ty,
-                    track,
-                    th,
-                    th / 2.0,
-                    rgba(CREAM, 0.40 * alpha),
-                );
-                if level > 0.0 {
-                    fill_round(
-                        pixmap,
-                        tx,
-                        ty,
-                        track * level,
-                        th,
-                        th / 2.0,
-                        rgba(ORANGE, alpha),
-                    );
-                }
-                circle(
-                    pixmap,
-                    tx + track * level,
-                    h / 2.0,
-                    KNOB * raster_scale,
-                    rgba(CREAM, alpha),
-                );
-            },
-        ) {
-            panels.push(p);
-            hits.push(Hit {
-                control: Control::Mute,
-                x,
-                y,
-                w: BUTTON * render_scale,
-                h: h * render_scale,
-            });
-            if open {
-                hits.push(Hit {
-                    control: Control::VolumeTrack,
-                    x: x + (BUTTON + gap) * render_scale,
-                    y,
-                    w: track * render_scale,
-                    h: h * render_scale,
-                });
-            }
-            let gap_width = audio_gap_width(open, gap, track, logical_width);
-            if gap_width > 0.0 {
-                hits.push(Hit {
-                    control: Control::AudioGap,
-                    x: x + BUTTON * render_scale,
-                    y,
-                    w: gap_width * render_scale,
-                    h: h * render_scale,
-                });
-            }
-        }
+        audio_cluster(state, layout, &mut panels, &mut hits);
     }
     let audio_end = panels.len();
-
-    // --- view, bottom-right -------------------------------------------------
-    // Pin sits beside fullscreen so the two window-level controls stay grouped.
-    let audio_displaces_view_controls =
-        state.audio_open() && logical_width < MARGIN * 2.0 + BUTTON * 3.0 + 20.0 + PAD + TRACK;
-    if alpha > 0.0 && !audio_displaces_view_controls {
-        let (w, h) = (BUTTON * render_scale, BUTTON * render_scale);
-        let x = fw - (MARGIN + BUTTON * 2.0 + 8.0) * render_scale;
-        let y = fh - (MARGIN + BUTTON) * render_scale;
-        let active = state.always_on_top;
-        let hovered = state.hot == Some(Control::Pin);
-        if let Some(p) = cluster(
-            x,
-            y,
-            w,
-            h,
-            BUTTON * raster_scale,
-            BUTTON * raster_scale,
-            |pixmap| {
-                let w = BUTTON * raster_scale;
-                let icon = ICON * raster_scale;
-                let radius = CONTROL_RADIUS * raster_scale;
-                if active || hovered {
-                    fill_round(
-                        pixmap,
-                        0.0,
-                        0.0,
-                        w,
-                        w,
-                        radius,
-                        rgba(if active { ORANGE } else { CREAM }, 0.10 * alpha),
-                    );
-                }
-                pin(
-                    pixmap,
-                    (w - icon) / 2.0,
-                    (w - icon) / 2.0,
-                    icon,
-                    rgba(
-                        if active { ORANGE } else { CREAM },
-                        hot_alpha(Control::Pin) * alpha,
-                    ),
-                );
-            },
-        ) {
-            panels.push(p);
-            hits.push(Hit {
-                control: Control::Pin,
-                x,
-                y,
-                w,
-                h,
-            });
-        }
-    }
-
-    // Fullscreen remains the right-most control, where video players put it.
-    if alpha > 0.0 && !audio_displaces_view_controls {
-        let (w, h) = (BUTTON * render_scale, BUTTON * render_scale);
-        let x = fw - (MARGIN + BUTTON) * render_scale;
-        let y = fh - (MARGIN + BUTTON) * render_scale;
-        let exiting = state.fullscreen;
-        let hovered = state.hot == Some(Control::Fullscreen);
-        if let Some(p) = cluster(
-            x,
-            y,
-            w,
-            h,
-            BUTTON * raster_scale,
-            BUTTON * raster_scale,
-            |pixmap| {
-                let w = BUTTON * raster_scale;
-                let h = w;
-                let icon = ICON * raster_scale;
-                let control_radius = CONTROL_RADIUS * raster_scale;
-                if hovered {
-                    fill_round(
-                        pixmap,
-                        0.0,
-                        0.0,
-                        w,
-                        h,
-                        control_radius,
-                        rgba(CREAM, 0.10 * alpha),
-                    );
-                }
-                expand(
-                    pixmap,
-                    (w - icon) / 2.0,
-                    (h - icon) / 2.0,
-                    icon,
-                    exiting,
-                    rgba(CREAM, hot_alpha(Control::Fullscreen) * alpha),
-                );
-            },
-        ) {
-            panels.push(p);
-            hits.push(Hit {
-                control: Control::Fullscreen,
-                x,
-                y,
-                w,
-                h,
-            });
-        }
+    if alpha > 0.0 {
+        view_controls(state, layout, &mut panels, &mut hits);
     }
 
     if alpha == 0.0 && persistent_live {
@@ -872,6 +498,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     }
     state.hits = hits;
 
+    let (fw, fh) = layout.frame;
     let status = if persistent_live {
         &[][..]
     } else {
@@ -889,17 +516,459 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
             corner,
             controls,
             (fw, fh),
-            render_scale,
+            layout.render_scale,
             state.vignette_tint,
             (alpha * 64.0) as u8,
         ));
     }
+    // The status chip, when drawn, is always the first panel.
+    let status = (status_end > 0).then_some(rectangles.len());
     for panel in panels.into_iter().chain(roster_menu) {
         rectangles.push(panel.into_rectangle()?);
     }
     let composition = gst_video::VideoOverlayComposition::new(rectangles.iter()).ok()?;
-    state.cache = Some((signature, composition.clone()));
+    state.cache = Some(CachedComposition {
+        key,
+        pulse: pulse_step,
+        composition: composition.clone(),
+        status,
+    });
     Some(composition)
+}
+
+/// Replace only the status chip when nothing but the live dot's breath moved.
+///
+/// The breath crosses a quantization step about fourteen times a second
+/// while the controls are shown, and the live monitor's chip breathes even
+/// when they are hidden. Every other rectangle is unchanged artwork, yet each
+/// step used to repaint them all on the streaming thread and hand D3D11 a new
+/// texture to upload for each one. Reusing the rectangles keeps their
+/// textures too.
+fn repaint_status(
+    state: &mut OverlayState,
+    index: usize,
+    connection: Option<ConnectionStage>,
+    layout: Layout,
+    pulse: f32,
+    pulse_step: u32,
+) -> Option<gst_video::VideoOverlayComposition> {
+    let cached = state.cache.as_ref()?;
+    let key = cached.key;
+    let mut rectangles: Vec<_> = cached.composition.iter().collect();
+    // Same key, so the chip's geometry and hit rectangle are unchanged.
+    let (chip, _) = status_chip(state, connection, layout, pulse)?;
+    *rectangles.get_mut(index)? = chip.into_rectangle()?;
+    let composition = gst_video::VideoOverlayComposition::new(rectangles.iter()).ok()?;
+    state.cache = Some(CachedComposition {
+        key,
+        pulse: pulse_step,
+        composition: composition.clone(),
+        status: Some(index),
+    });
+    Some(composition)
+}
+
+/// Status, top-left: a compact stream mark at rest; hovering expands it into
+/// real receive data. The live monitor's chip is always shown and says LIVE.
+fn status_chip(
+    state: &OverlayState,
+    connection: Option<ConnectionStage>,
+    layout: Layout,
+    pulse: f32,
+) -> Option<(Panel, Hit)> {
+    let Layout {
+        render_scale,
+        raster_scale,
+        alpha,
+        ..
+    } = layout;
+    let persistent_live = state.profile.persistent_live_status();
+    let status_alpha = if persistent_live { 1.0 } else { alpha };
+    let status_ink = rgba(CREAM, status_alpha);
+    let expanded = status_expanded(state.hot == Some(Control::Stats));
+    let has_text = (expanded || persistent_live) && text::available();
+    let received = if expanded && has_text {
+        state.quality_label(connection)
+    } else {
+        String::new()
+    };
+    let quality = if persistent_live {
+        "LIVE"
+    } else {
+        received.as_str()
+    };
+    let mut detail = if expanded && has_text {
+        let detail = state.detail_label(connection);
+        if persistent_live {
+            Some(match detail {
+                Some(detail) => format!("{received}  \u{00b7}  {detail}"),
+                None => received.clone(),
+            })
+        } else {
+            detail
+        }
+    } else {
+        None
+    };
+    // Logical dimensions first; each is independently converted for the
+    // destination rectangle and for the source pixmap.
+    let h = if persistent_live { 28.0 } else { CHIP };
+    let leading = h;
+    let show_label = (expanded || persistent_live) && has_text;
+    let label_gap = if persistent_live { 4.0 } else { 8.0 };
+    let end_pad = if persistent_live { 10.0 } else { PAD };
+    let max_w = status_max_width(layout.logical_width()).max(h);
+    let label_size = LABEL * raster_scale;
+    let measure = |detail: Option<&String>| {
+        let mut width = text::width(quality, label_size, Weight::Semibold) / raster_scale;
+        if let Some(detail) = detail {
+            width += text::width(
+                &format!("  \u{00b7}  {detail}"),
+                label_size,
+                Weight::Regular,
+            ) / raster_scale;
+        }
+        width
+    };
+    let mut text_w = if show_label {
+        measure(detail.as_ref())
+    } else {
+        0.0
+    };
+    if expanded && persistent_live && leading + label_gap + text_w + end_pad > max_w {
+        detail = Some(received.clone());
+        text_w = measure(detail.as_ref());
+    }
+    if expanded && leading + label_gap + text_w + end_pad > max_w {
+        detail = None;
+        text_w = measure(None);
+    }
+    let w = if show_label {
+        (leading + label_gap + text_w + end_pad).min(max_w)
+    } else {
+        h
+    };
+    // Centred on the close button's axis rather than sharing its top
+    // edge: the chip is shorter, and aligning tops leaves it looking
+    // like it slipped.
+    let x = MARGIN * render_scale;
+    let y = (MARGIN + (BUTTON - h) / 2.0) * render_scale;
+
+    let panel = cluster(
+        x,
+        y,
+        w * render_scale,
+        h * render_scale,
+        w * raster_scale,
+        h * raster_scale,
+        |pixmap| {
+            let (raster_w, raster_h) = (w * raster_scale, h * raster_scale);
+            if persistent_live {
+                tinted_panel(
+                    pixmap,
+                    raster_w,
+                    raster_h,
+                    10.0 * raster_scale,
+                    state.vignette_tint,
+                    status_alpha,
+                );
+            }
+            // Centred in the leading box, so the label always clears it
+            // whatever height the chip is.
+            let lead = leading * raster_scale;
+            live_mark(
+                pixmap,
+                lead / 2.0,
+                raster_h / 2.0,
+                dot_radius(h) * raster_scale,
+                rgba(ORANGE, status_alpha * pulse),
+            );
+            if !show_label {
+                return;
+            }
+            let baseline = raster_h / 2.0 + text::cap_height(label_size) / 2.0;
+            let mut caret = status_text_origin(leading, label_gap, raster_scale);
+            text::draw(
+                pixmap,
+                caret,
+                baseline,
+                quality,
+                label_size,
+                Weight::Semibold,
+                if persistent_live {
+                    rgba(ORANGE, status_alpha)
+                } else {
+                    status_ink
+                },
+            );
+            if let Some(detail) = &detail {
+                caret += text::width(quality, label_size, Weight::Semibold);
+                let joined = format!("  \u{00b7}  {detail}");
+                text::draw(
+                    pixmap,
+                    caret,
+                    baseline,
+                    &joined,
+                    label_size,
+                    Weight::Regular,
+                    rgba(CREAM, 0.88 * status_alpha),
+                );
+            }
+        },
+    )?;
+    let hit = Hit {
+        control: Control::Stats,
+        x,
+        y,
+        w: w * render_scale,
+        h: h * render_scale,
+    };
+    Some((panel, hit))
+}
+
+fn place(panels: &mut Vec<Panel>, hits: &mut Vec<Hit>, placed: Option<(Panel, Hit)>) {
+    if let Some((panel, hit)) = placed {
+        panels.push(panel);
+        hits.push(hit);
+    }
+}
+
+/// One square button: an optional rounded backdrop behind a single glyph.
+fn icon_button(
+    layout: Layout,
+    (x, y): (f32, f32),
+    control: Control,
+    backdrop: Option<Color>,
+    icon: Icon,
+    ink: Color,
+) -> Option<(Panel, Hit)> {
+    let size = BUTTON * layout.render_scale;
+    let raster = BUTTON * layout.raster_scale;
+    let panel = cluster(x, y, size, size, raster, raster, |pixmap| {
+        let glyph = ICON * layout.raster_scale;
+        if let Some(backdrop) = backdrop {
+            let radius = CONTROL_RADIUS * layout.raster_scale;
+            fill_round(pixmap, 0.0, 0.0, raster, raster, radius, backdrop);
+        }
+        let inset = (raster - glyph) / 2.0;
+        draw_svg_icon(pixmap, inset, inset, glyph, icon, ink);
+    })?;
+    let hit = Hit {
+        control,
+        x,
+        y,
+        w: size,
+        h: size,
+    };
+    Some((panel, hit))
+}
+
+/// Close, top-right: where a window's close button would be, since this
+/// frame has no title bar of its own. Tinted red on hover: it ends the
+/// session.
+fn close_button(
+    state: &OverlayState,
+    layout: Layout,
+    panels: &mut Vec<Panel>,
+    hits: &mut Vec<Hit>,
+) {
+    let Layout {
+        frame: (fw, _),
+        render_scale,
+        alpha,
+        ..
+    } = layout;
+    let x = fw - MARGIN * render_scale - BUTTON * render_scale;
+    let y = MARGIN * render_scale;
+    let hovered = state.hot == Some(Control::Close);
+    let button = icon_button(
+        layout,
+        (x, y),
+        Control::Close,
+        hovered.then(|| rgba(DANGER, 0.16 * alpha)),
+        Icon::Close,
+        rgba(if hovered { DANGER } else { CREAM }, alpha),
+    );
+    place(panels, hits, button);
+}
+
+/// Audio, bottom-left: a speaker on its own until pointed at, then the
+/// slider grows out of it to the right. The volume control is the one thing
+/// a viewer actually reaches for, so it gets the largest target of the four.
+fn audio_cluster(
+    state: &OverlayState,
+    layout: Layout,
+    panels: &mut Vec<Panel>,
+    hits: &mut Vec<Hit>,
+) {
+    let Layout {
+        frame: (_, fh),
+        render_scale,
+        raster_scale,
+        alpha,
+    } = layout;
+    let logical_width = layout.logical_width();
+    let track = audio_track_width(logical_width);
+    let open = state.audio_open() && track >= 36.0;
+    let gap = 12.0;
+    let h = BUTTON;
+    // The slider grows out to the right of the speaker, which stays
+    // exactly where it was. Recentring the icon in a wider pill would
+    // make it jump sideways under the cursor that just opened it.
+    let w = if open {
+        BUTTON + gap + track + PAD
+    } else {
+        BUTTON
+    };
+    let x = MARGIN * render_scale;
+    let y = fh - (MARGIN + h) * render_scale;
+
+    let level = if state.muted {
+        0.0
+    } else {
+        state.volume as f32
+    };
+    let muted = state.muted;
+
+    let Some(panel) = cluster(
+        x,
+        y,
+        w * render_scale,
+        h * render_scale,
+        w * raster_scale,
+        h * raster_scale,
+        |pixmap| {
+            let w = w * raster_scale;
+            let h = h * raster_scale;
+            let button = BUTTON * raster_scale;
+            let gap = gap * raster_scale;
+            let track = track * raster_scale;
+            let icon = ICON * raster_scale;
+            if open || state.hot == Some(Control::Mute) {
+                fill_round(pixmap, 0.0, 0.0, w, h, h * 0.36, rgba(CREAM, 0.08 * alpha));
+            }
+            speaker(
+                pixmap,
+                (button - icon) / 2.0,
+                (h - icon) / 2.0,
+                icon,
+                muted,
+                level,
+                rgba(CREAM, hot_alpha(state, Control::Mute) * alpha),
+            );
+            if !open {
+                return;
+            }
+            let tx = button + gap;
+            let th = TRACK_HEIGHT * raster_scale;
+            let ty = h / 2.0 - th / 2.0;
+            fill_round(
+                pixmap,
+                tx,
+                ty,
+                track,
+                th,
+                th / 2.0,
+                rgba(CREAM, 0.40 * alpha),
+            );
+            if level > 0.0 {
+                fill_round(
+                    pixmap,
+                    tx,
+                    ty,
+                    track * level,
+                    th,
+                    th / 2.0,
+                    rgba(ORANGE, alpha),
+                );
+            }
+            circle(
+                pixmap,
+                tx + track * level,
+                h / 2.0,
+                KNOB * raster_scale,
+                rgba(CREAM, alpha),
+            );
+        },
+    ) else {
+        return;
+    };
+    panels.push(panel);
+    hits.push(Hit {
+        control: Control::Mute,
+        x,
+        y,
+        w: BUTTON * render_scale,
+        h: h * render_scale,
+    });
+    if open {
+        hits.push(Hit {
+            control: Control::VolumeTrack,
+            x: x + (BUTTON + gap) * render_scale,
+            y,
+            w: track * render_scale,
+            h: h * render_scale,
+        });
+    }
+    let gap_width = audio_gap_width(open, gap, track, logical_width);
+    if gap_width > 0.0 {
+        hits.push(Hit {
+            control: Control::AudioGap,
+            x: x + BUTTON * render_scale,
+            y,
+            w: gap_width * render_scale,
+            h: h * render_scale,
+        });
+    }
+}
+
+/// View, bottom-right: pin beside fullscreen so the two window-level
+/// controls stay grouped, unless an open slider needs the room.
+fn view_controls(
+    state: &OverlayState,
+    layout: Layout,
+    panels: &mut Vec<Panel>,
+    hits: &mut Vec<Hit>,
+) {
+    let Layout {
+        frame: (fw, fh),
+        render_scale,
+        alpha,
+        ..
+    } = layout;
+    let audio_displaces_view_controls = state.audio_open()
+        && layout.logical_width() < MARGIN * 2.0 + BUTTON * 3.0 + 20.0 + PAD + TRACK;
+    if audio_displaces_view_controls {
+        return;
+    }
+    let y = fh - (MARGIN + BUTTON) * render_scale;
+
+    let active = state.always_on_top;
+    let tint = if active { ORANGE } else { CREAM };
+    let pin = icon_button(
+        layout,
+        (fw - (MARGIN + BUTTON * 2.0 + 8.0) * render_scale, y),
+        Control::Pin,
+        (active || state.hot == Some(Control::Pin)).then(|| rgba(tint, 0.10 * alpha)),
+        Icon::Pin,
+        rgba(tint, hot_alpha(state, Control::Pin) * alpha),
+    );
+    place(panels, hits, pin);
+
+    // Fullscreen remains the right-most control, where video players put it.
+    let fullscreen = icon_button(
+        layout,
+        (fw - (MARGIN + BUTTON) * render_scale, y),
+        Control::Fullscreen,
+        (state.hot == Some(Control::Fullscreen)).then(|| rgba(CREAM, 0.10 * alpha)),
+        if state.fullscreen {
+            Icon::ArrowsIn
+        } else {
+            Icon::ArrowsOut
+        },
+        rgba(CREAM, hot_alpha(state, Control::Fullscreen) * alpha),
+    );
+    place(panels, hits, fullscreen);
 }
 
 pub(super) fn transparent_composition() -> Option<gst_video::VideoOverlayComposition> {
@@ -1037,26 +1106,18 @@ mod tests {
             assert!(chip.y > close.y + close.h);
             assert!((chip.x + chip.w - close.x - close.w).abs() < 0.1);
             assert!((chip.h / state.scale() - 34.0).abs() < 0.1);
-            assert_eq!(
-                state.hover_feedback_target(chip.x + 1.0, chip.y + 1.0),
-                Some(Control::WatchRoster)
-            );
             state.on_click(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0);
             let expanded = render(&mut state).unwrap();
             assert_eq!(expanded.n_rectangles(), collapsed.n_rectangles() + 1);
             let consent = hit(Control::ShareViewerProfile, &state);
             let fullscreen = hit(Control::Fullscreen, &state);
             assert!(consent.y + consent.h < fullscreen.y);
-            assert_eq!(
-                state.hover_feedback_target(consent.x + 1.0, consent.y + 1.0),
-                Some(Control::ShareViewerProfile)
-            );
             let share = (consent.x + 1.0, consent.y + 1.0);
             assert_eq!(
                 state.on_click(share.0, share.1),
                 Some(super::super::Activation::ShareViewerProfile)
             );
-            // While the request is queued, a second click should not play a cue.
+            // While the request is queued, a second click is not accepted.
             assert_eq!(state.on_click(share.0, share.1), None);
             let mut roster = state.watch_roster.clone().unwrap();
             let enabled = !roster.sharing_profile;
@@ -1137,16 +1198,28 @@ mod tests {
     }
 
     #[test]
-    fn live_pulse_redraws_reuse_button_artwork() {
-        // The pulsing dot invalidates the composition while all three button
-        // glyphs and four vignette textures stay unchanged.
+    fn live_pulse_redraws_reuse_every_rectangle_but_the_status_chip() {
+        // The pulsing dot invalidates the composition, but only the chip it
+        // sits in is new artwork. Each breath step used to repaint all four
+        // controls and the co-viewer chip as well, and hand D3D11 a new
+        // texture for each of them.
+        use orange_signal::{WatchProfile, WatchRoster};
+
         gst::init().unwrap();
         let mut state = populated_state();
         state.pinned = true;
+        state.set_watch_roster(Some(WatchRoster {
+            others: vec![Some(WatchProfile {
+                name: "Ana".into(),
+                avatar: None,
+            })],
+            can_share_profile: true,
+            sharing_profile: false,
+        }));
         state.born = Instant::now();
         let initial = render(&mut state).unwrap();
-        let mut previous = initial.seqnum();
-        let scrims: Vec<_> = initial.iter().take(4).map(|rect| rect.seqnum()).collect();
+        let status = state.cache.as_ref().unwrap().status.unwrap();
+        let mut previous: Vec<_> = initial.iter().map(|rect| rect.seqnum()).collect();
         let rasters = SVG_RASTERS.get();
         for step in 0..20 {
             state.born = Instant::now()
@@ -1156,16 +1229,69 @@ mod tests {
                     std::time::Duration::ZERO
                 };
             let composition = render(&mut state).unwrap();
-            let next = composition.seqnum();
-            assert_ne!(next, previous);
+            let next: Vec<_> = composition.iter().map(|rect| rect.seqnum()).collect();
+            assert_eq!(next.len(), previous.len());
+            for (index, (before, after)) in previous.iter().zip(&next).enumerate() {
+                assert_eq!(before == after, index != status, "rectangle {index}");
+            }
             previous = next;
-            assert!(composition
-                .iter()
-                .take(4)
-                .map(|rect| rect.seqnum())
-                .eq(scrims.iter().copied()));
         }
         assert_eq!(SVG_RASTERS.get() - rasters, 0);
+    }
+
+    #[test]
+    fn a_breathing_status_chip_matches_a_full_repaint() {
+        // The breath swaps one rectangle into the previous composition. That
+        // must produce exactly what painting everything again would, for the
+        // expanded viewer chip and for the live monitor's always-on badge,
+        // including while its other controls are hidden.
+        gst::init().unwrap();
+        let contents = |composition: &gst_video::VideoOverlayComposition| {
+            composition
+                .iter()
+                .map(|rect| {
+                    let buffer = rect.pixels_unscaled_raw(rect.flags());
+                    let pixels = buffer.map_readable().unwrap().as_slice().to_vec();
+                    (rect.render_rectangle(), pixels)
+                })
+                .collect::<Vec<_>>()
+        };
+        let hits = |state: &OverlayState| {
+            state
+                .hits
+                .iter()
+                .map(|hit| (hit.control, hit.x, hit.y, hit.w, hit.h))
+                .collect::<Vec<_>>()
+        };
+        for (profile, pinned) in [
+            (
+                crate::window::PlaybackProfile::FriendViewer { cascade: 0 },
+                true,
+            ),
+            (crate::window::PlaybackProfile::LiveMonitor, true),
+            (crate::window::PlaybackProfile::LiveMonitor, false),
+        ] {
+            let mut state = populated_state();
+            state.profile = profile;
+            state.pinned = pinned;
+            state.hot = Some(Control::Stats);
+            // A fixed breath, so both paths draw the same dot however slowly
+            // the test machine runs between the two renders.
+            state.animations_enabled = false;
+            let resting = render(&mut state).unwrap();
+            let status = state.cache.as_ref().unwrap().status.unwrap();
+            // Pretend the breath moved on since the last frame.
+            state.cache.as_mut().unwrap().pulse = u32::MAX;
+            let spliced = render(&mut state).unwrap();
+            for (index, (before, after)) in resting.iter().zip(spliced.iter()).enumerate() {
+                assert_eq!(before.seqnum() == after.seqnum(), index != status);
+            }
+            let spliced_hits = hits(&state);
+            state.cache = None;
+            let full = render(&mut state).unwrap();
+            assert!(contents(&spliced) == contents(&full), "{profile:?}");
+            assert_eq!(spliced_hits, hits(&state));
+        }
     }
 
     #[test]
@@ -1193,30 +1319,10 @@ mod tests {
             .find(|hit| hit.control == Control::Mute)
             .unwrap();
         let center = (speaker.x + speaker.w / 2.0, speaker.y + speaker.h / 2.0);
-        assert_eq!(
-            state.hover_feedback_target(center.0, center.1),
-            Some(Control::Mute)
-        );
         state.on_mouse_move(center.0, center.1);
         let open = audio_scrim(&mut state);
         assert!(open.render_rectangle().2 > closed.render_rectangle().2);
         assert_eq!(open.render_rectangle().3, closed.render_rectangle().3);
-        for (control, expected) in [
-            (Control::AudioGap, None),
-            (Control::VolumeTrack, Some(Control::VolumeTrack)),
-        ] {
-            let hit = state
-                .hits
-                .iter()
-                .find(|hit| hit.control == control)
-                .unwrap();
-            // Sample near the gap's edge beside the speaker, before the track.
-            let x = hit.x + state.scale();
-            assert_eq!(
-                state.hover_feedback_target(x, hit.y + hit.h / 2.0),
-                expected
-            );
-        }
 
         let pixels = |rect: &gst_video::VideoOverlayRectangle| {
             let buffer = rect.pixels_unscaled_raw(rect.flags());

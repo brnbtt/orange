@@ -400,49 +400,19 @@ fn run(cli: Cli) -> Result<()> {
             profile,
         } => {
             gst::init()?;
-            // Leave room for an activation even when a hover is pending.
-            let (feedback_tx, mut feedback_rx) = tokio::sync::mpsc::channel(2);
-            // Only a desktop-supervised playback window has a consumer for UI cues.
-            let feedback = std::env::var_os("ORANGE_UI_PID")
-                .is_some()
-                .then_some(feedback_tx);
             let output = match out {
-                Some(path) => {
-                    drop(feedback);
-                    webrtc::Output::File(path)
-                }
+                Some(path) => webrtc::Output::File(path),
                 None => {
                     let playback_profile = match profile {
                         PlaybackKind::Friend => window::PlaybackProfile::FriendViewer { cascade },
                         PlaybackKind::Monitor => window::PlaybackProfile::LiveMonitor,
                     };
-                    let playback = window::PlaybackWindow::spawn_watch(
-                        watch_window_title(),
-                        playback_profile,
-                        feedback,
-                    )?;
+                    let playback =
+                        window::PlaybackWindow::spawn(watch_window_title(), playback_profile)?;
                     webrtc::Output::Window(playback)
                 }
             };
-            runtime()?.block_on(async {
-                // Read as soon as the window has a cue, including while it is
-                // still connecting. Pipe writes never run on the HWND thread.
-                let report_feedback = tokio::spawn(async move {
-                    while let Some(entry) = feedback_rx.recv().await {
-                        let marker = entry.kind.marker();
-                        let target = entry.target.marker_key();
-                        if entry.at.elapsed() <= std::time::Duration::from_millis(100)
-                            && writeln!(io::stdout().lock(), "{marker} {target}").is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-                let result = peer::run_watch(&code, &server, output).await;
-                // Dropping the playback window closes the sender.
-                let _ = report_feedback.await;
-                result
-            })
+            runtime()?.block_on(peer::run_watch(&code, &server, output))
         }
         Command::Troubleshoot { server } => runtime()?.block_on(troubleshoot::run(&server)),
         Command::RepairNetwork {

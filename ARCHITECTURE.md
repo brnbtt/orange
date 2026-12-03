@@ -357,6 +357,8 @@ webrtcbin OPUS pad
 - Overlay composition cache hits hash borrowed metadata and displayed numeric
   buckets without formatting labels. One connection-stage snapshot supplies
   the key and any labels drawn on a miss; collapsed status skips unused text.
+  A live-dot breath step repaints only the status chip and reuses every other
+  rectangle, so D3D11 keeps their textures.
 - Overlay rectangles, hit testing and window aspect use D3D11's pixel-aspect-
   corrected display dimensions. Encoded dimensions are kept separately for the
   quality label; GPU-scaled streams can have non-square pixels.
@@ -389,7 +391,7 @@ are named in the test that owns them.
 | --- | --- | --- |
 | `ORANGE_SERVER` | `crates/orange/src/main.rs`, `crates/orange-client/src/main.rs` | Override the relay URL. The desktop defaults to `wss://relay.brnbtt.com/ws`; standalone CLI commands default to loopback. An explicit CLI `--server` wins |
 | `GSTREAMER_1_0_ROOT_MSVC_X86_64` | `crates/orange-client/src/supervisor.rs` | Development GStreamer root. The bundled runtime wins when present; this is the next lookup before installed locations |
-| `ORANGE_UI_PID` | `crates/orange/src/peer/host.rs`, `crates/orange/src/main.rs` | Client PID, so whole-screen capture can exclude the client's own cues. Also identifies supervised watch sessions that emit hover markers. Set by the supervisor |
+| `ORANGE_UI_PID` | `crates/orange/src/peer/host.rs` | Client PID, so whole-screen capture can exclude the client's own cues. Set by the supervisor |
 | `ORANGE_MEDIA_DIAGNOSTICS` | `crates/orange-client/src/supervisor.rs`, `crates/orange/src/media_diagnostics/writer.rs` | Directory for the JSONL diagnostic log. The client supplies its default to media children; absent in a media child disables the log |
 | `ORANGE_BUILD_ID` | `crates/orange-client/src/update.rs` and `crates/orange-client/src/supervisor.rs` (compile time), `crates/orange/src/media_diagnostics/writer.rs` | Release commit baked into the client and stamped on diagnostic records. It is what a log should be read against |
 | `ORANGE_RUN_ID`, `ORANGE_DEVICE_ID`, `ORANGE_TEST_PROFILE` | `crates/orange/src/media_diagnostics/writer.rs` | Optional run, machine and test-profile metadata stamped on diagnostic records |
@@ -413,7 +415,6 @@ are named in the test that owns them.
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Watch stdout markers `[watch-status] ended`, `[watch-host] <json>` and exact `[watch] ice: Failed/Connected/Completed` lines; normal exit 1 qualifies initial ICE failure for one client retry | producer: `crates/orange/src/peer.rs`, `peer/watch.rs`; consumer: `crates/orange-client/src/supervisor.rs` and `main.rs` |
-| Supervised watch stdout `[watch-hover] <control-id>` on pointer entry and `[watch-press] <control-id>` on activation; a bare `[watch-hover]` uses a generic cue | producer: `crates/orange/src/main.rs`, `window.rs`, `window/native.rs`; consumer: `crates/orange-client/src/supervisor.rs`, which allowlists control IDs and plays cues directly from the reader |
 | `ORANGE_TABLE_ACCOUNT`, `ORANGE_TABLE_KEY`, `ORANGE_TABLE_NAME`, and the session row schema | producer: `deploy/azure.ps1`; consumer: `crates/orange-signal/src/store.rs` |
 | `ORANGE_UI_PID`, so whole-screen capture can exclude the client's own cues | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/peer/host.rs` |
 | Session file `%APPDATA%\orange\session.json` | writer: `crates/orange/src/auth.rs`; reader: `crates/orange-client/src/session.rs` |
