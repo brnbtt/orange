@@ -18,7 +18,9 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const RIPPLE_DURATION: Duration = Duration::from_millis(780);
 
 pub(super) struct GameField {
-    pub moving: bool,
+    /// Whether the window has focus: the field wakes while it does and
+    /// settles while it does not.
+    pub active: bool,
 }
 
 impl IntoElement for GameField {
@@ -79,7 +81,7 @@ impl Element for GameField {
         let Some(id) = id else { return };
         window.with_element_state(id, |state: Option<FieldState>, window| {
             let mut state = state.unwrap_or_else(|| FieldState::new(window));
-            state.paint(bounds, self.moving, window, cx);
+            state.paint(bounds, self.active, window, cx);
             ((), state)
         });
     }
@@ -122,9 +124,14 @@ struct Effects {
 
 impl Effects {
     fn light_at(&self, cell: Point<f32>) -> f32 {
-        let glow = |position, radius: f32| {
-            let distance = distance_from(cell, position);
-            (1.0 - distance / radius).max(0.0).powi(2)
+        let glow = |position: Point<f32>, radius: f32| {
+            // Outside the pool of light: skip the square root.
+            let offset = cell - position;
+            let squared = offset.x * offset.x + offset.y * offset.y;
+            if squared >= radius * radius {
+                return 0.0;
+            }
+            (1.0 - squared.sqrt() / radius).max(0.0).powi(2)
         };
         let cursor = self.cursor.map_or(0.0, |position| glow(position, 138.0));
         let trail = self.trail.map_or(0.0, |position| glow(position, 107.0));
@@ -311,32 +318,101 @@ impl FieldState {
         }
 
         let effects = self.step(bounds, active, window, cx);
+        let frame = Frame {
+            width,
+            height,
+            phase: self.phase,
+            clock: self.clock,
+            effects,
+        };
+        let warm: gpui::Hsla = rgb(ORANGE).into();
+        let gold: gpui::Hsla = rgb(0xffbb69).into();
+        frame.each_cell(|cell| {
+            if let Some((font, glyph)) = self.glyphs[usize::from(cell.glyph)] {
+                let baseline = bounds.origin + point(px(cell.x - 3.0), px(cell.y + 4.0));
+                let color = if cell.gold { gold } else { warm };
+                let _ = window.paint_glyph(
+                    baseline,
+                    font,
+                    glyph,
+                    FONT_SIZE,
+                    color.opacity(cell.alpha.min(0.83)),
+                );
+            }
+        });
+    }
+}
+
+/// Everything one frame of the field depends on, apart from the window.
+///
+/// Kept separate from painting so what the field looks like can be computed,
+/// and tested, without a GPU. It runs over up to 38 x 44 cells about 30 times
+/// a second while the window is focused, so anything that does not vary per
+/// cell is worked out once per row or per frame instead.
+struct Frame {
+    width: f32,
+    height: f32,
+    phase: f32,
+    clock: f32,
+    effects: Effects,
+}
+
+/// One visible cell: where, which glyph, in which colour, how opaque.
+struct Drawn {
+    x: f32,
+    y: f32,
+    glyph: u8,
+    gold: bool,
+    alpha: f32,
+}
+
+impl Frame {
+    fn each_cell(&self, mut visit: impl FnMut(Drawn)) {
+        let Self {
+            width,
+            height,
+            phase,
+            clock,
+            ref effects,
+        } = *self;
         let energy = effects.energy;
+        // A settled field has no sweep, glow or sparkle: every one of them is
+        // scaled by the energy. Skipping them is what keeps a background
+        // window's repaint cheap.
+        let awake = energy > 0.0;
         let brightness = RESTING_LIGHT + (1.0 - RESTING_LIGHT) * energy;
 
         let columns = (width / 13.0).floor().clamp(1.0, 38.0) as usize;
         let rows = (height / 15.0).floor().clamp(1.0, 44.0) as usize;
         let dx = width / columns as f32;
         let dy = height / rows as f32;
-        let warm: gpui::Hsla = rgb(ORANGE).into();
-        let gold: gpui::Hsla = rgb(0xffbb69).into();
+        let (right_x, left_x) = (width * 0.88, width * 0.12);
 
         for row in 0..rows {
             let y = (row as f32 + 0.5) * dy;
-            let scan = energy * (0.5 + 0.5 * (self.phase - y * 0.023).cos()).powi(10);
+            let scan = energy * (0.5 + 0.5 * (phase - y * 0.023).cos()).powi(10);
+            let (right_y, left_y) = (y - height * 0.23, y - height * 0.75);
             for column in 0..columns {
                 let x = (column as f32 + 0.5) * dx;
                 let edge = 0.35 + 0.65 * (2.0 * x / width - 1.0).abs();
                 let hash = column * 23 + row * 37 + column * row * 7;
                 let grain = (hash % 31) as f32 / 31.0;
-                let right_arc = sweep(x - width * 0.88, y - height * 0.23, self.phase);
-                let left_arc = sweep(x - width * 0.12, y - height * 0.75, -self.phase);
-                let arc = energy * right_arc.max(left_arc);
+                let arc = if awake {
+                    let right_arc = sweep(x - right_x, right_y, phase);
+                    let left_arc = sweep(x - left_x, left_y, -phase);
+                    energy * right_arc.max(left_arc)
+                } else {
+                    0.0
+                };
                 let light = 0.03 + (0.09 * grain + 0.39 * arc + 0.055 * scan) * edge;
                 let motif = game_symbol(column, row, columns, rows);
-                let lit = energy * effects.light_at(point(x, y));
-                let sparkle = if hash % SPARKLE_ODDS == 0 {
-                    energy * sparkle(self.clock, hash) * edge
+                let lit = if awake {
+                    energy * effects.light_at(point(x, y))
+                } else {
+                    0.0
+                };
+                let sparkle = if awake && hash % SPARKLE_ODDS == 0 {
+                    energy * sparkle(clock, hash) * edge
                 } else {
                     0.0
                 };
@@ -361,21 +437,13 @@ impl FieldState {
                     };
                     symbols[(grain * symbols.len() as f32) as usize]
                 });
-                if let Some((font, glyph)) = self.glyphs[usize::from(glyph)] {
-                    let baseline = bounds.origin + point(px(x - 3.0), px(y + 4.0));
-                    let color = if lit > 0.3 || sparkle > 0.2 || motif.is_some() {
-                        gold
-                    } else {
-                        warm
-                    };
-                    let _ = window.paint_glyph(
-                        baseline,
-                        font,
-                        glyph,
-                        FONT_SIZE,
-                        color.opacity(alpha.min(0.83)),
-                    );
-                }
+                visit(Drawn {
+                    x,
+                    y,
+                    glyph,
+                    gold: lit > 0.3 || sparkle > 0.2 || motif.is_some(),
+                    alpha,
+                });
             }
         }
     }
@@ -394,6 +462,7 @@ fn sparkle(clock: f32, hash: usize) -> f32 {
     let wave = 0.5 + 0.5 * ((clock * rate + offset) * std::f32::consts::TAU).sin();
     0.55 * wave.powi(40)
 }
+
 fn distance_from(cell: Point<f32>, position: Point<f32>) -> f32 {
     let offset = cell - position;
     (offset.x * offset.x + offset.y * offset.y).sqrt()
@@ -403,9 +472,20 @@ fn band(offset: f32, width: f32) -> f32 {
     (1.0 - offset.abs() / width).max(0.0)
 }
 
+/// Where a sweep's ring sits, and how far either side of it the light reaches.
+const SWEEP_RADIUS: f32 = 122.0;
+const SWEEP_WIDTH: f32 = 145.0;
+
 fn sweep(x: f32, y: f32, phase: f32) -> f32 {
-    let radius = (x * x + 1.32 * y * y).sqrt();
-    let envelope = band(radius - 122.0, 145.0);
+    // Most cells lie beyond the ring's reach. Comparing squares turns them
+    // away before the square root and the cosine.
+    let squared = x * x + 1.32 * y * y;
+    let reach = SWEEP_RADIUS + SWEEP_WIDTH;
+    if squared >= reach * reach {
+        return 0.0;
+    }
+    let radius = squared.sqrt();
+    let envelope = band(radius - SWEEP_RADIUS, SWEEP_WIDTH);
     if envelope == 0.0 {
         return 0.0;
     }
@@ -430,5 +510,41 @@ fn game_symbol(column: usize, row: usize, columns: usize, rows: usize) -> Option
         (_, _, 1, 0) => Some(b'B'),
         (_, _, 0, 1) => Some(b'A'),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(frame: &Frame) -> Vec<(u8, bool, u32)> {
+        let mut cells = Vec::new();
+        frame.each_cell(|cell| cells.push((cell.glyph, cell.gold, cell.alpha.to_bits())));
+        cells
+    }
+
+    #[test]
+    fn a_settled_field_holds_still_whatever_the_pointer_and_the_clock_do() {
+        // A background window repaints the field whenever anything else on
+        // screen changes. If the sweep or the pointer still reached a settled
+        // field, those repaints would show it twitching instead of resting.
+        let settled = |phase, clock, cursor| Frame {
+            width: 440.0,
+            height: 560.0,
+            phase,
+            clock,
+            effects: Effects {
+                cursor,
+                trail: cursor,
+                ripple: cursor.map(|position| (position, 0.4)),
+                energy: 0.0,
+            },
+        };
+        let resting = cells(&settled(0.0, 0.0, None));
+        assert!(!resting.is_empty(), "a settled field should still show");
+        assert_eq!(
+            resting,
+            cells(&settled(2.4, 37.0, Some(point(220.0, 280.0))))
+        );
     }
 }
