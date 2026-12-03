@@ -260,8 +260,13 @@ fn connection_surface_is_actually_presented_to_the_native_client() {
     let mut client = RECT::default();
     unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-    let x = (client.right - client.left) / 2;
-    let y = (client.bottom - client.top) / 2 - (75.0 * dpi).round() as i32;
+    // The surface animates while it is up, so sample the one pixel that is
+    // solid accent in every frame: the progress arc beside its fixed origin.
+    let (x, y) = super::connection_surface::accent_probe(
+        (client.right - client.left) as u32,
+        (client.bottom - client.top) as u32,
+        dpi,
+    );
     let dc = unsafe { GetDC(Some(hwnd)) };
     let pixel = unsafe { GetPixel(dc, x, y) };
     unsafe { ReleaseDC(Some(hwnd), dc) };
@@ -270,8 +275,8 @@ fn connection_surface_is_actually_presented_to_the_native_client() {
     let green = (pixel.0 >> 8) & 0xff;
     let blue = (pixel.0 >> 16) & 0xff;
     assert!(
-        red > 240 && (60..130).contains(&green) && blue < 70,
-        "expected orange accent, got COLORREF #{red:02x}{green:02x}{blue:02x} at ({x}, {y})"
+        super::connection_surface::is_lit(red as u8, green as u8, blue as u8),
+        "expected the lit neon ring, got COLORREF #{red:02x}{green:02x}{blue:02x} at ({x}, {y})"
     );
     shutdown_hidden(owner);
 }
@@ -401,26 +406,29 @@ fn connection_failure_is_painted_before_the_update_returns() {
     let joining =
         super::connection_surface::render(width, height, dpi, ConnectionStage::JoiningRoom)
             .unwrap();
-    let failed = super::connection_surface::render(
-        width,
-        height,
-        dpi,
-        ConnectionStage::Failed(ConnectionFailure::Network),
-    )
-    .unwrap();
-    let pixel_index = failed
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(joining.data().as_chunks::<4>().0)
-        .position(|(failed, joining)| {
-            failed != joining && failed[..3] != [7, 7, 8] && joining[..3] == [7, 7, 8]
+    // The failure animates its entrance, and the window may already have
+    // drawn a later frame by the time the pixel is read. Compare against a
+    // pixel that is identical in every entrance frame: the danger ring lands
+    // whole on the first frame, which is the contract this test protects.
+    let failed = ConnectionStage::Failed(ConnectionFailure::Network);
+    let frames: Vec<_> = (0..=20)
+        .map(|step| {
+            let mut scene =
+                super::connection_surface::Scene::settled(failed, ConnectionStage::JoiningRoom);
+            scene.since_stage = Duration::from_millis(step * 50);
+            super::connection_surface::render_scene(width, height, dpi, &scene).unwrap()
         })
-        .expect("failure copy did not produce a distinct pixel");
+        .collect();
+    let pixel_index = (0..(width * height) as usize)
+        .find(|&index| {
+            let at = |pixmap: &tiny_skia::Pixmap| pixmap.data()[index * 4..index * 4 + 4].to_vec();
+            let first = at(&frames[0]);
+            first != at(&joining) && frames.iter().all(|frame| at(frame) == first)
+        })
+        .expect("failure did not produce a stable distinct pixel");
     let x = (pixel_index as u32 % width) as i32;
     let y = (pixel_index as u32 / width) as i32;
-    let expected = &failed.data()[pixel_index * 4..pixel_index * 4 + 3];
+    let expected = &frames[0].data()[pixel_index * 4..pixel_index * 4 + 3];
 
     handle.connection_event(ConnectionEvent::Failed(ConnectionFailure::Network));
 

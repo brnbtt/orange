@@ -5,6 +5,7 @@ mod connection;
 mod encoder_characterization;
 mod firewall;
 mod media_diagnostics;
+mod motion;
 mod network_diagnostics;
 mod overlay;
 mod peer;
@@ -166,10 +167,67 @@ enum Command {
         /// Hold the controls open instead of fading after pointer activity stops.
         #[arg(long)]
         pin: bool,
-        /// Compare edge tints in the design harness.
-        #[arg(long, value_enum, default_value_t = overlay::VignetteTint::default())]
-        vignette: overlay::VignetteTint,
+        /// Edge shade behind the controls: soft (default), deep for very
+        /// bright content, or off.
+        #[arg(long, value_enum, default_value_t = overlay::Vignette::default())]
+        vignette: overlay::Vignette,
+        /// Stand-in viewer count for the persistent status cluster.
+        #[arg(long, default_value_t = 5)]
+        viewers: usize,
+        /// Hold the video back and walk the joining surface through its six
+        /// stages first, then reveal the picture with the real transition.
+        #[arg(long)]
+        connecting: bool,
+        /// Seconds each joining stage stays on screen with --connecting.
+        #[arg(long, default_value_t = 1.2)]
+        stage_seconds: f32,
+        /// With --connecting, fail at this stage instead of revealing video.
+        #[arg(long, value_enum, requires = "connecting")]
+        fail_at: Option<PreviewStage>,
     },
+}
+
+/// A joining stage the design harness can stop at, and the failure it shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+enum PreviewStage {
+    Joining,
+    Exchanging,
+    Route,
+    Securing,
+    Media,
+}
+
+impl PreviewStage {
+    const ORDER: [Self; 5] = [
+        Self::Joining,
+        Self::Exchanging,
+        Self::Route,
+        Self::Securing,
+        Self::Media,
+    ];
+
+    /// The tracker event that moves the surface into this stage.
+    fn event(self) -> Option<connection::ConnectionEvent> {
+        use connection::ConnectionEvent;
+        match self {
+            Self::Joining => None,
+            Self::Exchanging => Some(ConnectionEvent::StreamInfo),
+            Self::Route => Some(ConnectionEvent::IceChecking),
+            Self::Securing => Some(ConnectionEvent::IceConnected),
+            Self::Media => Some(ConnectionEvent::PeerConnected),
+        }
+    }
+
+    /// The failure a real join most plausibly reports at this stage.
+    fn failure(self) -> connection::ConnectionFailure {
+        use connection::ConnectionFailure;
+        match self {
+            Self::Joining => ConnectionFailure::Room,
+            Self::Exchanging => ConnectionFailure::Negotiation,
+            Self::Route | Self::Securing => ConnectionFailure::Network,
+            Self::Media => ConnectionFailure::Playback,
+        }
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -430,12 +488,19 @@ fn run(cli: Cli) -> Result<()> {
             fps,
             pin,
             vignette,
+            viewers,
+            connecting,
+            stage_seconds,
+            fail_at,
         } => {
             gst::init()?;
             let (vw, vh) = parse_scale(&size)?;
             let (ww, wh) = parse_scale(&window_size)?;
             if fps == 0 {
                 anyhow::bail!("fps must be greater than zero");
+            }
+            if !(stage_seconds.is_finite() && stage_seconds > 0.0) {
+                anyhow::bail!("stage-seconds must be a positive number");
             }
 
             // Declared before the pipeline so its Drop runs only after the
@@ -446,12 +511,15 @@ fn run(cli: Cli) -> Result<()> {
             {
                 let mut state = playback.overlay().lock().unwrap();
                 state.pinned = pin;
-                state.vignette_tint = vignette;
+                state.vignette = vignette;
                 // Stand-in values so the status cluster has something to lay
-                // out. The real viewer fills these from the stream.
-                state.host = Some(String::from("brnbtt"));
+                // out. The real viewer fills these from the stream; with
+                // --connecting the name arrives with the stream details.
+                if !connecting {
+                    state.host = Some(String::from(PREVIEW_HOST));
+                }
                 state.bitrate_kbps = Some(29_000);
-                state.viewers = Some(5);
+                state.viewers = Some(viewers);
                 let profile = |name: &str| {
                     Some(orange_signal::WatchProfile {
                         name: name.into(),
@@ -471,11 +539,70 @@ fn run(cli: Cli) -> Result<()> {
                 if pin { " (pinned open)" } else { "" }
             );
 
-            let pipeline =
-                build_preview_pipeline((vw, vh), fps, &pattern, image.as_deref(), &playback)?;
+            if connecting {
+                let step = std::time::Duration::from_secs_f32(stage_seconds);
+                if !walk_preview_connection(&playback, step, fail_at) {
+                    // A failure stays up, as it does for a real viewer,
+                    // until it is closed.
+                    while playback.is_alive() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    return Ok(());
+                }
+            }
+
+            let pipeline = build_preview_pipeline(
+                (vw, vh),
+                fps,
+                &pattern,
+                image.as_deref(),
+                &playback,
+                connecting,
+            )?;
             run_until_closed(&pipeline, &playback)
         }
     }
+}
+
+const PREVIEW_HOST: &str = "brnbtt";
+
+/// Drive the joining surface the way a real join does, one stage per `step`.
+/// Returns false if the walk stopped at a failure or the window closed.
+fn walk_preview_connection(
+    playback: &window::PlaybackWindowHandle,
+    step: std::time::Duration,
+    fail_at: Option<PreviewStage>,
+) -> bool {
+    let wait = |duration: std::time::Duration| {
+        let deadline = std::time::Instant::now() + duration;
+        while playback.is_alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        playback.is_alive()
+    };
+    playback.begin_connection();
+    playback.reveal();
+    println!("Joining: walking the connection stages every {step:?}.");
+    for stage in PreviewStage::ORDER {
+        if stage == PreviewStage::Exchanging {
+            // Stream details carry the host's name, as in run_watch.
+            if let Ok(mut state) = playback.overlay().lock() {
+                state.host = Some(String::from(PREVIEW_HOST));
+            }
+        }
+        if let Some(event) = stage.event() {
+            playback.connection_event(event);
+        }
+        if !wait(step) {
+            return false;
+        }
+        if fail_at == Some(stage) {
+            playback.connection_event(connection::ConnectionEvent::Failed(stage.failure()));
+            println!("Joining: failed at {stage:?}. Close the window to exit.");
+            return false;
+        }
+    }
+    true
 }
 
 /// A stand-in for the decoded stream, feeding the real overlay and sink.
@@ -488,6 +615,7 @@ fn build_preview_pipeline(
     pattern: &str,
     image: Option<&str>,
     playback: &window::PlaybackWindowHandle,
+    announce_first_frame: bool,
 ) -> Result<gst::Pipeline> {
     let (w, h) = size;
 
@@ -521,6 +649,18 @@ fn build_preview_pipeline(
         .build()
         .context("overlaycomposition missing")?;
     overlay::attach(&composition, playback)?;
+    if announce_first_frame {
+        // Stands in for the decoder's first-buffer probe in the real
+        // receive branch: Connected lands before the overlay draws frame one.
+        let first = playback.clone();
+        composition
+            .static_pad("sink")
+            .context("overlay has no sink pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                first.connection_event(connection::ConnectionEvent::FirstVideoFrame);
+                gst::PadProbeReturn::Remove
+            });
+    }
 
     let sink = gst::ElementFactory::make("d3d11videosink")
         // Unlike the real viewer, sync to the clock: there is no live source
@@ -536,6 +676,9 @@ fn build_preview_pipeline(
     // handle. Its unique owner is declared before the returned pipeline, and
     // run_until_closed sets that pipeline to Null before the owner can drop.
     unsafe { overlay_iface.set_window_handle(hwnd as usize) };
+    if announce_first_frame {
+        overlay::watch_presents(&sink, playback.overlay());
+    }
 
     pipeline.add_many([source.upcast_ref(), &composition, &sink])?;
     gst::Element::link_many([source.upcast_ref(), &composition, &sink])?;

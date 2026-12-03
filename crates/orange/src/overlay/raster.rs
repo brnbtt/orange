@@ -1,24 +1,25 @@
 use gstreamer as gst;
 use gstreamer_video as gst_video;
+use std::time::Instant;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
 use super::{Control, Hit, OverlayState};
 use crate::connection::ConnectionStage;
 use crate::text::{self, Weight};
 
+mod reveal;
 mod roster;
 mod vignette;
 
-use vignette::Corner;
+pub(super) use reveal::RevealArt;
 pub(super) use vignette::ScrimCache;
-pub(crate) use vignette::VignetteTint;
+pub(crate) use vignette::Vignette;
 
 // Design tokens, in logical pixels: what they measure on screen at 100%
 // display scaling, whatever the stream resolution.
 const MARGIN: f32 = 18.0;
 const BUTTON: f32 = 40.0;
 const ICON: f32 = 19.0;
-const CHIP: f32 = 34.0;
 const PAD: f32 = 13.0;
 const TRACK: f32 = 110.0;
 const LABEL: f32 = 13.0;
@@ -29,12 +30,26 @@ const DOT: f32 = 3.5;
 /// than the track is tall: it is the part you aim at.
 const TRACK_HEIGHT: f32 = 6.0;
 const KNOB: f32 = 9.0;
+/// The persistent status cluster: height, inner padding, the soft shadow
+/// around it and its eye glyph.
+const STATUS_H: f32 = 28.0;
+const STATUS_PAD: f32 = 11.0;
+const STATUS_SHADOW: f32 = 5.0;
+const EYE: f32 = 15.0;
+/// Cascadia Mono small caps, as the client sets its machine labels.
+const MONO: f32 = 10.5;
+const MONO_TRACKING: f32 = 1.2;
 
 // Lighter ink holds up over tinted video, including the active and danger
 // glyphs, which used to sit on nearly opaque charcoal.
 const CREAM: (f32, f32, f32) = (1.0, 0.965, 0.910);
 const ORANGE: (f32, f32, f32) = (1.0, 0.55, 0.32);
 const DANGER: (f32, f32, f32) = (1.0, 0.66, 0.61);
+/// The live dot: the client's own orange (#ff5a1f), not the lighter ink.
+const LIVE: (f32, f32, f32) = (1.0, 0.353, 0.122);
+/// Panels that carry text of their own: near-black, a touch warm, so they
+/// sit with the client's palette without tinting the picture.
+pub(super) const PANEL: (f32, f32, f32) = (0.047, 0.043, 0.039);
 
 const ICON_SPEAKER_NONE: &str = "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.64,88,164.09V91.91l56-43.55Z";
 const ICON_SPEAKER_LOW: &str = "M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.64,88,164.09V91.91l56-43.55ZM208,128a39.93,39.93,0,0,1-10,26.46,8,8,0,0,1-12-10.58,24,24,0,0,0,0-31.72,8,8,0,1,1,12-10.58A40,40,0,0,1,208,128Z";
@@ -44,11 +59,22 @@ const ICON_X: &str = "M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.
 const ICON_PIN: &str = "M216,104a8,8,0,0,1-8,8H176v32a8,8,0,0,1-8,8H136v72a8,8,0,0,1-16,0V152H88a8,8,0,0,1-8-8V112H48a8,8,0,0,1,0-16H80V48H64a8,8,0,0,1,0-16H192a8,8,0,0,1,0,16H176V96h32A8,8,0,0,1,216,104ZM96,136h64V48H96Z";
 const ICON_ARROWS_OUT: &str = "M216,48V96a8,8,0,0,1-16,0V67.31l-42.34,42.35a8,8,0,0,1-11.32-11.32L188.69,56H160a8,8,0,0,1,0-16h48A8,8,0,0,1,216,48ZM98.34,146.34,56,188.69V160a8,8,0,0,0-16,0v48a8,8,0,0,0,8,8H96a8,8,0,0,0,0-16H67.31l42.35-42.34a8,8,0,0,0-11.32-11.32ZM208,152a8,8,0,0,0-8,8v28.69l-42.34-42.35a8,8,0,0,0-11.32,11.32L188.69,200H160a8,8,0,0,0,0,16h48a8,8,0,0,0,8-8V160A8,8,0,0,0,208,152ZM67.31,56H96a8,8,0,0,0,0-16H48a8,8,0,0,0-8,8V96a8,8,0,0,0,16,0V67.31l42.34,42.35a8,8,0,0,0,11.32-11.32Z";
 const ICON_ARROWS_IN: &str = "M144,104V64a8,8,0,0,1,16,0V84.69l42.34-42.35a8,8,0,0,1,11.32,11.32L171.31,96H192a8,8,0,0,1,0,16H152A8,8,0,0,1,144,104Zm-40,40H64a8,8,0,0,0,0,16H84.69L42.34,202.34a8,8,0,0,0,11.32,11.32L96,171.31V192a8,8,0,0,0,16,0V152A8,8,0,0,0,104,144Zm67.31,16H192a8,8,0,0,0,0-16H152a8,8,0,0,0-8,8v40a8,8,0,0,0,16,0V171.31l42.34,42.35a8,8,0,0,0,11.32-11.32ZM104,56a8,8,0,0,0-8,8V84.69L53.66,42.34A8,8,0,0,0,42.34,53.66L84.69,96H64a8,8,0,0,0,0,16h40a8,8,0,0,0,8-8V64A8,8,0,0,0,104,56Z";
+const ICON_EYE: &str = "M247.31,124.76c-.35-.79-8.82-19.58-27.65-38.41C194.57,61.26,162.88,48,128,48S61.43,61.26,36.34,86.35C17.51,105.18,9,124,8.69,124.76a8,8,0,0,0,0,6.5c.35.79,8.82,19.57,27.65,38.4C61.43,194.74,93.12,208,128,208s66.57-13.26,91.66-38.34c18.83-18.83,27.3-37.61,27.65-38.4A8,8,0,0,0,247.31,124.76ZM128,192c-30.78,0-57.67-11.19-79.93-33.25A133.47,133.47,0,0,1,25,128,133.33,133.33,0,0,1,48.07,97.25C70.33,75.19,97.22,64,128,64s57.67,11.19,79.93,33.25A133.46,133.46,0,0,1,231.05,128C223.84,141.46,192.43,192,128,192Zm0-112a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Z";
 
 // --- painting ---------------------------------------------------------------
 
 fn rgba(c: (f32, f32, f32), a: f32) -> Color {
     Color::from_rgba(c.0, c.1, c.2, a.clamp(0.0, 1.0)).unwrap_or(Color::TRANSPARENT)
+}
+
+/// `a` turning into `b` as `t` goes from 0 to 1.
+fn mix(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        a.2 + (b.2 - a.2) * t,
+    )
 }
 
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
@@ -75,6 +101,9 @@ fn fill(pixmap: &mut Pixmap, path: &tiny_skia::Path, color: Color) {
 }
 
 fn fill_round(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+    if color.alpha() <= 0.0 {
+        return;
+    }
     if let Some(path) = rounded_rect(x, y, w, h, r) {
         fill(pixmap, &path, color);
     }
@@ -101,10 +130,6 @@ fn circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
     }
 }
 
-fn status_text_origin(height: f32, gap: f32, scale: f32) -> f32 {
-    (height + gap) * scale
-}
-
 fn audio_track_width(logical_width: f32) -> f32 {
     (logical_width - (MARGIN * 2.0 + BUTTON + 12.0 + PAD)).clamp(0.0, TRACK)
 }
@@ -125,29 +150,16 @@ fn status_max_width(logical_width: f32) -> f32 {
     (logical_width - MARGIN * 2.0 - BUTTON - 8.0).max(0.0)
 }
 
-/// The live dot's radius inside a status chip.
-///
-/// Proportional to the chip rather than fixed, because the two chips are
-/// different heights - the host's live monitor is shorter than a viewer's -
-/// and one radius looked heavy in one and lost in the other.
+/// The live dot's radius inside a status chip of `chip_height`.
 fn dot_radius(chip_height: f32) -> f32 {
     (chip_height * 0.12).clamp(3.0, DOT + 1.5)
 }
 
-/// A persistent live badge or a popover with multiple lines needs its own
-/// backing. Ordinary controls share the edge scrim instead.
-fn tinted_panel(pixmap: &mut Pixmap, w: f32, h: f32, r: f32, tint: VignetteTint, alpha: f32) {
-    fill_round(
-        pixmap,
-        0.0,
-        0.0,
-        w,
-        h,
-        r,
-        rgba(tint.surface(), 0.94 * alpha),
-    );
+/// A panel with text of its own: the co-viewer list.
+fn panel(pixmap: &mut Pixmap, w: f32, h: f32, r: f32, alpha: f32) {
+    fill_round(pixmap, 0.0, 0.0, w, h, r, rgba(PANEL, 0.92 * alpha));
     if let Some(path) = rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, r) {
-        stroke(pixmap, &path, rgba(CREAM, 0.18 * alpha), 1.0);
+        stroke(pixmap, &path, rgba(CREAM, 0.14 * alpha), 1.0);
     }
 }
 
@@ -163,6 +175,7 @@ enum Icon {
     Pin,
     ArrowsOut,
     ArrowsIn,
+    Eye,
 }
 
 impl Icon {
@@ -176,6 +189,7 @@ impl Icon {
             Self::Pin => ICON_PIN,
             Self::ArrowsOut => ICON_ARROWS_OUT,
             Self::ArrowsIn => ICON_ARROWS_IN,
+            Self::Eye => ICON_EYE,
         }
     }
 }
@@ -297,6 +311,7 @@ fn speaker_icon(muted: bool, level: f32) -> Icon {
     }
 }
 
+#[cfg(test)]
 fn speaker(pixmap: &mut Pixmap, x: f32, y: f32, s: f32, muted: bool, level: f32, color: Color) {
     draw_svg_icon(pixmap, x, y, s, speaker_icon(muted, level), color);
 }
@@ -360,8 +375,10 @@ struct Layout {
     render_scale: f32,
     /// Raster pixels per logical pixel.
     raster_scale: f32,
-    /// The controls' fade. The live monitor's status chip ignores it.
+    /// The controls' fade. The persistent status cluster has its own.
     alpha: f32,
+    /// One clock reading for every transition in this frame.
+    now: Instant,
 }
 
 impl Layout {
@@ -377,24 +394,26 @@ pub(in crate::overlay) struct CachedComposition {
     /// The live dot's quantized breath.
     pulse: u32,
     pub(in crate::overlay) composition: gst_video::VideoOverlayComposition,
-    /// Index of the status chip's rectangle: the only artwork the breath
+    /// Index of the status cluster's rectangle: the only artwork the breath
     /// changes.
     status: Option<usize>,
 }
 
-fn hot_alpha(state: &OverlayState, control: Control) -> f32 {
-    if state.hot == Some(control) {
-        1.0
-    } else {
-        0.94
+/// Rasterise the controls and wrap them as an overlay composition.
+///
+/// The element's `draw` signal requires a composition object even when there
+/// is nothing visible. For the first moments of video, the joining surface
+/// dissolves on top of it all.
+pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlayComposition> {
+    let reveal = state.reveal_phase(Instant::now());
+    let controls = render_controls(state)?;
+    match reveal {
+        Some(t) => reveal::compose(state, t, &controls).or(Some(controls)),
+        None => Some(controls),
     }
 }
 
-/// Rasterise the controls and wrap them as an overlay composition.
-///
-/// Hidden controls become one transparent pixel. The element's `draw` signal
-/// requires a composition object even when there is nothing visible.
-pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlayComposition> {
+fn render_controls(state: &mut OverlayState) -> Option<gst_video::VideoOverlayComposition> {
     let (vw, vh) = state.display_size();
     if vw == 0 || vh == 0 {
         state.hits.clear();
@@ -402,16 +421,13 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
         return transparent_composition();
     }
 
+    let now = Instant::now();
+    state.sync_transitions(now);
     // One tracker read keeps the cache key, title and detail on the same
     // connection stage even if progress advances while we are painting.
     let connection = state.connection_stage();
     let alpha = state.opacity();
-    let persistent_live = state.profile.persistent_live_status();
-    let pulse = if alpha > 0.0 || persistent_live {
-        state.live_pulse()
-    } else {
-        0.0
-    };
+    let pulse = state.live_pulse();
     let key = state.render_key(connection, alpha);
     // The breath is kept out of `key` because idle redraws compare only the
     // key: decorative breathing rides on incoming frames without keeping a
@@ -422,6 +438,7 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
         render_scale: state.scale(),
         raster_scale: state.dpi.max(1.0),
         alpha,
+        now,
     };
     let breathing_status = match &state.cache {
         Some(cached) if cached.key == key => {
@@ -440,54 +457,30 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
         }
     }
 
-    // The element's `draw` signal requires a composition return value. `None`
-    // aborts inside GLib once the controls time out, so hidden means one fully
-    // transparent pixel rather than no object at all.
-    if alpha == 0.0 && !persistent_live {
-        state.scrims = ScrimCache::default();
-        let composition = transparent_composition()?;
-        state.cache = Some(CachedComposition {
-            key,
-            pulse: pulse_step,
-            composition: composition.clone(),
-            status: None,
-        });
-        return Some(composition);
-    }
-
     let mut hits: Vec<Hit> = Vec::new();
     let mut panels: Vec<Panel> = Vec::new();
+    // Always drawn: the stream being live and who is watching stay on
+    // screen, dimmed, after the rest of the controls have gone.
     place(
         &mut panels,
         &mut hits,
-        status_chip(state, connection, layout, pulse),
+        status_cluster(state, connection, layout, pulse),
     );
     let status_end = panels.len();
     if alpha > 0.0 {
         close_button(state, layout, &mut panels, &mut hits);
     }
     let roster_menu = if connection.is_none() && alpha > 0.0 {
-        roster::render(
-            state,
-            &mut panels,
-            &mut hits,
-            layout.frame,
-            (layout.render_scale, layout.raster_scale),
-            alpha,
-        )
+        roster::render(state, &mut panels, &mut hits, layout)
     } else {
         None
     };
-    let top_end = panels.len();
     if alpha > 0.0 {
         audio_cluster(state, layout, &mut panels, &mut hits);
-    }
-    let audio_end = panels.len();
-    if alpha > 0.0 {
         view_controls(state, layout, &mut panels, &mut hits);
-    }
-
-    if alpha == 0.0 && persistent_live {
+    } else {
+        // Hidden controls still take clicks where they were, which wakes
+        // them; only the co-viewer list needs to be visible to be used.
         hits.extend(
             state
                 .hits
@@ -498,30 +491,13 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     }
     state.hits = hits;
 
-    let (fw, fh) = layout.frame;
-    let status = if persistent_live {
-        &[][..]
-    } else {
-        &panels[..status_end]
-    };
-    let corners = [
-        (Corner::TopLeft, status),
-        (Corner::TopRight, &panels[status_end..top_end]),
-        (Corner::BottomLeft, &panels[top_end..audio_end]),
-        (Corner::BottomRight, &panels[audio_end..]),
-    ];
-    let mut rectangles = Vec::with_capacity(corners.len() + panels.len() + 1);
-    for (corner, controls) in corners {
-        rectangles.extend(state.scrims.rectangle(
-            corner,
-            controls,
-            (fw, fh),
-            layout.render_scale,
-            state.vignette_tint,
-            (alpha * 64.0) as u8,
-        ));
-    }
-    // The status chip, when drawn, is always the first panel.
+    let mut rectangles = state.scrims.rectangles(
+        layout.frame,
+        layout.render_scale,
+        state.vignette,
+        (alpha * 64.0) as u8,
+    );
+    // The status cluster, when drawn, is always the first panel.
     let status = (status_end > 0).then_some(rectangles.len());
     for panel in panels.into_iter().chain(roster_menu) {
         rectangles.push(panel.into_rectangle()?);
@@ -536,14 +512,12 @@ pub(super) fn render(state: &mut OverlayState) -> Option<gst_video::VideoOverlay
     Some(composition)
 }
 
-/// Replace only the status chip when nothing but the live dot's breath moved.
+/// Replace only the status cluster when nothing but the live dot's breath
+/// moved.
 ///
-/// The breath crosses a quantization step about fourteen times a second
-/// while the controls are shown, and the live monitor's chip breathes even
-/// when they are hidden. Every other rectangle is unchanged artwork, yet each
-/// step used to repaint them all on the streaming thread and hand D3D11 a new
-/// texture to upload for each one. Reusing the rectangles keeps their
-/// textures too.
+/// The breath crosses a quantization step about fourteen times a second, and
+/// the cluster breathes even while every other control is hidden. Every other
+/// rectangle is unchanged artwork; reusing them keeps their textures too.
 fn repaint_status(
     state: &mut OverlayState,
     index: usize,
@@ -555,8 +529,8 @@ fn repaint_status(
     let cached = state.cache.as_ref()?;
     let key = cached.key;
     let mut rectangles: Vec<_> = cached.composition.iter().collect();
-    // Same key, so the chip's geometry and hit rectangle are unchanged.
-    let (chip, _) = status_chip(state, connection, layout, pulse)?;
+    // Same key, so the cluster's geometry and hit rectangle are unchanged.
+    let (chip, _) = status_cluster(state, connection, layout, pulse)?;
     *rectangles.get_mut(index)? = chip.into_rectangle()?;
     let composition = gst_video::VideoOverlayComposition::new(rectangles.iter()).ok()?;
     state.cache = Some(CachedComposition {
@@ -568,9 +542,14 @@ fn repaint_status(
     Some(composition)
 }
 
-/// Status, top-left: a compact stream mark at rest; hovering expands it into
-/// real receive data. The live monitor's chip is always shown and says LIVE.
-fn status_chip(
+/// Status, top-left, always on screen: a LIVE pill with the breathing dot
+/// and, when known, an eye with how many people are watching. Hovering it
+/// grows it to the right with what is actually being received.
+///
+/// It dims rather than hides when the controls go, and dims further when the
+/// window is not active; a soft shadow and its own backdrop keep it legible
+/// over any picture without the edge vignette.
+fn status_cluster(
     state: &OverlayState,
     connection: Option<ConnectionStage>,
     layout: Layout,
@@ -578,148 +557,187 @@ fn status_chip(
 ) -> Option<(Panel, Hit)> {
     let Layout {
         render_scale,
-        raster_scale,
+        raster_scale: ps,
         alpha,
+        now,
         ..
     } = layout;
-    let persistent_live = state.profile.persistent_live_status();
-    let status_alpha = if persistent_live { 1.0 } else { alpha };
-    let status_ink = rgba(CREAM, status_alpha);
-    let expanded = status_expanded(state.hot == Some(Control::Stats));
-    let has_text = (expanded || persistent_live) && text::available();
-    let received = if expanded && has_text {
-        state.quality_label(connection)
-    } else {
-        String::new()
-    };
-    let quality = if persistent_live {
-        "LIVE"
-    } else {
-        received.as_str()
-    };
-    let mut detail = if expanded && has_text {
-        let detail = state.detail_label(connection);
-        if persistent_live {
-            Some(match detail {
-                Some(detail) => format!("{received}  \u{00b7}  {detail}"),
-                None => received.clone(),
-            })
-        } else {
-            detail
-        }
-    } else {
-        None
-    };
-    // Logical dimensions first; each is independently converted for the
-    // destination rectangle and for the source pixmap.
-    let h = if persistent_live { 28.0 } else { CHIP };
-    let leading = h;
-    let show_label = (expanded || persistent_live) && has_text;
-    let label_gap = if persistent_live { 4.0 } else { 8.0 };
-    let end_pad = if persistent_live { 10.0 } else { PAD };
-    let max_w = status_max_width(layout.logical_width()).max(h);
-    let label_size = LABEL * raster_scale;
-    let measure = |detail: Option<&String>| {
-        let mut width = text::width(quality, label_size, Weight::Semibold) / raster_scale;
-        if let Some(detail) = detail {
-            width += text::width(
-                &format!("  \u{00b7}  {detail}"),
-                label_size,
-                Weight::Regular,
-            ) / raster_scale;
-        }
-        width
-    };
-    let mut text_w = if show_label {
-        measure(detail.as_ref())
+    let sa = state.status_alpha(alpha, now);
+    let reveal = state.transitions.stats.value(now);
+    let has_text = text::available();
+    let expanded = (status_expanded(state.hot == Some(Control::Stats)) || reveal > 0.0) && has_text;
+
+    let h = STATUS_H;
+    let mono = MONO * ps;
+    let tracking = MONO_TRACKING * ps;
+    let dot = dot_radius(h);
+    let live_x = STATUS_PAD + dot * 2.0 + 7.0;
+    let live_w = if has_text {
+        text::width_tracked("LIVE", mono, Weight::Mono, tracking) / ps
     } else {
         0.0
     };
-    if expanded && persistent_live && leading + label_gap + text_w + end_pad > max_w {
-        detail = Some(received.clone());
-        text_w = measure(detail.as_ref());
-    }
-    if expanded && leading + label_gap + text_w + end_pad > max_w {
-        detail = None;
-        text_w = measure(None);
-    }
-    let w = if show_label {
-        (leading + label_gap + text_w + end_pad).min(max_w)
-    } else {
-        h
+    let (previous, viewers, _) = state.transitions.viewers;
+    let turn = state.transitions.viewers_turn(now);
+    let count_size = 11.0 * ps;
+    let count_width = |n: Option<usize>| {
+        n.map_or(0.0, |n| {
+            text::width(&n.to_string(), count_size, Weight::Mono) / ps
+        })
     };
-    // Centred on the close button's axis rather than sharing its top
-    // edge: the chip is shorter, and aligning tops leaves it looking
-    // like it slipped.
-    let x = MARGIN * render_scale;
-    let y = (MARGIN + (BUTTON - h) / 2.0) * render_scale;
+    let show_viewers = viewers.is_some() && has_text;
+    let divider_x = live_x + live_w + 10.0;
+    let eye_x = divider_x + 10.0;
+    let count_x = eye_x + EYE + 5.0;
+    let end = if show_viewers {
+        count_x + count_width(viewers).max(count_width(previous) * (1.0 - turn))
+    } else {
+        live_x + live_w
+    };
+    let base = end + STATUS_PAD;
 
+    let detail = if expanded {
+        let quality = state.quality_label(connection);
+        Some(match state.detail_label(connection) {
+            Some(detail) => format!("{quality}  \u{00b7}  {detail}"),
+            None => quality,
+        })
+    } else {
+        None
+    };
+    let detail_size = 12.0 * ps;
+    let extra = detail.as_ref().map_or(0.0, |detail| {
+        6.0 + text::width(detail, detail_size, Weight::Regular) / ps
+    });
+    let max_w = status_max_width(layout.logical_width()).max(h);
+    let w = (base + extra * reveal).min(max_w);
+
+    let shadow = STATUS_SHADOW;
+    let x = (MARGIN - shadow) * render_scale;
+    let top = MARGIN + (BUTTON - h) / 2.0;
+    let y = (top - shadow) * render_scale;
+    let (outer_w, outer_h) = (w + shadow * 2.0, h + shadow * 2.0);
     let panel = cluster(
         x,
         y,
-        w * render_scale,
-        h * render_scale,
-        w * raster_scale,
-        h * raster_scale,
+        outer_w * render_scale,
+        outer_h * render_scale,
+        outer_w * ps,
+        outer_h * ps,
         |pixmap| {
-            let (raster_w, raster_h) = (w * raster_scale, h * raster_scale);
-            if persistent_live {
-                tinted_panel(
+            let o = shadow * ps;
+            // The backdrop dims less than the ink, so a dimmed cluster keeps
+            // its contrast over bright picture instead of washing out.
+            let backing = 0.4 + 0.6 * sa;
+            let (pw, ph) = (w * ps, h * ps);
+            // A soft shadow, built from a few faint rings, separates the pill
+            // from bright picture without a hard outline.
+            for ring in 1..=4 {
+                let grow = ring as f32 * ps;
+                fill_round(
                     pixmap,
-                    raster_w,
-                    raster_h,
-                    10.0 * raster_scale,
-                    state.vignette_tint,
-                    status_alpha,
+                    o - grow,
+                    o - grow + ps,
+                    pw + grow * 2.0,
+                    ph + grow * 2.0,
+                    ph / 2.0 + grow,
+                    rgba((0.0, 0.0, 0.0), 0.05 * backing),
                 );
             }
-            // Centred in the leading box, so the label always clears it
-            // whatever height the chip is.
-            let lead = leading * raster_scale;
-            live_mark(
+            fill_round(pixmap, o, o, pw, ph, ph / 2.0, rgba(PANEL, 0.74 * backing));
+            if let Some(path) = rounded_rect(o + 0.5, o + 0.5, pw - 1.0, ph - 1.0, ph / 2.0) {
+                stroke(pixmap, &path, rgba(CREAM, 0.10 * sa), 1.0);
+            }
+            let mid = o + ph / 2.0;
+            let dot_x = o + (STATUS_PAD + dot) * ps;
+            circle(
                 pixmap,
-                lead / 2.0,
-                raster_h / 2.0,
-                dot_radius(h) * raster_scale,
-                rgba(ORANGE, status_alpha * pulse),
+                dot_x,
+                mid,
+                dot * 2.3 * ps,
+                rgba(LIVE, 0.16 * sa * pulse),
             );
-            if !show_label {
+            live_mark(pixmap, dot_x, mid, dot * ps, rgba(LIVE, sa * pulse));
+            if !has_text {
                 return;
             }
-            let baseline = raster_h / 2.0 + text::cap_height(label_size) / 2.0;
-            let mut caret = status_text_origin(leading, label_gap, raster_scale);
-            text::draw(
+            let baseline = |size: f32| mid + text::cap_height(size) / 2.0;
+            text::draw_tracked(
                 pixmap,
-                caret,
-                baseline,
-                quality,
-                label_size,
-                Weight::Semibold,
-                if persistent_live {
-                    rgba(ORANGE, status_alpha)
-                } else {
-                    status_ink
-                },
+                o + live_x * ps,
+                baseline(mono),
+                "LIVE",
+                mono,
+                Weight::Mono,
+                rgba(CREAM, sa),
+                tracking,
             );
-            if let Some(detail) = &detail {
-                caret += text::width(quality, label_size, Weight::Semibold);
-                let joined = format!("  \u{00b7}  {detail}");
-                text::draw(
+            let clip = o + pw - STATUS_PAD * ps * 0.5;
+            if show_viewers {
+                fill_round(
                     pixmap,
-                    caret,
-                    baseline,
-                    &joined,
-                    label_size,
+                    o + divider_x * ps,
+                    mid - 6.0 * ps,
+                    ps,
+                    12.0 * ps,
+                    0.5 * ps,
+                    rgba(CREAM, 0.20 * sa),
+                );
+                draw_svg_icon(
+                    pixmap,
+                    o + eye_x * ps,
+                    mid - EYE * ps / 2.0,
+                    EYE * ps,
+                    Icon::Eye,
+                    rgba(CREAM, 0.85 * sa),
+                );
+                // A changed count turns over: the old number lifts away as
+                // the new one settles in.
+                let mut count = |n: usize, ink: f32, dy: f32| {
+                    text::draw_clipped(
+                        pixmap,
+                        o + count_x * ps,
+                        baseline(count_size) + dy * ps,
+                        &n.to_string(),
+                        count_size,
+                        Weight::Mono,
+                        rgba(CREAM, sa * ink),
+                        0.0,
+                        clip,
+                    );
+                };
+                if let Some(previous) = previous.filter(|n| Some(*n) != viewers && turn < 1.0) {
+                    count(previous, 1.0 - turn, -5.0 * turn);
+                }
+                if let Some(viewers) = viewers {
+                    let arriving = previous.is_some_and(|n| n != viewers) && turn < 1.0;
+                    let (ink, dy) = if arriving {
+                        (turn, 5.0 * (1.0 - turn))
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    count(viewers, ink, dy);
+                }
+            }
+            if let Some(detail) = &detail {
+                text::draw_clipped(
+                    pixmap,
+                    o + (end + 6.0) * ps,
+                    baseline(detail_size),
+                    detail,
+                    detail_size,
                     Weight::Regular,
-                    rgba(CREAM, 0.88 * status_alpha),
+                    rgba(CREAM, 0.82 * sa * reveal),
+                    0.0,
+                    clip,
                 );
             }
         },
     )?;
     let hit = Hit {
         control: Control::Stats,
-        x,
-        y,
+        x: MARGIN * render_scale,
+        y: top * render_scale,
         w: w * render_scale,
         h: h * render_scale,
     };
@@ -733,25 +751,30 @@ fn place(panels: &mut Vec<Panel>, hits: &mut Vec<Hit>, placed: Option<(Panel, Hi
     }
 }
 
-/// One square button: an optional rounded backdrop behind a single glyph.
+/// One square button: an optional rounded backdrop behind its glyphs. More
+/// than one glyph cross-fades between states, each drawn from its own cached
+/// raster rather than a new one per blended colour.
 fn icon_button(
     layout: Layout,
     (x, y): (f32, f32),
     control: Control,
     backdrop: Option<Color>,
-    icon: Icon,
-    ink: Color,
+    glyphs: &[(Icon, Color)],
 ) -> Option<(Panel, Hit)> {
     let size = BUTTON * layout.render_scale;
     let raster = BUTTON * layout.raster_scale;
     let panel = cluster(x, y, size, size, raster, raster, |pixmap| {
         let glyph = ICON * layout.raster_scale;
-        if let Some(backdrop) = backdrop {
+        if let Some(backdrop) = backdrop.filter(|color| color.alpha() > 0.0) {
             let radius = CONTROL_RADIUS * layout.raster_scale;
             fill_round(pixmap, 0.0, 0.0, raster, raster, radius, backdrop);
         }
         let inset = (raster - glyph) / 2.0;
-        draw_svg_icon(pixmap, inset, inset, glyph, icon, ink);
+        for &(icon, ink) in glyphs {
+            if ink.alpha() > 0.0 {
+                draw_svg_icon(pixmap, inset, inset, glyph, icon, ink);
+            }
+        }
     })?;
     let hit = Hit {
         control,
@@ -763,9 +786,15 @@ fn icon_button(
     Some((panel, hit))
 }
 
+/// How bright a control's glyph is: a little dimmer at rest, eased to full
+/// under the pointer.
+fn hot_alpha(state: &OverlayState, control: Control, now: Instant) -> f32 {
+    0.94 + 0.06 * state.hover(control, now)
+}
+
 /// Close, top-right: where a window's close button would be, since this
-/// frame has no title bar of its own. Tinted red on hover: it ends the
-/// session.
+/// frame has no title bar of its own. Eases to red under the pointer: it
+/// ends the session.
 fn close_button(
     state: &OverlayState,
     layout: Layout,
@@ -776,18 +805,22 @@ fn close_button(
         frame: (fw, _),
         render_scale,
         alpha,
+        now,
         ..
     } = layout;
     let x = fw - MARGIN * render_scale - BUTTON * render_scale;
     let y = MARGIN * render_scale;
-    let hovered = state.hot == Some(Control::Close);
+    let hover = state.hover(Control::Close, now);
     let button = icon_button(
         layout,
         (x, y),
         Control::Close,
-        hovered.then(|| rgba(DANGER, 0.16 * alpha)),
-        Icon::Close,
-        rgba(if hovered { DANGER } else { CREAM }, alpha),
+        // Strong enough to read as red over the neutral edge shade.
+        Some(rgba(DANGER, 0.24 * alpha * hover)),
+        &[
+            (Icon::Close, rgba(CREAM, alpha * (1.0 - hover) * 0.94)),
+            (Icon::Close, rgba(DANGER, alpha * hover)),
+        ],
     );
     place(panels, hits, button);
 }
@@ -806,20 +839,24 @@ fn audio_cluster(
         render_scale,
         raster_scale,
         alpha,
+        now,
     } = layout;
     let logical_width = layout.logical_width();
     let track = audio_track_width(logical_width);
-    let open = state.audio_open() && track >= 36.0;
+    let fits = track >= 36.0;
+    let open = state.audio_open() && fits;
+    // How far the slider has grown out of the speaker.
+    let shown = if fits {
+        state.transitions.audio.value(now)
+    } else {
+        0.0
+    };
     let gap = 12.0;
     let h = BUTTON;
     // The slider grows out to the right of the speaker, which stays
     // exactly where it was. Recentring the icon in a wider pill would
     // make it jump sideways under the cursor that just opened it.
-    let w = if open {
-        BUTTON + gap + track + PAD
-    } else {
-        BUTTON
-    };
+    let w = BUTTON + (gap + track + PAD) * shown;
     let x = MARGIN * render_scale;
     let y = fh - (MARGIN + h) * render_scale;
 
@@ -828,7 +865,8 @@ fn audio_cluster(
     } else {
         state.volume as f32
     };
-    let muted = state.muted;
+    let muted = state.transitions.muted.value(now);
+    let lit = shown.max(state.hover(Control::Mute, now));
 
     let Some(panel) = cluster(
         x,
@@ -844,21 +882,43 @@ fn audio_cluster(
             let gap = gap * raster_scale;
             let track = track * raster_scale;
             let icon = ICON * raster_scale;
-            if open || state.hot == Some(Control::Mute) {
-                fill_round(pixmap, 0.0, 0.0, w, h, h * 0.36, rgba(CREAM, 0.08 * alpha));
-            }
-            speaker(
+            fill_round(
                 pixmap,
-                (button - icon) / 2.0,
-                (h - icon) / 2.0,
-                icon,
-                muted,
-                level,
-                rgba(CREAM, hot_alpha(state, Control::Mute) * alpha),
+                0.0,
+                0.0,
+                w,
+                h,
+                h * 0.36,
+                rgba(CREAM, 0.08 * alpha * lit),
             );
-            if !open {
+            let ink = hot_alpha(state, Control::Mute, now) * alpha;
+            // Muting cross-fades the cone into the slashed glyph.
+            let (ix, iy) = ((button - icon) / 2.0, (h - icon) / 2.0);
+            let audible = speaker_icon(false, state.volume as f32);
+            if muted < 1.0 {
+                draw_svg_icon(
+                    pixmap,
+                    ix,
+                    iy,
+                    icon,
+                    audible,
+                    rgba(CREAM, ink * (1.0 - muted)),
+                );
+            }
+            if muted > 0.0 {
+                draw_svg_icon(
+                    pixmap,
+                    ix,
+                    iy,
+                    icon,
+                    Icon::SpeakerSlash,
+                    rgba(CREAM, ink * muted),
+                );
+            }
+            if shown <= 0.0 {
                 return;
             }
+            let slider = alpha * shown;
             let tx = button + gap;
             let th = TRACK_HEIGHT * raster_scale;
             let ty = h / 2.0 - th / 2.0;
@@ -869,7 +929,7 @@ fn audio_cluster(
                 track,
                 th,
                 th / 2.0,
-                rgba(CREAM, 0.40 * alpha),
+                rgba(CREAM, 0.40 * slider),
             );
             if level > 0.0 {
                 fill_round(
@@ -879,15 +939,15 @@ fn audio_cluster(
                     track * level,
                     th,
                     th / 2.0,
-                    rgba(ORANGE, alpha),
+                    rgba(ORANGE, slider),
                 );
             }
             circle(
                 pixmap,
                 tx + track * level,
                 h / 2.0,
-                KNOB * raster_scale,
-                rgba(CREAM, alpha),
+                KNOB * raster_scale * (0.6 + 0.4 * shown),
+                rgba(CREAM, slider),
             );
         },
     ) else {
@@ -934,41 +994,66 @@ fn view_controls(
         frame: (fw, fh),
         render_scale,
         alpha,
+        now,
         ..
     } = layout;
-    let audio_displaces_view_controls = state.audio_open()
-        && layout.logical_width() < MARGIN * 2.0 + BUTTON * 3.0 + 20.0 + PAD + TRACK;
-    if audio_displaces_view_controls {
+    let crowded = layout.logical_width() < MARGIN * 2.0 + BUTTON * 3.0 + 20.0 + PAD + TRACK;
+    // In a narrow window the slider needs this corner: the view controls
+    // fade out as it grows, and stop taking clicks while it is open.
+    let room = if crowded {
+        1.0 - state.transitions.audio.value(now)
+    } else {
+        1.0
+    };
+    if room <= 0.0 {
         return;
     }
+    let clickable = !(crowded && state.audio_open());
+    let mut own = Vec::new();
+    let hits_out = hits;
+    let hits = &mut own;
+    let alpha = alpha * room;
+    let layout = Layout { alpha, ..layout };
     let y = fh - (MARGIN + BUTTON) * render_scale;
 
-    let active = state.always_on_top;
-    let tint = if active { ORANGE } else { CREAM };
+    let pinned = state.transitions.pinned.value(now);
+    let pin_hover = state.hover(Control::Pin, now);
+    let pin_ink = hot_alpha(state, Control::Pin, now) * alpha;
     let pin = icon_button(
         layout,
         (fw - (MARGIN + BUTTON * 2.0 + 8.0) * render_scale, y),
         Control::Pin,
-        (active || state.hot == Some(Control::Pin)).then(|| rgba(tint, 0.10 * alpha)),
-        Icon::Pin,
-        rgba(tint, hot_alpha(state, Control::Pin) * alpha),
+        Some(rgba(
+            mix(CREAM, ORANGE, pinned),
+            0.10 * alpha * pinned.max(pin_hover),
+        )),
+        &[
+            (Icon::Pin, rgba(CREAM, pin_ink * (1.0 - pinned))),
+            (Icon::Pin, rgba(ORANGE, pin_ink * pinned)),
+        ],
     );
     place(panels, hits, pin);
 
     // Fullscreen remains the right-most control, where video players put it.
+    let full = state.transitions.fullscreen.value(now);
+    let full_ink = hot_alpha(state, Control::Fullscreen, now) * alpha;
     let fullscreen = icon_button(
         layout,
         (fw - (MARGIN + BUTTON) * render_scale, y),
         Control::Fullscreen,
-        (state.hot == Some(Control::Fullscreen)).then(|| rgba(CREAM, 0.10 * alpha)),
-        if state.fullscreen {
-            Icon::ArrowsIn
-        } else {
-            Icon::ArrowsOut
-        },
-        rgba(CREAM, hot_alpha(state, Control::Fullscreen) * alpha),
+        Some(rgba(
+            CREAM,
+            0.10 * alpha * state.hover(Control::Fullscreen, now),
+        )),
+        &[
+            (Icon::ArrowsOut, rgba(CREAM, full_ink * (1.0 - full))),
+            (Icon::ArrowsIn, rgba(CREAM, full_ink * full)),
+        ],
     );
     place(panels, hits, fullscreen);
+    if clickable {
+        hits_out.append(hits);
+    }
 }
 
 pub(super) fn transparent_composition() -> Option<gst_video::VideoOverlayComposition> {
@@ -1055,12 +1140,16 @@ mod tests {
     #[test]
     fn hidden_cache_hits_do_not_build_labels() {
         // Hidden playback used to format both populated labels on every frame.
+        // The status cluster stays on screen while hidden, so hold its breath
+        // in one bucket: this measures the cache, not the breathing.
         gst::init().unwrap();
         let mut state = populated_state();
+        state.born = Instant::now();
         let first = render(&mut state).unwrap();
         let labels = super::super::LABEL_BUILDS.get();
         let rasters = SVG_RASTERS.get();
         for _ in 0..600 {
+            state.born = Instant::now();
             assert_eq!(render(&mut state).unwrap().seqnum(), first.seqnum());
         }
         assert_eq!(super::super::LABEL_BUILDS.get() - labels, 0);
@@ -1082,7 +1171,7 @@ mod tests {
                 }),
                 None,
                 Some(WatchProfile {
-                    name: "João".into(),
+                    name: "Jo├úo".into(),
                     avatar: None,
                 }),
                 None,
@@ -1093,6 +1182,8 @@ mod tests {
         assert!(state.watch_avatars[0].is_some());
         for dpi in [1.0, 1.5, 2.0] {
             state.dpi = dpi;
+            // Geometry, not motion: let the list open and close at once.
+            state.animations_enabled = false;
             let collapsed = render(&mut state).unwrap();
             let hit = |control: Control, state: &OverlayState| {
                 *state
@@ -1148,6 +1239,8 @@ mod tests {
         let mut state = populated_state();
         state.pinned = true;
         state.hot = Some(Control::Stats);
+        // The expansion itself animates; settle it so this measures reuse.
+        state.animations_enabled = false;
         state.born = Instant::now();
         let first = render(&mut state).unwrap();
         let labels = super::super::LABEL_BUILDS.get();
@@ -1295,58 +1388,103 @@ mod tests {
     }
 
     #[test]
-    fn audio_vignette_grows_under_the_slider_and_fades_away_with_it() {
+    fn the_status_cluster_stays_on_screen_dimmed_when_the_controls_hide() {
+        // LIVE and the viewer count used to vanish with the controls. They
+        // stay, at a low opacity that rises with the controls and drops a
+        // little further when the window is not active.
+        use super::super::{STATUS_IDLE, STATUS_IDLE_UNFOCUSED};
+        gst::init().unwrap();
+        let mut state = populated_state();
+        state.animations_enabled = false;
+        let strongest = |state: &OverlayState, composition: &gst_video::VideoOverlayComposition| {
+            let index = state.cache.as_ref().unwrap().status.unwrap();
+            let rect = composition.rectangle(index as u32).unwrap();
+            let buffer = rect.pixels_unscaled_raw(rect.flags());
+            let map = buffer.map_readable().unwrap();
+            map.as_slice()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[3])
+                .max()
+                .unwrap()
+        };
+        let hidden = render(&mut state).unwrap();
+        assert_eq!(hidden.n_rectangles(), 1, "only the status cluster remains");
+        assert!(state.hits.iter().any(|hit| hit.control == Control::Stats));
+        let now = Instant::now();
+        assert!((state.status_alpha(state.opacity(), now) - STATUS_IDLE).abs() < 1e-6);
+        let dim = strongest(&state, &hidden);
+        assert!(dim > 40, "the dimmed cluster must stay readable");
+
+        state.set_focused(false);
+        let unfocused = render(&mut state).unwrap();
+        assert!((state.status_alpha(0.0, now) - STATUS_IDLE_UNFOCUSED).abs() < 1e-6);
+        assert!(strongest(&state, &unfocused) < dim);
+
+        state.set_focused(true);
+        state.pinned = true;
+        let shown = render(&mut state).unwrap();
+        assert_eq!(state.status_alpha(state.opacity(), now), 1.0);
+        assert!(strongest(&state, &shown) > dim);
+    }
+
+    #[test]
+    fn edge_vignette_shades_every_edge_neutrally_and_fades_with_the_controls() {
+        // Orange corner scrims read as stains. The shade is now near-black,
+        // reaches along every edge, is deepest top and bottom where the
+        // controls sit, and leaves with them.
         gst::init().unwrap();
         let mut state = populated_state();
         state.video = (3840, 2160);
         state.client = (1200, 950); // letterboxed at 150% scaling
         state.dpi = 1.5;
         state.pinned = true;
-        let audio_scrim = |state: &mut OverlayState| {
-            render(state)
-                .unwrap()
+        let vignette = |state: &mut OverlayState| {
+            let composition = render(state).unwrap();
+            let (fw, fh) = (3840, 2160);
+            composition
                 .iter()
-                .find(|rect| {
-                    let (x, y, _, _) = rect.render_rectangle();
-                    x == 0 && y > 0
+                .filter(|rect| {
+                    let (x, y, w, h) = rect.render_rectangle();
+                    (w == fw && (y == 0 || y as u32 + h == fh))
+                        || (h == fh && (x == 0 || x as u32 + w == fw))
                 })
-                .unwrap()
+                .collect::<Vec<_>>()
         };
-        let closed = audio_scrim(&mut state);
-        let speaker = state
-            .hits
-            .iter()
-            .find(|hit| hit.control == Control::Mute)
-            .unwrap();
-        let center = (speaker.x + speaker.w / 2.0, speaker.y + speaker.h / 2.0);
-        state.on_mouse_move(center.0, center.1);
-        let open = audio_scrim(&mut state);
-        assert!(open.render_rectangle().2 > closed.render_rectangle().2);
-        assert_eq!(open.render_rectangle().3, closed.render_rectangle().3);
-
-        let pixels = |rect: &gst_video::VideoOverlayRectangle| {
+        let peak = |rect: &gst_video::VideoOverlayRectangle| {
             let buffer = rect.pixels_unscaled_raw(rect.flags());
             let map = buffer.map_readable().unwrap();
             assert!(
-                map.len() <= 10 * 1024,
-                "scrim texture grew with the source resolution"
+                map.len() <= 1024,
+                "vignette texture grew with the source resolution"
             );
-            let rows = map.as_slice().as_chunks::<4>().0;
-            assert_eq!(
-                rows.last().unwrap()[3],
-                0,
-                "visible seam at a feathered edge"
-            );
-            rows.iter().map(|pixel| pixel[3]).max().unwrap()
+            let pixels = map.as_slice().as_chunks::<4>().0.to_vec();
+            assert!(pixels.iter().any(|pixel| pixel[3] == 0), "visible seam");
+            for pixel in &pixels {
+                // BGRA, premultiplied: no channel may carry a tint.
+                assert!(pixel[0] <= 8 && pixel[1] <= 8 && pixel[2] <= 8);
+            }
+            pixels.iter().map(|pixel| pixel[3]).max().unwrap()
         };
-        let opaque = pixels(&open);
+        let shown = vignette(&mut state);
+        assert_eq!(shown.len(), 4);
+        let strongest: Vec<_> = shown.iter().map(peak).collect();
+        // Top and bottom bands are stronger than the side bands.
+        assert!(strongest[0] > strongest[2] && strongest[1] > strongest[3]);
+
         state.pinned = false;
         state.fade_in_at = Instant::now() - FADE_IN;
-        state.shown_at = Instant::now() - HIDE_AFTER - FADE_OUT / 2;
-        let faded = pixels(&audio_scrim(&mut state));
-        assert!(faded > 0 && faded < opaque);
+        state.shown_at = Instant::now() - HIDE_AFTER - FADE_OUT / 3;
+        let fading = vignette(&mut state);
+        assert_eq!(fading.len(), 4);
+        assert!(peak(&fading[0]) < strongest[0]);
         state.shown_at -= FADE_OUT;
-        assert_eq!(render(&mut state).unwrap().n_rectangles(), 1);
+        assert!(vignette(&mut state).is_empty());
+
+        state.pinned = true;
+        state.vignette = Vignette::Off;
+        assert!(vignette(&mut state).is_empty());
     }
 
     #[test]
@@ -1471,7 +1609,7 @@ mod tests {
                     let color = rgba(rgb, alpha);
                     let original = legacy_icon(size, icon, color);
                     let mut expected = Pixmap::new(64, 64).unwrap();
-                    expected.fill(rgba(VignetteTint::Ember.surface(), 1.0));
+                    expected.fill(rgba(PANEL, 1.0));
                     let mut actual = expected.clone();
                     expected.draw_pixmap(
                         2,
@@ -1515,12 +1653,6 @@ mod tests {
                 legacy_icon(38.0, expected, rgba(CREAM, 1.0)).data()
             );
         }
-    }
-
-    #[test]
-    fn status_text_origin_scales_logical_height_once() {
-        assert_eq!(status_text_origin(30.0, 4.0, 1.5), 51.0);
-        assert_eq!(status_text_origin(34.0, 8.0, 2.0), 84.0);
     }
 
     #[test]
@@ -1619,6 +1751,7 @@ mod tests {
             Icon::Pin,
             Icon::ArrowsOut,
             Icon::ArrowsIn,
+            Icon::Eye,
         ] {
             let mut pixmap = Pixmap::new(24, 24).unwrap();
             draw_svg_icon(&mut pixmap, 2.0, 2.0, 20.0, icon, rgba(CREAM, 1.0));

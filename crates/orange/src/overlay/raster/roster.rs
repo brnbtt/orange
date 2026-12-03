@@ -17,10 +17,15 @@ pub(super) fn render(
     state: &OverlayState,
     panels: &mut Vec<Panel>,
     hits: &mut Vec<Hit>,
-    (fw, fh): (f32, f32),
-    (render_scale, raster_scale): (f32, f32),
-    alpha: f32,
+    layout: Layout,
 ) -> Option<Panel> {
+    let Layout {
+        frame: (fw, fh),
+        render_scale,
+        raster_scale,
+        alpha,
+        now,
+    } = layout;
     let roster = state.displayed_watch_roster()?;
     let width = fw / render_scale - MARGIN * 2.0;
     let height = fh / render_scale - CHIP_TOP - (MARGIN + BUTTON + GAP);
@@ -55,8 +60,19 @@ pub(super) fn render(
     let share_height = if show_share { NAME_ACTION } else { 0.0 };
     let rows = ((panel_height - LIST_HEADER - share_height) / LIST_ROW).max(0.0) as usize;
     let can_open = has_text && panel_width >= 124.0 && rows > 0;
-    let hover = can_open && state.hot == Some(Control::WatchRoster);
-    let rim = state.vignette_tint.surface();
+    let open = can_open && state.roster_open();
+    // How far the list has opened; it also lights the chip it hangs from.
+    let reveal = if can_open {
+        state.transitions.roster.value(now)
+    } else {
+        0.0
+    };
+    let lit = if can_open {
+        state.hover(Control::WatchRoster, now).max(reveal)
+    } else {
+        0.0
+    };
+    let rim = PANEL;
     if let Some(chip) = cluster(
         x,
         y,
@@ -67,9 +83,15 @@ pub(super) fn render(
         |pixmap| {
             let w = chip_width * raster_scale;
             let h = CHIP_HEIGHT * raster_scale;
-            if hover || (can_open && state.watch_roster_open) {
-                fill_round(pixmap, 0.0, 0.0, w, h, h / 2.0, rgba(CREAM, alpha * 0.10));
-            }
+            fill_round(
+                pixmap,
+                0.0,
+                0.0,
+                w,
+                h,
+                h / 2.0,
+                rgba(CREAM, alpha * 0.10 * lit),
+            );
             let radius = AVATAR * raster_scale / 2.0;
             // Paint the leftmost avatar last so later avatars tuck behind it.
             for idx in (0..icons).rev() {
@@ -121,14 +143,18 @@ pub(super) fn render(
         }
     }
 
-    if !can_open || !state.watch_roster_open {
+    if !can_open || (!open && reveal <= 0.0) {
         return None;
     }
     let display_rows = n.max(1).min(rows);
     let rows_height = LIST_HEADER + display_rows as f32 * LIST_ROW;
     let h = rows_height + share_height;
     let x = fw - (MARGIN + panel_width) * render_scale;
-    let y = (CHIP_TOP + CHIP_HEIGHT + GAP) * render_scale;
+    // The list drops a few pixels into place as it fades in, and lifts
+    // back toward the chip as it closes.
+    let y = (CHIP_TOP + CHIP_HEIGHT + GAP - 6.0 * (1.0 - reveal)) * render_scale;
+    let alpha = alpha * reveal;
+    let share_hover = state.hover(Control::ShareViewerProfile, now);
     let list = cluster(
         x,
         y,
@@ -137,12 +163,11 @@ pub(super) fn render(
         panel_width * raster_scale,
         h * raster_scale,
         |pixmap| {
-            tinted_panel(
+            panel(
                 pixmap,
                 panel_width * raster_scale,
                 h * raster_scale,
                 CONTROL_RADIUS * raster_scale,
-                state.vignette_tint,
                 alpha,
             );
             let draw_label = |pixmap: &mut Pixmap, x: f32, y: f32, label: &str, weight, tint| {
@@ -201,15 +226,7 @@ pub(super) fn render(
                     (panel_width - 16.0) * raster_scale,
                     44.0 * raster_scale,
                     8.0 * raster_scale,
-                    rgba(
-                        ORANGE,
-                        alpha
-                            * if state.hot == Some(Control::ShareViewerProfile) {
-                                0.22
-                            } else {
-                                0.10
-                            },
-                    ),
+                    rgba(ORANGE, alpha * (0.10 + 0.12 * share_hover)),
                 );
                 let (action, visibility) = if roster.sharing_profile {
                     ("Hide my profile", "Visible to anyone in this stream")
@@ -236,13 +253,24 @@ pub(super) fn render(
             }
         },
     )?;
-    if show_share {
+    if open {
+        if show_share {
+            hits.push(Hit {
+                control: Control::ShareViewerProfile,
+                x: x + 8.0 * render_scale,
+                y: y + rows_height * render_scale,
+                w: (panel_width - 16.0) * render_scale,
+                h: 44.0 * render_scale,
+            });
+        }
+        // The rest of the list, and the gap above it, hold a hover-opened
+        // list open while the pointer reads it.
         hits.push(Hit {
-            control: Control::ShareViewerProfile,
-            x: x + 8.0 * render_scale,
-            y: y + rows_height * render_scale,
-            w: (panel_width - 16.0) * render_scale,
-            h: 44.0 * render_scale,
+            control: Control::RosterList,
+            x,
+            y: (CHIP_TOP + CHIP_HEIGHT) * render_scale,
+            w: panel_width * render_scale,
+            h: (h + GAP) * render_scale,
         });
     }
     Some(list)
@@ -350,7 +378,7 @@ mod tests {
             19.0,
             Some("Ana"),
             Some(&photo),
-            VignetteTint::Ember.surface(),
+            PANEL,
             0.5,
         );
         let center = raster.pixel(21, 21).unwrap();

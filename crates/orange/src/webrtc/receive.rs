@@ -241,6 +241,7 @@ fn attach_video_sink_to_playback(
     // SAFETY: run_loopback/run_watch and the lifecycle test retain the unique
     // window owner until after the sink is stopped and released.
     unsafe { overlay_iface.set_window_handle(hwnd as usize) };
+    crate::overlay::watch_presents(&sink.element, playback.overlay());
     Ok(())
 }
 
