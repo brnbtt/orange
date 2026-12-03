@@ -18,6 +18,7 @@
 //! the more it matters. Hovering makes no sound; sweeping the pointer across a
 //! list used to tick on every row and buried the cues that meant something.
 
+mod mixer;
 mod synth;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,14 +237,13 @@ fn render(score: &Score) -> Vec<u8> {
 
 /// Play a stream cue, returning immediately.
 ///
-/// `PlaySound` has one slot per process, so a second cue cuts the first short.
-/// For stream events that is the behaviour you want: rapid events collapse
-/// into the most recent one rather than queuing into a stutter.
+/// Cues mix rather than replace each other (see `mixer`); a stream cue also
+/// marks a short window in which interface cues play quieter beneath it.
 pub fn play(cue: Cue) {
     let mut until = NOTIFICATION_UNTIL
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if play_wave(cue.wave()) {
+    if play_wave(cue.wave(), 1.0) {
         let last = cue
             .score()
             .notes
@@ -254,7 +254,6 @@ pub fn play(cue: Cue) {
         *until = Some(Instant::now() + Duration::from_millis(u64::from(last)) + NOTIFICATION_HOLD);
     }
 }
-
 pub(crate) fn set_interface_sounds(enabled: bool) {
     INTERFACE_SOUNDS.store(enabled, Ordering::Relaxed);
 }
@@ -277,8 +276,9 @@ pub(crate) fn prepare() {
         });
 }
 
-/// Answer a deliberate action, unless a stream cue is still being heard: a
-/// friend going live matters more than the click that happened alongside it.
+/// Answer a deliberate action. While a stream cue is still being heard the
+/// knock plays underneath it at a lower level: a friend going live matters
+/// more than the click that happened alongside it.
 pub(crate) fn interact(cue: UiCue) {
     if !INTERFACE_SOUNDS.load(Ordering::Relaxed) {
         return;
@@ -286,16 +286,24 @@ pub(crate) fn interact(cue: UiCue) {
     let Ok(until) = NOTIFICATION_UNTIL.try_lock() else {
         return;
     };
-    if !notification_holds(*until, Instant::now()) {
-        play_wave(cue.wave());
+    let under_a_stream_cue = notification_holds(*until, Instant::now());
+    drop(until);
+    if !under_a_stream_cue {
+        play_wave(cue.wave(), 1.0);
+    } else if mixer::available() {
+        play_wave(cue.wave(), 0.5);
     }
 }
-
 fn notification_holds(until: Option<Instant>, now: Instant) -> bool {
     until.is_some_and(|until| now < until)
 }
 
-fn play_wave(wave: &'static [u8]) -> bool {
+fn play_wave(wave: &'static [u8], gain: f32) -> bool {
+    if mixer::play(&wave[44..], gain) {
+        return true;
+    }
+    // No audio device the mixer could open: fall back to the system player,
+    // which cannot overlap cues but at least plays them.
     // SAFETY: the buffer is static, so it stays valid for the whole
     // asynchronous playback. SND_MEMORY means the pointer is data rather than a
     // name, so the PCWSTR type is only how PlaySound spells "some bytes".
@@ -308,7 +316,6 @@ fn play_wave(wave: &'static [u8]) -> bool {
         .as_bool()
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::synth::{samples_for_ms, PARTIALS};
@@ -529,6 +536,22 @@ mod tests {
             now
         ));
         assert!(!notification_holds(Some(now), now));
+    }
+
+    #[test]
+    #[ignore = "plays sound through the default device; run with --ignored"]
+    fn rapid_presses_overlap_through_the_mixer() {
+        // cargo test -p orange-client rapid_presses -- --ignored --nocapture
+        //
+        // Five quick selections and a stream cue on top: with the mixer they
+        // overlap smoothly where PlaySound used to chop each one off.
+        for _ in 0..5 {
+            assert!(play_wave(UiCue::Select.wave(), 1.0));
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(play_wave(Cue::Live.wave(), 1.0));
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(mixer::available(), "the mixer fell back to PlaySound");
     }
 
     #[test]

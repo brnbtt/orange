@@ -176,9 +176,11 @@ pub struct Requests {
     pub wants_friends: &'static str,
     pub request_pending: &'static str,
     pub incoming: &'static str,
-    pub no_incoming: &'static str,
     pub sent: &'static str,
-    pub no_pending_sent: &'static str,
+    pub empty_title: &'static str,
+    pub empty_body: &'static str,
+    pub waiting_on_you: &'static str,
+    pub nothing_sent: &'static str,
 }
 
 #[derive(Clone, Copy)]

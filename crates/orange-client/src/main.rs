@@ -1623,19 +1623,22 @@ impl Orange {
     fn join(&mut self, code: String) {
         let code = code.trim().to_ascii_uppercase();
         if code.is_empty() {
-            self.show_error(self.copy().notice.no_clipboard_code);
+            self.show_notice(NoticeKind::Ordinary, self.copy().notice.no_clipboard_code);
             return;
         }
         if !is_valid_room_code(&code) {
-            self.show_error(self.copy().notice.invalid_room_code);
+            self.show_notice(NoticeKind::Ordinary, self.copy().notice.invalid_room_code);
             return;
         }
         if self.watches.iter().any(|watch| watch.code == code) {
-            self.show_error(i18n::fill(self.copy().notice.already_watching, &code));
+            self.show_notice(
+                NoticeKind::Ordinary,
+                i18n::fill(self.copy().notice.already_watching, &code),
+            );
             return;
         }
         if self.own_codes.contains(&code) {
-            self.show_error(self.copy().notice.own_stream_code);
+            self.show_notice(NoticeKind::Ordinary, self.copy().notice.own_stream_code);
             return;
         }
         if !supervisor::gstreamer_available() {

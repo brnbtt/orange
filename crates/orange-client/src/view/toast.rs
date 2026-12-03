@@ -68,7 +68,7 @@ impl Orange {
     ) -> Option<impl IntoElement> {
         let notice = self.notice.as_ref()?;
         let (background, border, text, shadow, tint) = match notice.kind {
-            NoticeKind::Ordinary => (SURFACE, BORDER, MUTED, INK, MUTED),
+            NoticeKind::Ordinary => (SURFACE, BORDER_HOVER, TEXT, INK, ORANGE_DIM),
             NoticeKind::Success => (SUCCESS_WASH, SUCCESS_EDGE, TEXT, SUCCESS_EDGE, SUCCESS),
             NoticeKind::Failure => (DANGER_WASH, DANGER_EDGE, DANGER, INK, DANGER),
         };
@@ -108,6 +108,12 @@ impl Orange {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                 }))
+                // Guidance, not a fault: the brand ring rather than a warning
+                // colour, because most of these tell someone what to do next.
+                .children(
+                    (notice.kind == NoticeKind::Ordinary)
+                        .then(|| div().pt(px(3.0)).child(ring_mark(7.0))),
+                )
                 .child(
                     div()
                         .flex_1()
