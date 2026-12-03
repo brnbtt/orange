@@ -1675,22 +1675,11 @@ impl Drop for Orange {
 
 type ClientOwner = Rc<RefCell<Option<client::Client>>>;
 
-fn shutdown_owned_client(owner: &ClientOwner) -> anyhow::Result<()> {
-    shutdown_owned_client_with(owner, client::Client::shutdown)
-}
-
 fn finish_owned_client(owner: &ClientOwner) -> anyhow::Result<()> {
-    shutdown_owned_client_with(owner, client::Client::shutdown_final)
-}
-
-fn shutdown_owned_client_with(
-    owner: &ClientOwner,
-    shutdown: impl FnOnce(&mut client::Client) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
     let Some(mut client) = owner.borrow_mut().take() else {
         return Ok(());
     };
-    if let Err(error) = shutdown(&mut client) {
+    if let Err(error) = client.shutdown_final() {
         owner.borrow_mut().replace(client);
         return Err(error);
     }
@@ -1746,12 +1735,14 @@ fn main() {
     Application::new().run(move |cx: &mut App| {
         let quit_owner = Rc::clone(&app_client_owner);
         cx.on_app_quit(move |_| {
-            let quit_owner = Rc::clone(&quit_owner);
-            async move {
-                if let Err(error) = shutdown_owned_client(&quit_owner) {
-                    eprintln!("[client] app-quit shutdown failed: {error:#}");
+            // GPUI is still tearing down Windows UI here. Signal the tray
+            // owner now and only join after the app's message loop returns.
+            if let Some(client) = quit_owner.borrow().as_ref() {
+                if let Err(error) = client.request_shutdown() {
+                    eprintln!("[client] could not request tray shutdown: {error:#}");
                 }
             }
+            std::future::ready(())
         })
         // GPUI subscriptions cancel on Drop; detaching retains this observer
         // until the App emitter itself is dropped.
@@ -1800,6 +1791,18 @@ fn main() {
         // events arrive over a channel and are drained on a timer here.
         if client_available {
             let event_owner = Rc::clone(&app_client_owner);
+            let locale_owner = Rc::clone(&app_client_owner);
+            let _ = window.update(cx, |view, _, cx| {
+                if let Some(client) = locale_owner.borrow().as_ref() {
+                    client.set_locale(view.locale);
+                }
+                cx.observe_self(move |view, _| {
+                    if let Some(client) = locale_owner.borrow().as_ref() {
+                        client.set_locale(view.locale);
+                    }
+                })
+                .detach();
+            });
             cx.spawn(async move |cx| loop {
                 Timer::after(Duration::from_millis(200)).await;
                 loop {
@@ -1810,12 +1813,19 @@ fn main() {
                         Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => return,
                     };
                     match event {
-                        client::ClientEvent::Show => {
+                        client::ClientEvent::Show | client::ClientEvent::Settings => {
                             // The window may be hidden rather than merely
                             // unfocused, so un-hide before activating.
                             client::show_main_window();
                             let _ = cx.update(|cx| {
                                 let _ = window.update(cx, |view, window, cx| {
+                                    if event == client::ClientEvent::Settings {
+                                        if view.screen == Screen::PickWindow {
+                                            view.leave_picker(Screen::Settings);
+                                        } else {
+                                            view.screen = Screen::Settings;
+                                        }
+                                    }
                                     view.logo_epoch = view.logo_epoch.wrapping_add(1);
                                     cx.notify();
                                     window.activate_window();
@@ -1823,9 +1833,9 @@ fn main() {
                             });
                         }
                         client::ClientEvent::Quit => {
-                            if let Err(error) = shutdown_owned_client(&event_owner) {
-                                eprintln!("[client] client-quit shutdown failed: {error:#}");
-                            }
+                            // GPUI can still be joining owned background jobs
+                            // after its message loop stops. Dismiss the window now.
+                            client::hide_main_window();
                             let _ = cx.update(|cx| cx.quit());
                             return;
                         }

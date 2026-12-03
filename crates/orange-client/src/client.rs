@@ -1,34 +1,40 @@
-//! A real system client icon.
+//! Orange's native notification-area icon and menu.
 //!
-//! GPUI has no client support, so this is raw Win32: a hidden message-only
-//! window owns the notification icon and receives its callbacks. It runs on
-//! its own thread because a window's message loop must live on the thread
-//! that created it.
+//! A hidden Win32 tool window owns the icon and the native popup menu. Its
+//! thread handles shell callbacks and teardown independently of GPUI.
 //!
 //! Clicks are reported back through a channel rather than touching the UI
 //! directly, so the GPUI side stays in charge of its own state.
 
+use crate::{i18n::Locale, ui};
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE,
-    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, SetLastError, COLORREF, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE,
+    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     WPARAM,
 };
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject,
     EVENT_MODIFY_STATE,
 };
+use windows::Win32::UI::Accessibility::{
+    HCF_HIGHCONTRASTON, HIGHCONTRASTW, MSAAMENUINFO, MSAA_MENU_SIG,
+};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NIM_SETFOCUS, NIM_SETVERSION, NINF_KEY, NIN_SELECT, NOTIFYICONDATAW,
+    NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -37,27 +43,44 @@ const FINAL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const DESTROY_ATTEMPTS: u32 = 20;
 const MESSAGE_WAIT_MS: u32 = 1_000;
 
-const ID_SHOW: usize = 1;
-const ID_QUIT: usize = 2;
+const ID_SHOW: u32 = 1;
+const ID_SETTINGS: u32 = 2;
+const ID_QUIT: u32 = 3;
+const WAKE_SHUTDOWN: u32 = WM_APP + 1;
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientEvent {
     /// Left click, or "Open" from the menu.
     Show,
+    Settings,
     Quit,
 }
 
 static TRAY_CLASS_RESULT: OnceLock<std::result::Result<(), u32>> = OnceLock::new();
 static TRAY_MESSAGE_RESULT: OnceLock<std::result::Result<u32, u32>> = OnceLock::new();
 
+#[cfg(test)]
+type MenuObserver = Sender<(u32, usize)>;
+
 struct ClientContext {
     events: RefCell<Option<Sender<ClientEvent>>>,
+    locale: Arc<Mutex<Locale>>,
     icon_added: Cell<bool>,
+    version_4: Cell<bool>,
+    menu_active: Cell<bool>,
     cleaned: Cell<bool>,
     shutdown_event: isize,
+    #[cfg(test)]
+    menu_observer: Option<MenuObserver>,
 }
 
 impl ClientContext {
+    fn shutdown_requested(&self) -> bool {
+        // The worker borrows this handle from Client for its entire lifetime.
+        unsafe { WaitForSingleObject(HANDLE(self.shutdown_event as *mut _), 0) != WAIT_TIMEOUT }
+    }
+
     fn disconnect_events(&self) {
         self.events.borrow_mut().take();
     }
@@ -95,6 +118,7 @@ impl Drop for OwnedIcon {
 pub struct Client {
     hwnd: isize,
     events: Receiver<ClientEvent>,
+    locale: Arc<Mutex<Locale>>,
     worker: Option<JoinHandle<std::result::Result<(), String>>>,
     shutdown_event: Option<OwnedHandle>,
     cleanup_error: Option<String>,
@@ -103,12 +127,21 @@ pub struct Client {
 impl Client {
     /// Install the client icon and start its native message loop.
     pub fn install() -> Result<Self> {
-        Self::install_inner(true)
+        Self::install_inner(
+            true,
+            #[cfg(test)]
+            None,
+        )
     }
 
-    fn install_inner(add_icon: bool) -> Result<Self> {
+    fn install_inner(
+        add_icon: bool,
+        #[cfg(test)] menu_observer: Option<MenuObserver>,
+    ) -> Result<Self> {
         let (event_tx, events) = channel();
         let (ready_tx, ready_rx) = channel::<Result<isize>>();
+        let locale = Arc::new(Mutex::new(Locale::detect()));
+        let worker_locale = Arc::clone(&locale);
         // SAFETY: CreateEventW returns a new owning handle. from_raw_handle
         // transfers that sole ownership into OwnedHandle exactly once.
         let shutdown_event = unsafe {
@@ -119,13 +152,24 @@ impl Client {
         let worker = std::thread::spawn(move || {
             // SAFETY: The owner keeps shutdown_handle open until this worker
             // terminates, and client_worker owns all native window operations.
-            unsafe { client_worker(event_tx, ready_tx, add_icon, shutdown_handle) }
+            unsafe {
+                client_worker(
+                    event_tx,
+                    ready_tx,
+                    add_icon,
+                    worker_locale,
+                    shutdown_handle,
+                    #[cfg(test)]
+                    menu_observer,
+                )
+            }
         });
 
         match ready_rx.recv_timeout(SHUTDOWN_TIMEOUT) {
             Ok(Ok(hwnd)) => Ok(Self {
                 hwnd,
                 events,
+                locale,
                 worker: Some(worker),
                 shutdown_event: Some(shutdown_event),
                 cleanup_error: None,
@@ -153,12 +197,35 @@ impl Client {
         self.events.try_recv()
     }
 
-    /// Remove the icon and window on their creator thread, then join it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error without consuming the worker handle if shutdown does
-    /// not complete before the deadline. A later call may retry.
+    pub fn set_locale(&self, locale: Locale) {
+        *self.locale.lock().unwrap() = locale;
+    }
+
+    /// Begin cleanup without waiting for a Win32 thread that may be inside a menu.
+    pub fn request_shutdown(&self) -> Result<()> {
+        let Some(event) = &self.shutdown_event else {
+            return Ok(());
+        };
+        signal_event(event)?;
+        // The event wakes the outer loop. A window message also interrupts
+        // TrackPopupMenu, which does not wait on our event.
+        if let Err(error) = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WAKE_SHUTDOWN,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        } {
+            // The worker may have observed the event and already destroyed the HWND.
+            if unsafe { IsWindow(Some(HWND(self.hwnd as *mut _))).as_bool() } {
+                return Err(error).context("could not wake the tray menu for shutdown");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub fn shutdown(&mut self) -> Result<()> {
         self.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
     }
@@ -180,25 +247,8 @@ impl Client {
 
         let deadline = Instant::now() + timeout;
         if !wait_for_thread(worker, Duration::ZERO)? {
-            let shutdown_event = self
-                .shutdown_event
-                .as_ref()
-                .expect("live worker retains its shutdown event");
-            signal_event(shutdown_event)?;
-            if let Ok(message) = unsafe { client_message() } {
-                if let Err(error) = unsafe {
-                    PostMessageW(
-                        Some(HWND(self.hwnd as *mut _)),
-                        message,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                } {
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "[client] modal wake post failed; event wait remains active: {error}"
-                    );
-                }
+            if let Err(error) = self.request_shutdown() {
+                let _ = writeln!(std::io::stderr().lock(), "[client] {error:#}");
             }
         }
         match wait_for_thread(worker, deadline.saturating_duration_since(Instant::now()))? {
@@ -362,13 +412,20 @@ unsafe fn client_worker(
     events: Sender<ClientEvent>,
     ready_tx: Sender<Result<isize>>,
     add_icon: bool,
+    locale: Arc<Mutex<Locale>>,
     shutdown_handle: isize,
+    #[cfg(test)] menu_observer: Option<MenuObserver>,
 ) -> std::result::Result<(), String> {
     let context = Box::new(ClientContext {
         events: RefCell::new(Some(events)),
+        locale,
         icon_added: Cell::new(false),
+        version_4: Cell::new(!add_icon),
+        menu_active: Cell::new(false),
         cleaned: Cell::new(false),
         shutdown_event: shutdown_handle,
+        #[cfg(test)]
+        menu_observer,
     });
     let mut hwnd = None;
     let mut owned_icon = None;
@@ -378,7 +435,9 @@ unsafe fn client_worker(
             // Auto-reset and initially unset: every signal wakes the loop
             // exactly once. Created after the window exists, so a signal can
             // never arrive before there is something to show.
-            let show_event = CreateEventW(None, false, false, show_event_name()).ok();
+            let show_event = add_icon
+                .then(|| CreateEventW(None, false, false, show_event_name()).ok())
+                .flatten();
             if ready_tx.send(Ok(window.0 as isize)).is_ok() {
                 if let Err(error) =
                     run_message_loop(window, HANDLE(shutdown_handle as *mut _), show_event)
@@ -396,6 +455,7 @@ unsafe fn client_worker(
     }
 
     if let Some(hwnd) = hwnd {
+        context.cleanup(hwnd);
         if let Err(error) = destroy_window(hwnd, &context) {
             context.disconnect_events();
             std::mem::forget(owned_icon);
@@ -419,17 +479,18 @@ unsafe fn create(
     let class_name = w!("orange_client_icon");
     ensure_client_class(instance.into())?;
 
-    // HWND_MESSAGE creates a message-only window: no pixels, never shown.
+    // The popup needs a top-level owner for foreground activation and
+    // outside-click dismissal. A hidden tool window adds no taskbar button.
     let window = CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
+        WS_EX_TOOLWINDOW,
         class_name,
         w!("orange"),
-        WINDOW_STYLE::default(),
+        WS_POPUP,
         0,
         0,
         0,
         0,
-        Some(HWND_MESSAGE),
+        None,
         None,
         Some(instance.into()),
         None,
@@ -482,7 +543,7 @@ unsafe fn create(
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
         uID: 1,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
         uCallbackMessage: callback_message,
         // Load the optical small-size entry from the multi-resolution icon;
         // asking for the system client metric avoids a blurry 32px downscale.
@@ -499,6 +560,10 @@ unsafe fn create(
     if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
         anyhow::bail!("Shell_NotifyIcon refused to add the client icon");
     }
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    context
+        .version_4
+        .set(Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool());
     Ok(())
 }
 
@@ -657,46 +722,62 @@ extern "system" fn client_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     unsafe {
         match msg {
             message if is_client_message(message) => {
-                let shutdown = with_context(hwnd, |context| {
-                    let status = WaitForSingleObject(HANDLE(context.shutdown_event as *mut _), 0);
-                    let error = (status == WAIT_FAILED).then(|| GetLastError().0);
-                    (status, error)
+                let state = with_context(hwnd, |context| {
+                    let can_open = !context.cleaned.get()
+                        && !context.menu_active.get()
+                        && !context.shutdown_requested();
+                    (can_open, context.version_4.get())
                 });
-                match shutdown {
-                    Some((status, _)) if status == WAIT_OBJECT_0 => {
-                        let _ = DestroyWindow(hwnd);
-                        return LRESULT(0);
+                let Some((true, version_4)) = state else {
+                    return LRESULT(0);
+                };
+                let notification = (lparam.0 as u32) & 0xFFFF;
+                if version_4 {
+                    match notification {
+                        NIN_SELECT | NIN_KEYSELECT => emit(hwnd, ClientEvent::Show),
+                        WM_CONTEXTMENU => show_menu(hwnd, Some(wparam)),
+                        _ => {}
                     }
-                    Some((status, _)) if status == WAIT_TIMEOUT => {}
-                    Some((status, error)) => {
-                        let _ = writeln!(
-                            std::io::stderr().lock(),
-                            "[client] callback event wait returned {status:?}{}",
-                            error
-                                .map(|error| format!(" (Win32 error {error})"))
-                                .unwrap_or_default()
-                        );
-                        return LRESULT(0);
+                } else {
+                    match notification {
+                        WM_LBUTTONUP => emit(hwnd, ClientEvent::Show),
+                        WM_RBUTTONUP => show_menu(hwnd, None),
+                        _ => {}
                     }
-                    None => return DefWindowProcW(hwnd, msg, wparam, lparam),
-                }
-                // The mouse message arrives in the low word of lparam.
-                match (lparam.0 as u32) & 0xFFFF {
-                    x if x == WM_LBUTTONUP => emit(hwnd, ClientEvent::Show),
-                    x if x == WM_RBUTTONUP => show_menu(hwnd),
-                    _ => {}
                 }
                 LRESULT(0)
             }
-            WM_COMMAND => {
-                match wparam.0 & 0xFFFF {
-                    ID_SHOW => emit(hwnd, ClientEvent::Show),
-                    ID_QUIT => emit(hwnd, ClientEvent::Quit),
-                    _ => {}
+            WAKE_SHUTDOWN => {
+                let cancel_menu = with_context(hwnd, |context| {
+                    context.menu_active.get() && context.shutdown_requested()
+                });
+                if cancel_menu == Some(true) {
+                    // This callback can run inside TrackPopupMenu. Let the
+                    // native modal loop unwind before destroying its owner.
+                    let _ = EndMenu();
                 }
                 LRESULT(0)
+            }
+            WM_MEASUREITEM if wparam.0 == 0 => measure_menu_item(lparam),
+            WM_DRAWITEM if wparam.0 == 0 => draw_menu_item(lparam),
+            WM_MENUCHAR => menu_mnemonic(wparam, lparam),
+            WM_CLOSE => LRESULT(0), // The worker alone destroys its HWND.
+            #[cfg(test)]
+            WM_ENTERMENULOOP | WM_EXITMENULOOP | WM_INITMENUPOPUP => {
+                with_context(hwnd, |context| {
+                    if let Some(observer) = &context.menu_observer {
+                        let _ = observer.send((msg, wparam.0));
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DESTROY => {
+                #[cfg(test)]
+                with_context(hwnd, |context| {
+                    if let Some(observer) = &context.menu_observer {
+                        let _ = observer.send((msg, usize::from(context.menu_active.get())));
+                    }
+                });
                 let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ClientContext;
                 SetLastError(ERROR_SUCCESS);
                 let previous = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -754,11 +835,12 @@ pub fn defer_to_running_instance() -> bool {
     // machine still get an instance each.
     defer_to_named(
         w!("Local\\orange-instance-88dd87b7-0a96-42aa-babd-fc9841a93f71"),
+        show_event_name(),
         &INSTANCE_CLAIM,
     )
 }
 
-fn defer_to_named(name: PCWSTR, claim: &OnceLock<OwnedHandle>) -> bool {
+fn defer_to_named(name: PCWSTR, show: PCWSTR, claim: &OnceLock<OwnedHandle>) -> bool {
     // SAFETY: CreateMutexW returns a new owning handle, which moves into
     // OwnedHandle exactly once. GetLastError is read immediately afterwards,
     // before any other call can overwrite it.
@@ -771,7 +853,7 @@ fn defer_to_named(name: PCWSTR, claim: &OnceLock<OwnedHandle>) -> bool {
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
         let handle = OwnedHandle::from_raw_handle(handle.0);
         if already_running {
-            wake_running_instance();
+            wake_running_instance(show);
             return true;
         }
         let _ = claim.set(handle);
@@ -786,19 +868,14 @@ fn show_event_name() -> PCWSTR {
 
 /// Ask the instance holding the claim to bring its window up.
 ///
-/// This signals a named event rather than posting to the running instance's
-/// window. Its client window is message-only, and `FindWindowEx` cannot resolve
-/// that class name from another process - measured, not assumed: the window is
-/// there and enumerable as a child of the message-only parent, but every name
-/// lookup returns null, including one handed that parent explicitly. A named
-/// event has no such ambiguity, and `OpenMutexW` already proves named kernel
-/// objects cross the process boundary here.
-unsafe fn wake_running_instance() {
+/// A named event keeps the handoff independent of HWND lookup, including
+/// when the running instance belongs to an older build.
+unsafe fn wake_running_instance(show: PCWSTR) {
     // A background process cannot take the foreground on its own. This one was
     // just launched by the user and can hand that right over; without a window
     // its pid is unknown, so the permission is granted broadly.
     let _ = AllowSetForegroundWindow(ASFW_ANY);
-    signal_show_event(show_event_name());
+    signal_show_event(show);
 }
 
 /// Signal the named show event. False when nothing is listening on it.
@@ -877,40 +954,360 @@ unsafe fn find_main_window() -> Option<HWND> {
     found
 }
 
-unsafe fn show_menu(hwnd: HWND) {
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(menu, MF_STRING, ID_SHOW, w!("Open orange"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
-
+unsafe fn cursor_pos() -> POINT {
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
-    // Required, or the menu refuses to close when clicking elsewhere.
+    point
+}
+
+unsafe fn icon_anchor(hwnd: HWND, packed: WPARAM) -> POINT {
+    let x = packed.0 as i16 as i32;
+    let y = (packed.0 >> 16) as i16 as i32;
+    if (x, y) != (-1, -1) {
+        return POINT { x, y };
+    }
+    let icon = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    match Shell_NotifyIconGetRect(&icon) {
+        Ok(rect) => POINT {
+            x: rect.left + (rect.right - rect.left) / 2,
+            y: rect.top,
+        },
+        Err(_) => cursor_pos(),
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND, anchor: Option<WPARAM>) {
+    let Some(locale) = with_context(hwnd, |context| {
+        context.menu_active.set(true);
+        *context.locale.lock().unwrap()
+    }) else {
+        return;
+    };
+
+    let point = anchor.map_or_else(|| cursor_pos(), |packed| icon_anchor(hwnd, packed));
+    let command = track_menu(hwnd, point, locale).unwrap_or_default();
+    let state = with_context(hwnd, |context| {
+        context.menu_active.set(false);
+        (context.shutdown_requested(), context.icon_added.get())
+    });
+    let Some((false, icon_added)) = state else {
+        return;
+    };
+
+    // TrackPopupMenu is finished and its HMENU is gone before a command can
+    // trigger GPUI or start closing the tray worker.
+    match command {
+        ID_SHOW => emit(hwnd, ClientEvent::Show),
+        ID_SETTINGS => emit(hwnd, ClientEvent::Settings),
+        ID_QUIT => {
+            // Give shutdown priority over any already queued menu callbacks.
+            with_context(hwnd, |context| {
+                if SetEvent(HANDLE(context.shutdown_event as *mut _)).is_err() {
+                    PostQuitMessage(0);
+                }
+            });
+            emit(hwnd, ClientEvent::Quit);
+        }
+        _ if icon_added && GetForegroundWindow() == hwnd => {
+            // Return keyboard focus on Escape without stealing it from an
+            // outside window the user just clicked.
+            let data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_SETFOCUS, &data);
+        }
+        _ => {}
+    }
+}
+
+struct PopupMenu(HMENU);
+
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}
+
+#[repr(C)]
+struct MenuRow<'a> {
+    // Windows reads this prefix through dwItemData to name owner-drawn rows.
+    accessible: MSAAMENUINFO,
+    id: u32,
+    text: Vec<u16>,
+    style: Option<&'a MenuStyle>,
+}
+
+impl<'a> MenuRow<'a> {
+    fn new(id: u32, label: &str, style: Option<&'a MenuStyle>) -> Self {
+        let mut text: Vec<u16> = label.encode_utf16().chain([0]).collect();
+        Self {
+            accessible: MSAAMENUINFO {
+                dwMSAASignature: MSAA_MENU_SIG as u32,
+                cchWText: (text.len() - 1) as u32,
+                pszWText: PWSTR(text.as_mut_ptr()),
+            },
+            id,
+            text,
+            style,
+        }
+    }
+
+    fn label(&self) -> &[u16] {
+        &self.text[..self.text.len() - 1]
+    }
+}
+
+struct MenuStyle {
+    font: HFONT,
+    background: HBRUSH,
+    padding: i32,
+}
+
+impl MenuStyle {
+    unsafe fn new(hwnd: HWND) -> Option<Self> {
+        let mut contrast = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some((&mut contrast as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .ok()?;
+        if contrast.dwFlags.contains(HCF_HIGHCONTRASTON) {
+            return None;
+        }
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            metrics.cbSize,
+            Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .ok()?;
+
+        let dc = GetDC(Some(hwnd));
+        if dc.is_invalid() {
+            return None;
+        }
+        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX).max(96);
+        ReleaseDC(Some(hwnd), dc);
+        let style = Self {
+            font: CreateFontIndirectW(&metrics.lfMenuFont),
+            background: CreateSolidBrush(color(ui::SURFACE)),
+            padding: (8 * dpi) / 96,
+        };
+        (!style.font.is_invalid() && !style.background.is_invalid()).then_some(style)
+    }
+}
+
+impl Drop for MenuStyle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.font.into());
+            let _ = DeleteObject(self.background.into());
+        }
+    }
+}
+
+unsafe fn track_menu(hwnd: HWND, point: POINT, locale: Locale) -> Result<u32> {
+    let copy = locale.catalog().tray;
+    let style = MenuStyle::new(hwnd);
+    let entries = [
+        MenuRow::new(ID_SHOW, copy.open, style.as_ref()),
+        MenuRow::new(ID_SETTINGS, copy.settings, style.as_ref()),
+        MenuRow::new(ID_QUIT, copy.quit, style.as_ref()),
+    ];
+    // Entries and drawing resources must outlive the native menu.
+    let menu = PopupMenu(CreatePopupMenu()?);
+    if let Some(style) = &style {
+        SetMenuInfo(
+            menu.0,
+            &MENUINFO {
+                cbSize: std::mem::size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND | MIM_STYLE,
+                dwStyle: MNS_NOCHECK,
+                hbrBack: style.background,
+                ..Default::default()
+            },
+        )?;
+    }
+    for row in &entries {
+        if style.is_none() && row.id == ID_QUIT {
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+        }
+        if style.is_some() {
+            // Windows retains this address only for the lifetime of the menu.
+            let item = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_ID | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                wID: row.id,
+                dwItemData: row as *const MenuRow as usize,
+                ..Default::default()
+            };
+            InsertMenuItemW(menu.0, GetMenuItemCount(Some(menu.0)) as u32, true, &item)?;
+        } else {
+            let text: Vec<u16> = [u16::from(b'&')]
+                .into_iter()
+                .chain(row.text.iter().copied())
+                .collect();
+            AppendMenuW(menu.0, MF_STRING, row.id as usize, PCWSTR(text.as_ptr()))?;
+        }
+    }
+
+    // A shutdown that arrived while building the menu needs no modal loop.
+    if with_context(hwnd, ClientContext::shutdown_requested) != Some(false) {
+        return Ok(0);
+    }
     let _ = SetForegroundWindow(hwnd);
-    let _ = TrackPopupMenu(
-        menu,
-        TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+    let choice = TrackPopupMenuEx(
+        menu.0,
+        (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN).0,
         point.x,
         point.y,
-        Some(0),
         hwnd,
         None,
     );
-    let _ = DestroyMenu(menu);
+    // Windows requires a benign post after tracking so the next context
+    // menu invocation is not immediately dismissed.
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    Ok(choice.0 as u32)
+}
+
+unsafe fn measure_menu_item(lparam: LPARAM) -> LRESULT {
+    let Some(item) = (lparam.0 as *mut MEASUREITEMSTRUCT).as_mut() else {
+        return LRESULT(0);
+    };
+    if item.CtlType != ODT_MENU || item.itemData == 0 {
+        return LRESULT(0);
+    }
+    let row = &*(item.itemData as *const MenuRow);
+    let Some(style) = row.style else {
+        return LRESULT(0);
+    };
+    let dc = GetDC(None);
+    let previous = SelectObject(dc, style.font.into());
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, row.label(), &mut size);
+    SelectObject(dc, previous);
+    ReleaseDC(None, dc);
+
+    item.itemWidth = (size.cx.max(style.padding * 13) + 4 * style.padding) as u32;
+    item.itemHeight = (size.cy + 2 * style.padding) as u32;
+    LRESULT(1)
+}
+
+unsafe fn draw_menu_item(lparam: LPARAM) -> LRESULT {
+    let Some(item) = (lparam.0 as *const DRAWITEMSTRUCT).as_ref() else {
+        return LRESULT(0);
+    };
+    if item.CtlType != ODT_MENU || item.itemData == 0 {
+        return LRESULT(0);
+    }
+    let row = &*(item.itemData as *const MenuRow);
+    let Some(style) = row.style else {
+        return LRESULT(0);
+    };
+    let dc = item.hDC;
+    let saved = SaveDC(dc);
+    if saved == 0 {
+        return LRESULT(0);
+    }
+    let rect = item.rcItem;
+    let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+    FillRect(dc, &rect, style.background);
+    if item.itemState.0 & ODS_SELECTED.0 != 0 {
+        SetDCBrushColor(dc, color(ui::SURFACE_HOVER));
+        FillRect(dc, &rect, brush);
+        let accent = RECT {
+            left: rect.left + style.padding / 2,
+            right: rect.left + style.padding / 2 + (style.padding / 4).max(2),
+            top: rect.top + style.padding,
+            bottom: rect.bottom - style.padding,
+        };
+        SetDCBrushColor(dc, color(ui::ORANGE));
+        FillRect(dc, &accent, brush);
+    }
+    if row.id == ID_QUIT {
+        // A system separator stays bright on a dark owner-drawn menu.
+        let line = RECT {
+            left: rect.left + style.padding,
+            right: rect.right - style.padding,
+            top: rect.top,
+            bottom: rect.top + 1,
+        };
+        SetDCBrushColor(dc, color(ui::BORDER_HOVER));
+        FillRect(dc, &line, brush);
+    }
+    SelectObject(dc, style.font.into());
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(
+        dc,
+        color(if row.id == ID_SHOW {
+            ui::ORANGE_HOT
+        } else {
+            ui::TEXT
+        }),
+    );
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, row.label(), &mut size);
+    let _ = TextOutW(
+        dc,
+        rect.left + 2 * style.padding,
+        rect.top + (rect.bottom - rect.top - size.cy) / 2,
+        row.label(),
+    );
+    let _ = RestoreDC(dc, saved);
+    LRESULT(1)
+}
+
+fn color(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
+}
+
+unsafe fn menu_mnemonic(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let menu = HMENU(lparam.0 as *mut _);
+    let Ok(key) = u8::try_from(wparam.0 as u16) else {
+        return LRESULT(0);
+    };
+    for position in 0..GetMenuItemCount(Some(menu)) {
+        let mut info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA,
+            ..Default::default()
+        };
+        if GetMenuItemInfoW(menu, position as u32, true, &mut info).is_ok() {
+            if let Some(row) = (info.dwItemData as *const MenuRow).as_ref() {
+                if u8::try_from(row.text[0]).is_ok_and(|initial| initial.eq_ignore_ascii_case(&key))
+                {
+                    return LRESULT(((MNC_EXECUTE << 16) | position as u32) as isize);
+                }
+            }
+        }
+    }
+    LRESULT(0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{client_message, retry_error_if_owned, Client};
-    use std::cell::Cell;
-    use std::os::windows::io::AsRawHandle;
+    use super::*;
     use std::process::Command;
-    use windows::Win32::Foundation::{HANDLE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM};
-    use windows::Win32::System::Threading::WaitForSingleObject;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowThreadProcessId, PostThreadMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
-        WM_QUIT,
-    };
 
     const LIFECYCLE_CHILD: &str = "ORANGE_TRAY_LIFECYCLE_CHILD";
 
@@ -966,17 +1363,21 @@ mod tests {
     fn the_second_claim_on_a_name_defers_to_the_first() {
         // A distinct name, so this never contends with a real running orange.
         let name = windows::core::w!("Local\\orange-instance-test-3f9a1c04");
+        let show = windows::core::w!("Local\\orange-show-test-3f9a1c04");
         let winner = std::sync::OnceLock::new();
         let loser = std::sync::OnceLock::new();
 
-        assert!(!super::defer_to_named(name, &winner), "first claim wins");
+        assert!(
+            !super::defer_to_named(name, show, &winner),
+            "first claim wins"
+        );
         assert!(
             winner.get().is_some(),
             "the winner holds the mutex open, or the next launch starts a second copy"
         );
 
         assert!(
-            super::defer_to_named(name, &loser),
+            super::defer_to_named(name, show, &loser),
             "second claim defers to the first"
         );
         assert!(loser.get().is_none(), "the loser claims nothing");
@@ -1001,13 +1402,12 @@ mod tests {
 
     #[test]
     fn owner_shutdown_joins_promptly_and_allows_reinstall() {
+        run_lifecycle_child("client::tests::native_lifecycle_child");
+    }
+
+    fn run_lifecycle_child(test: &str) {
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "client::tests::native_lifecycle_child",
-                "--test-threads=1",
-            ])
+            .args(["--ignored", "--exact", test, "--test-threads=1"])
             .env(LIFECYCLE_CHILD, "1")
             .spawn()
             .expect("lifecycle child should start");
@@ -1035,13 +1435,12 @@ mod tests {
             return;
         }
 
-        let mut first = Client::install_inner(false).expect("first client should install");
+        let mut first = Client::install_inner(false, None).expect("first client should install");
         assert!(!first.worker.as_ref().unwrap().is_finished());
-        let callback = unsafe { client_message().expect("wake message should be registered") };
         let delivered = unsafe {
             SendMessageTimeoutW(
                 windows::Win32::Foundation::HWND(first.hwnd as *mut _),
-                callback,
+                WAKE_SHUTDOWN,
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
@@ -1064,7 +1463,7 @@ mod tests {
             .shutdown()
             .expect("repeated shutdown should be harmless");
 
-        let mut second = Client::install_inner(false).expect("second client should install");
+        let mut second = Client::install_inner(false, None).expect("second client should install");
         let thread_id = unsafe {
             GetWindowThreadProcessId(
                 windows::Win32::Foundation::HWND(second.hwnd as *mut _),
@@ -1084,23 +1483,102 @@ mod tests {
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
 
-        let owner = std::rc::Rc::new(std::cell::RefCell::new(Some(
-            Client::install_inner(false).expect("app-owned client should install"),
-        )));
-        crate::shutdown_owned_client(&owner).expect("app-owned client should shut down");
-        assert!(owner.borrow().is_none());
-
         let final_owner = std::rc::Rc::new(std::cell::RefCell::new(Some(
-            Client::install_inner(false).expect("final app client should install"),
+            Client::install_inner(false, None).expect("final app client should install"),
         )));
         crate::finish_owned_client(&final_owner).expect("outer app owner should finish shutdown");
         assert!(final_owner.borrow().is_none());
 
-        drop(Client::install_inner(false).expect("drop-owned client should install"));
+        drop(Client::install_inner(false, None).expect("drop-owned client should install"));
         let mut after_drop =
-            Client::install_inner(false).expect("install after Drop should succeed");
+            Client::install_inner(false, None).expect("install after Drop should succeed");
         after_drop
             .shutdown()
             .expect("post-Drop client should shut down");
+    }
+
+    #[test]
+    fn shutdown_unwinds_the_native_popup_before_destroying_its_owner() {
+        run_lifecycle_child("client::tests::native_popup_child");
+    }
+
+    #[test]
+    #[ignore = "run in a bounded subprocess by shutdown_unwinds_the_native_popup_before_destroying_its_owner"]
+    fn native_popup_child() {
+        if std::env::var_os(LIFECYCLE_CHILD).is_none() {
+            return;
+        }
+        // The old wake destroyed the HWND inside TrackPopupMenu, running
+        // icon deletion and disconnecting events from a nested callback.
+        // No real icon or named show event is created by this worker.
+        let (observe, messages) = channel();
+        let mut client = Client::install_inner(false, Some(observe)).unwrap();
+        let hwnd = HWND(client.hwnd as *mut _);
+        let timeout = Duration::from_secs(2);
+        open_popup(hwnd, &messages);
+        client.request_shutdown().unwrap();
+        client.shutdown().unwrap();
+        assert_popup_exited_before_owner_destroyed(hwnd, &messages);
+        assert_eq!(client.try_recv(), Err(TryRecvError::Disconnected));
+
+        let (observe, messages) = channel();
+        let mut client = Client::install_inner(false, Some(observe)).unwrap();
+        let hwnd = HWND(client.hwnd as *mut _);
+        client.set_locale(Locale::PtBr);
+        open_popup(hwnd, &messages);
+        unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(0x1B), LPARAM(0)).unwrap() }; // Escape
+        assert_eq!(messages.recv_timeout(timeout).unwrap().0, WM_EXITMENULOOP);
+        assert_eq!(client.try_recv(), Err(TryRecvError::Empty));
+
+        for (key, event) in [
+            (b'a', ClientEvent::Show),
+            (b'c', ClientEvent::Settings),
+            (b's', ClientEvent::Quit),
+        ] {
+            open_popup(hwnd, &messages);
+            unsafe {
+                PostMessageW(Some(hwnd), WM_CHAR, WPARAM(key as usize), LPARAM(0)).unwrap();
+            }
+            assert_eq!(client.events.recv_timeout(timeout).unwrap(), event);
+            if event != ClientEvent::Quit {
+                assert_eq!(messages.recv_timeout(timeout).unwrap().0, WM_EXITMENULOOP);
+            }
+        }
+        // Selecting Quit must stop the worker even if the GPUI thread has not
+        // reacted to Quit yet (and has not requested cleanup itself).
+        assert!(wait_for_thread(client.worker.as_ref().unwrap(), timeout).unwrap());
+        assert_popup_exited_before_owner_destroyed(hwnd, &messages);
+        client.shutdown().unwrap();
+        assert_eq!(client.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    fn open_popup(hwnd: HWND, messages: &Receiver<(u32, usize)>) {
+        let callback = unsafe { client_message().unwrap() };
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                callback,
+                WPARAM((240 << 16) | 240),
+                LPARAM(WM_CONTEXTMENU as isize),
+            )
+            .unwrap();
+        }
+        let timeout = Duration::from_secs(2);
+        assert_eq!(messages.recv_timeout(timeout).unwrap().0, WM_ENTERMENULOOP);
+        let (message, menu) = messages.recv_timeout(timeout).unwrap();
+        assert_eq!(message, WM_INITMENUPOPUP);
+        // The High Contrast fallback uses one native separator. The themed
+        // menu draws the separator itself and exposes only the three actions.
+        let count = unsafe { GetMenuItemCount(Some(HMENU(menu as *mut _))) };
+        assert!((3..=4).contains(&count));
+    }
+
+    fn assert_popup_exited_before_owner_destroyed(hwnd: HWND, messages: &Receiver<(u32, usize)>) {
+        let timeout = Duration::from_secs(2);
+        assert_eq!(messages.recv_timeout(timeout).unwrap().0, WM_EXITMENULOOP);
+        let (message, menu_active) = messages.recv_timeout(timeout).unwrap();
+        assert_eq!(message, WM_DESTROY);
+        assert_eq!(menu_active, 0, "menu resources have already gone away");
+        assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
     }
 }

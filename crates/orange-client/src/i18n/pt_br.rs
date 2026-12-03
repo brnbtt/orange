@@ -7,6 +7,11 @@ pub const CATALOG: Catalog = Catalog {
         watching: "/ ASSISTINDO",
         settings: "/ AJUSTES",
     },
+    tray: Tray {
+        open: "Abrir Orange",
+        settings: "Configurações",
+        quit: "Sair",
+    },
     home: Home {
         share_heading: "Compartilhe jogos direto com amigos",
         share_blurb: "Alta taxa de bits, pouco overhead, direto para seus amigos. Entre para que saibam de quem é a transmissão.",

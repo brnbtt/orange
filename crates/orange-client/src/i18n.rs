@@ -91,6 +91,7 @@ pub fn fill2(
 #[derive(Clone, Copy)]
 pub struct Catalog {
     pub chrome: Chrome,
+    pub tray: Tray,
     pub home: Home,
     pub requests: Requests,
     pub pick: Pick,
@@ -107,6 +108,13 @@ pub struct Chrome {
     pub streaming: &'static str,
     pub watching: &'static str,
     pub settings: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub struct Tray {
+    pub open: &'static str,
+    pub settings: &'static str,
+    pub quit: &'static str,
 }
 
 #[derive(Clone, Copy)]
