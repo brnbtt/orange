@@ -11,6 +11,8 @@ from PIL import Image
 p=argparse.ArgumentParser()
 p.add_argument("worktree",type=Path)
 p.add_argument("--output",type=Path,default=Path(__file__).resolve().parent.parent/"screenshots")
+# The fixture should build into its own CARGO_TARGET_DIR (see capture/README.md).
+p.add_argument("--binary",type=Path)
 args=p.parse_args()
 u=C.WinDLL("user32",use_last_error=True)
 g=C.WinDLL("gdi32",use_last_error=True)
@@ -39,6 +41,20 @@ g.GetDIBits.argtypes=[W.HDC,W.HBITMAP,W.UINT,W.UINT,W.LPVOID,C.POINTER(BITMAPINF
 g.GetDIBits.restype=C.c_int
 callback_type=C.WINFUNCTYPE(W.BOOL,W.HWND,W.LPARAM)
 u.EnumWindows.argtypes=[callback_type,W.LPARAM]
+
+def bring_forward(hwnd):
+    """Put the fixture window on top for real.
+
+    SetForegroundWindow alone is refused for a background process, so the
+    window could open behind a terminal: PrintWindow still captured it, but
+    the pointer hovered the terminal instead and the picker showed the wrong
+    card hovered. A topmost flag keeps it above everything; the Alt tap is the
+    documented way to let this process hand it the foreground."""
+    u.SetWindowPos.argtypes=[W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT]
+    u.SetWindowPos(hwnd,W.HWND(-1),0,0,0,0,0x0001|0x0002|0x0040)
+    u.keybd_event(0x12,0,0,0); u.keybd_event(0x12,0,0x0002,0)
+    u.SetForegroundWindow(hwnd)
+    time.sleep(.2)
 
 def find_window(pid):
     found=[]
@@ -79,7 +95,7 @@ original_cursor=W.POINT()
 u.GetCursorPos(C.byref(original_cursor))
 for screen in ["home","pick","streaming","add-friend","requests"]:
     env["ORANGE_CAPTURE_SCREEN"]=screen
-    process=subprocess.Popen([str(args.worktree.resolve()/"target/debug/orange-tray.exe")],env=env,cwd=args.worktree)
+    process=subprocess.Popen([str(args.binary or args.worktree.resolve()/"target/debug/orange-tray.exe")],env=env,cwd=args.worktree)
     try:
         hwnd=None
         for _ in range(100):
@@ -88,7 +104,7 @@ for screen in ["home","pick","streaming","add-friend","requests"]:
             if hwnd:break
             time.sleep(.1)
         assert hwnd,"No native fixture window"
-        u.SetForegroundWindow(hwnd)
+        bring_forward(hwnd)
         if screen == "pick":
             # Hover the source shown in the next workflow screenshot.
             rect=W.RECT();u.GetClientRect(hwnd,C.byref(rect))
@@ -98,6 +114,16 @@ for screen in ["home","pick","streaming","add-friend","requests"]:
         else:
             u.SetCursorPos(0,0)
         time.sleep(3)
+        if screen == "pick":
+            # GPUI resolves hover on pointer movement, and the window is moved
+            # into place after it first appears. Recompute the point from where
+            # the window settled and move there, or the hover lands on whichever
+            # card ended up under the stale point.
+            rect=W.RECT();u.GetClientRect(hwnd,C.byref(rect))
+            point=W.POINT(int(150*rect.right/480),int(290*rect.bottom/660))
+            u.ClientToScreen(hwnd,C.byref(point))
+            u.SetCursorPos(point.x+2,point.y+2); time.sleep(.1)
+            u.SetCursorPos(point.x,point.y); time.sleep(1)
         if screen == "requests":
             capture(hwnd,args.output/"requests-incoming.png")
             # Keep the supplemental inbox capture after a native wheel input.

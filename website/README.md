@@ -3,7 +3,7 @@
 Live: **https://orangealpha0d8d5893e69a3.z15.web.core.windows.net/**
 
 Plain HTML, CSS, and a small download script. No build step or production
-dependencies. The desktop scanline mark in `assets/logo.png` is reused as-is.
+dependencies. The ring mark in `assets/logo.png` is reused as-is.
 English is in the HTML so the page works without JavaScript. `i18n.js` applies
 Brazilian Portuguese when the browser language is `pt*` or when EN/PT is
 chosen; that choice is stored in `localStorage`.
@@ -20,7 +20,7 @@ must not describe the app as open source or advertise a source-code license.
 Third-party font notices apply only to those fonts.
 
 Fonts are self-hosted. Their sources and licenses are in `fonts/README.md`.
-The six screenshots show the refreshed interface introduced in 1.0.1. They are actual GPUI client renders with staged data, not
+The six screenshots and two animations show Orange 1.5. They are actual GPUI client and GStreamer player renders with staged data, not
 HTML recreations of the app or images from the early concept boards. See
 `screenshots/README.md` for capture provenance. Screenshots link to their full
 resolution, and the page labels their demo data explicitly.
@@ -52,11 +52,11 @@ node --test website/release.test.mjs website/i18n.test.mjs
 .\deploy\website.ps1
 ```
 
-The script checks all sixteen source assets, fetches and validates the public
+The script checks all nineteen source assets, fetches and validates the public
 release manifest, and stages an index with that installer as its fallback. It
 then enables static hosting, discovers the
 web endpoint, and adds a Blob-service GET/HEAD CORS rule for that origin if one
-does not already allow reads. Existing CORS rules are preserved. Only sixteen
+does not already allow reads. Existing CORS rules are preserved. Only nineteen
 explicit public files are uploaded, with correct MIME types and `no-cache`
 revalidation; the index is uploaded last. Re-running deploy updates these files.
 The script does not deploy the relay or publish an app release.
@@ -99,7 +99,7 @@ New-Item -ItemType Directory -Force $preview | Out-Null
 Copy-Item website\index.html, website\404.html, website\styles.css, website\i18n.js, website\release.js, assets\logo.png $preview
 New-Item -ItemType Directory -Force "$preview\fonts", "$preview\screenshots" | Out-Null
 Copy-Item website\fonts\*.woff2, website\fonts\*-OFL.txt "$preview\fonts"
-Copy-Item website\screenshots\*.png "$preview\screenshots"
+Copy-Item website\screenshots\*.png, website\screenshots\*.webp "$preview\screenshots"
 npx --yes http-server $preview -p 4173 -c-1
 ```
 
@@ -110,7 +110,7 @@ manifests and network errors without contacting Azure; the PowerShell tests
 replace public HTTP and Azure boundaries and verify real script behavior.
 
 Before deploying, check 320px, 375px, tablet and desktop widths, keyboard focus,
-FAQ expansion, reduced motion, and the no-JavaScript fallback. After deployment,
+FAQ expansion, reduced motion (the animations must swap for their stills), and the no-JavaScript fallback. After deployment,
 verify the version and both download URLs in a browser against the public
 manifest, and check that an unknown path returns the custom page with HTTP 404.
 

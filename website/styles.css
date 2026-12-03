@@ -75,6 +75,7 @@ h1 span { color: var(--orange); }
 .capture-frame::before, .download-section::before { top: 0; left: 0; border-width: 1px 0 0 1px; }
 .capture-frame::after, .download-section::after { bottom: 0; right: 0; border-width: 0 1px 1px 0; }
 .capture-frame img { width: 100%; border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 16px 48px #0007; }
+.capture-frame picture { display: block; }
 figcaption { font-size: 10px; color: var(--muted); line-height: 1.8; margin-top: 18px; }
 figcaption > span { color: var(--text); }
 .spec-strip { display: grid; grid-template-columns: repeat(3, 1fr); border-block: 1px solid var(--border); }
@@ -102,6 +103,12 @@ h3 { font-size: 16px; }
 .screen-note { margin-top: 18px; font-size: 10px; letter-spacing: 0; text-transform: none; color: var(--muted); }
 .note-marker { color: var(--orange); margin-right: 8px; }
 .capture-disclosure { font-size: 11px; color: var(--muted); margin-top: 32px; max-width: 780px; }
+.watch-section { padding: 80px 0; border-top: 1px solid var(--border); scroll-margin-top: 32px; }
+.watch-capture { max-width: 1040px; margin: 0 auto; }
+.watch-capture .capture-frame img { box-shadow: 0 24px 72px #000a, 0 0 120px #ff5a1f14; }
+.watch-points { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px; max-width: 1040px; margin: 48px auto 0; }
+.watch-points h3 { margin: 10px 0 8px; font-size: 15px; }
+.watch-points p { color: var(--muted); font-size: 12px; }
 .media-section { border-block: 1px solid var(--border); }
 .signal-path { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr auto 1fr; align-items: center; gap: 20px; padding: 32px 0; border-block: 1px solid var(--border); }
 .signal-path > div > span { color: var(--orange-hot); font-size: 10px; }
@@ -161,7 +168,8 @@ details p a { color: var(--text); }
   .spec-strip > div { padding: 20px 12px; }
   .spec-strip dd { font-size: 13px; }
   .spec-strip dd span { font-size: 10px; }
-  .workflow, .media-section { padding: 56px 0; }
+  .workflow, .media-section, .watch-section { padding: 56px 0; }
+  .watch-points { grid-template-columns: 1fr; gap: 24px; margin-top: 32px; }
   .section-heading { display: block; }
   .section-heading > p { margin-top: 20px; max-width: 580px; }
   .workflow-grid { grid-template-columns: 1fr; gap: 48px; max-width: 480px; margin: auto; }

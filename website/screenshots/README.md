@@ -1,29 +1,39 @@
-# Native Orange 1.0.1 interface
+# Native Orange 1.5 interface
 
-Captured from the actual **GPUI Windows client** on 2026-09-06, using the
-home-polish source accompanying these images (based on `5e68835`). These captures
-show the interface shipped in **1.0.1**: compact social controls, contextual friend
-actions, screen-share/join icons and a softer ambient backdrop. Capture preceded
-the release version bump; the renderer is the same code shipped in 1.0.1.
+Captured from the actual **GPUI Windows client** and the real **GStreamer
+player** of Orange **1.5.0** (`4ed0ad5`) on 2026-12-03, using the capture
+fixture and scripts in [`../capture/`](../capture/README.md).
 
-Every PNG is **720 × 990 native pixels**: the normal 480 × 660 logical-pixel
-window rendered at Windows 150% DPI, captured with
+Every PNG of the client is **720 × 990 native pixels**: the normal 480 × 660
+logical-pixel window rendered at Windows 150% DPI, captured with
 `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`. No resizing, compositing,
 stitching or retouching was applied. All final images were visually inspected.
 
 | Asset | Staged native state |
 | --- | --- |
-| `home.png` | pixelpilot signed in; fragbyte live and nightshift offline; compact tabs, options menus and icon-labelled streaming actions |
+| `home.png` | pixelpilot signed in; fragbyte live and nightshift offline; Friends and Requests tabs, ring-mark section labels |
 | `pick.png` | Four original demo-game sources; Vector Arena hovered; 1080p selected |
 | `streaming.png` | Vector Arena FPS preview; 1080p / 60 fps; `ORA-NGE`; fragbyte and nightshift watching |
 | `add-friend.png` | aimassist's profile confirmation, fictional numeric Discord ID, **Send request** |
 | `requests.png` | Full inbox after a wheel input: respawned **Accept / Decline**, aimassist **Request pending / Cancel** |
 | `requests-incoming.png` | Initial inbox view, with both incoming and sent requests visible |
 
-The compact header and bottom action row now leave enough space for both
-request cards. Both inbox assets retain their existing URLs; a wheel input
-does not move this short list. The add-friend capture also fits the confirmation
-and both friend rows without clipping the primary actions.
+## Animations
+
+Recorded with Desktop Duplication (`ddagrab`) by `../capture/record.py`, then
+encoded as looping animated WebP with a half-second fade to black at the end.
+Visitors who prefer reduced motion get the still beside each one instead,
+through a `<picture>` media query.
+
+| Asset | What plays |
+| --- | --- |
+| `home-loop.webp` | 540 × 742, 24 fps, 13 s. The fixture's Home screen opening, the pointer resting on fragbyte and Join, switching to Requests, resting on Accept, and back to Friends. Still: `home.png`. |
+| `watch-loop.webp` | 1280 × 720, 30 fps, 13 s. `orange preview --connecting` over the Vector Arena frame: the joining surface's six stages, the reveal, and the overlay controls under the pointer. Recorded at 1920 × 1080 and scaled down. |
+| `watch.png` | The last state of the watch loop, as its still and the page's share image. |
+
+The pointer is hidden in both recordings. The player recording uses the
+preview's stand-in host (`brnbtt`) and viewer count; nothing in it is a real
+stream.
 
 ## What is mocked
 
@@ -40,11 +50,11 @@ not captures from third-party commercial games. The full-display preview is
 also an original game-only composition. No personal desktop or licensed game
 artwork was used.
 
-The actual Orange `view.rs`, `view/`, `ui.rs`, `ui/` and `friends.rs` source files
-are copied verbatim from the home-polish worktree. A disposable entry point seeds the existing `Orange`
-and `friends::Sync` state, bypassing normal startup/polling. No real account,
+The client renderers are the production `view/`, `ui/` and `friends.rs` source,
+unchanged. A disposable entry point seeds the existing `Orange` and
+`friends::Sync` state, bypassing normal startup/polling. No real account,
 friends, OAuth token, production network or active media stream was used.
 Updates were disabled with `ORANGE_UPDATE_CHANNEL=capture` when building.
 
-See [`../capture/README.md`](../capture/README.md) for reproduction. Capture
-tooling is separate from production crates and the website upload manifest.
+Capture tooling is separate from production crates and the website upload
+manifest.

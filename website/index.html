@@ -9,7 +9,7 @@
   <meta property="og:description" content="Share your game and game audio directly with friends. Add your squad, see who's streaming, and join from Orange. Windows 10 / 11.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://orangealpha0d8d5893e69a3.z15.web.core.windows.net/">
-  <meta property="og:image" content="https://orangealpha0d8d5893e69a3.z15.web.core.windows.net/screenshots/streaming.png">
+  <meta property="og:image" content="https://orangealpha0d8d5893e69a3.z15.web.core.windows.net/screenshots/watch.png">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src https://orangealpha0d8d5893e69a3.blob.core.windows.net; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>ORANGE / Peer-to-peer game streaming</title>
   <link rel="icon" href="/logo.png" type="image/png">
@@ -29,6 +29,7 @@
           <button type="button" data-set-lang="pt-BR" aria-pressed="false">PT</button>
         </div>
         <a class="nav-detail" href="#how-it-works" data-i18n="nav.app">The app</a>
+        <a class="nav-detail" href="#watch" data-i18n="nav.watch">Watch</a>
         <a class="nav-detail" href="#friends" data-i18n="nav.friends">Add friends</a>
         <a class="nav-download" href="#download"><span data-i18n="nav.download">Download</span> <span aria-hidden="true">↓</span></a>
       </nav>
@@ -48,11 +49,14 @@
           <div class="hero-spec"><span class="crosshair" aria-hidden="true"></span><span data-i18n-html="hero.spec">One host encode.<br>A direct connection to each viewer.</span></div>
         </div>
         <figure class="hero-capture">
-          <div class="capture-label"><span data-i18n="hero.captureLabel">Client / Streaming</span><span>01</span></div>
-          <a class="capture-frame" href="/screenshots/streaming.png" target="_blank" rel="noopener" data-i18n-aria="hero.openShot" aria-label="Open the Orange streaming screenshot at full size">
-            <img src="/screenshots/streaming.png" width="720" height="990" fetchpriority="high" data-i18n-alt="hero.alt" alt="Orange streaming a demo FPS match with a room code and gaming handles in the viewer list.">
+          <div class="capture-label"><span data-i18n="hero.captureLabel">Client / Friends</span><span>01</span></div>
+          <a class="capture-frame" href="/screenshots/home.png" target="_blank" rel="noopener" data-i18n-aria="hero.openShot" aria-label="Open a still of the Orange friends list at full size">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="/screenshots/home.png">
+              <img src="/screenshots/home-loop.webp" width="540" height="742" fetchpriority="high" data-i18n-alt="hero.alt" alt="Orange's Friends list with fragbyte streaming now, switching to the Requests tab and back.">
+            </picture>
           </a>
-          <figcaption data-i18n-html="hero.caption">Native app capture. Demo gameplay and player data.<br><span>Open image for full size <span aria-hidden="true">↗</span></span></figcaption>
+          <figcaption data-i18n-html="hero.caption">Native app recording. Demo player data.<br><span>Open a still at full size <span aria-hidden="true">↗</span></span></figcaption>
         </figure>
       </section>
 
@@ -80,8 +84,27 @@
         </div>
       </section>
 
+      <section class="watch-section" id="watch" aria-labelledby="watch-title">
+        <div class="section-heading"><div><p class="eyebrow" data-i18n-html="watch.eyebrow"><span>03</span> / Watch</p><h2 id="watch-title" data-i18n-html="watch.title">Join in seconds.<br>Watch in a native player.</h2></div><p data-i18n="watch.intro">Click Join on a live friend or use a room code. Orange shows each step of connecting, then fades the stream in.</p></div>
+        <figure class="watch-capture">
+          <div class="capture-label"><span data-i18n="watch.label">Player / Joining a stream</span><span>03</span></div>
+          <a class="capture-frame" href="/screenshots/watch.png" target="_blank" rel="noopener" data-i18n-aria="watch.openShot" aria-label="Open a still of the Orange player at full size">
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset="/screenshots/watch.png">
+              <img src="/screenshots/watch-loop.webp" width="1280" height="720" loading="lazy" data-i18n-alt="watch.alt" alt="Orange's player connecting to brnbtt, then fading into a demo FPS match with the LIVE badge, viewer count and player controls.">
+            </picture>
+          </a>
+          <figcaption data-i18n-html="watch.caption">Native player recording over an original demo game scene.<br><span>Open a still at full size <span aria-hidden="true">↗</span></span></figcaption>
+        </figure>
+        <div class="watch-points">
+          <div><span class="step-number">01</span><h3 data-i18n="watch.point1Title">See it connect</h3><p data-i18n="watch.point1Body">A ring fills as Orange works through each step of the connection, so you always know it's on its way.</p></div>
+          <div><span class="step-number">02</span><h3 data-i18n="watch.point2Title">Controls when you want them</h3><p data-i18n="watch.point2Body">Volume, pin, fullscreen and who's watching appear when you move the mouse, then fade away.</p></div>
+          <div><span class="step-number">03</span><h3 data-i18n="watch.point3Title">Fits any screen</h3><p data-i18n="watch.point3Body">The overlay keeps the same size and place at every stream resolution, window size and display scaling.</p></div>
+        </div>
+      </section>
+
       <section class="workflow friends-section" id="friends" aria-labelledby="friends-title">
-        <div class="section-heading"><div><p class="eyebrow" data-i18n-html="friends.eyebrow"><span>03</span> / Friend setup · 1.0</p><h2 id="friends-title" data-i18n-html="friends.title">Add your squad.<br>No stream required.</h2></div><p data-i18n="friends.intro">Both players sign in with Discord. Use a personal friend code to send a request, or a room code to join an active stream.</p></div>
+        <div class="section-heading"><div><p class="eyebrow" data-i18n-html="friends.eyebrow"><span>04</span> / Friend setup</p><h2 id="friends-title" data-i18n-html="friends.title">Add your squad.<br>No stream required.</h2></div><p data-i18n="friends.intro">Both players sign in with Discord. Use a personal friend code to send a request, or a room code to join an active stream.</p></div>
         <div class="workflow-grid">
           <article class="workflow-step">
             <div class="step-heading"><span class="step-number">01</span><h3 data-i18n="friends.step1Title">Send a request</h3></div>
@@ -102,11 +125,11 @@
             <div class="screen-note"><span class="note-marker" aria-hidden="true">└</span> <span data-i18n="friends.step3Note">Right-click a friend or use their options menu to manage the friendship.</span></div>
           </article>
         </div>
-        <p class="capture-disclosure" data-i18n="friends.disclosure">Native Windows captures of the refreshed interface, with fictional player handles and original demo game scenes. Select any image for the full-size UI.</p>
+        <p class="capture-disclosure" data-i18n="friends.disclosure">Native Windows captures of Orange 1.5, with fictional player handles and original demo game scenes. Select any image for the full-size UI.</p>
       </section>
 
       <section class="media-section" aria-labelledby="media-title">
-        <div class="section-heading"><div><p class="eyebrow" data-i18n-html="media.eyebrow"><span>04</span> / Under the hood</p><h2 id="media-title" data-i18n-html="media.title">Your PC does<br>the streaming.</h2></div><p data-i18n="media.intro">The relay helps the PCs connect. Video and audio travel directly between them.</p></div>
+        <div class="section-heading"><div><p class="eyebrow" data-i18n-html="media.eyebrow"><span>05</span> / Under the hood</p><h2 id="media-title" data-i18n-html="media.title">Your PC does<br>the streaming.</h2></div><p data-i18n="media.intro">The relay helps the PCs connect. Video and audio travel directly between them.</p></div>
         <div class="signal-path" data-i18n-aria="media.pathLabel" aria-label="Media flow: capture, hardware encode, direct connection, native player">
           <div><span data-i18n="media.p1Label">01 / YOUR PC</span><strong data-i18n="media.p1Title">Capture</strong><p data-i18n="media.p1Body">Game, window, or display</p></div><span class="path-arrow" aria-hidden="true">→</span>
           <div><span data-i18n="media.p2Label">02 / YOUR GPU</span><strong data-i18n="media.p2Title">Encode once</strong><p data-i18n="media.p2Body">H.265 or H.264</p></div><span class="path-arrow" aria-hidden="true">→</span>
@@ -117,7 +140,7 @@
       </section>
 
       <section class="faq-section" aria-labelledby="faq-title">
-        <div><p class="eyebrow" data-i18n-html="faq.eyebrow"><span>05</span> / Details</p><h2 id="faq-title" data-i18n="faq.title">Before installing.</h2></div>
+        <div><p class="eyebrow" data-i18n-html="faq.eyebrow"><span>06</span> / Details</p><h2 id="faq-title" data-i18n="faq.title">Before installing.</h2></div>
         <div class="questions">
           <details><summary data-i18n="faq.q1">What hardware do I need?</summary><p data-i18n="faq.a1">A 64-bit Windows 10 or Windows 11 PC. Sharing requires a compatible hardware H.265 or H.264 encoder. Keep your graphics drivers current; hardware and Windows version affect feature support.</p></details>
           <details><summary data-i18n="faq.q2">Do I need a Discord account?</summary><p data-i18n="faq.a2">You can host and join with a room code without signing in. Both players need Discord sign-in to exchange friend requests and use the synced friends list. Orange is independent of Discord.</p></details>

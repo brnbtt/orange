@@ -36,12 +36,20 @@ from tag `v1.0.1`.
 5. With Windows display scaling at 150%, run from this tool directory:
 
    ```powershell
-   python capture.py C:\path\to\disposable-worktree
+   python capture.py C:\path\to\disposable-worktree --binary C:\path\to\fixture-target\debug\orange-tray.exe
    ```
 
+   `--binary` is needed when the fixture was built into its own
+   `CARGO_TARGET_DIR`; without it the script uses the worktree's `target\`.
+
 The script launches five isolated native fixture processes: Home, picker,
-Streaming, profile confirmation, and Requests. It waits for paint, captures
-the client area with Win32 `PrintWindow`, and terminates only those processes.
+Streaming, profile confirmation, and Requests. It makes each window topmost and
+foreground, waits for paint, captures the client area with Win32 `PrintWindow`,
+and terminates only those processes. Bringing the window forward matters even
+though `PrintWindow` captures covered windows: Windows refuses
+`SetForegroundWindow` to a background process, so the fixture opened behind
+the terminal, the pointer hovered the terminal, and the picker capture showed
+Blocklands hovered instead of Vector Arena.
 Output defaults to `../screenshots/`; use `--output PATH` for another directory.
 
 The pointer hovers Vector Arena in the picker to match the subsequent Streaming
@@ -70,9 +78,27 @@ Set `ORANGE_CAPTURE_REPORT_SERVER` to a disposable loopback HTTP test server's
 `ws://.../ws` URL to exercise Send report with the fake `capture-support-token`.
 No real account credentials are loaded by this fixture.
 
-Recorded verification: polished client **112 passed, 2 ignored**;
-fixture build succeeded; renderers match the source worktree verbatim;
-all six final 720 × 990 PNGs visually inspected.
+Recorded verification (1.5.0): client **195 passed, 4 ignored**; fixture
+build succeeded; renderers are the production source unchanged; all six
+720 × 990 PNGs and both animations visually inspected.
+
+## Animations
+
+`record.py` records the website's two loops with Desktop Duplication
+(`ddagrab`, via ffmpeg on `PATH`), which captures GPU-presented content exactly
+as it appears on screen:
+
+```powershell
+python record.py client C:\path\to\disposable-worktree --binary C:\path\to\fixture-target\debug\orange-tray.exe --output C:\path\to\clips
+python record.py player C:\path\to\disposable-worktree --binary C:\path\to\release\orange.exe --output C:\path\to\clips
+```
+
+`client` drives the prepared fixture's Home screen; `player` runs a release
+`orange preview --connecting` over `capture-art\arena.png` (run `. .\dev.ps1`
+first so the player finds GStreamer). Both drive the real pointer, so leave
+the mouse alone while they record. The script's docstring has the trim points
+and the ffmpeg commands that encode the lossless recordings into
+`home-loop.webp`, `watch-loop.webp` and `watch.png`.
 
 ## Window chrome regression
 

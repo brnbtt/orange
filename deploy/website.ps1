@@ -46,6 +46,9 @@ $uploads = @(
     @{ Source = 'website/screenshots/add-friend.png'; Name = 'screenshots/add-friend.png'; Type = 'image/png' }
     @{ Source = 'website/screenshots/requests.png'; Name = 'screenshots/requests.png'; Type = 'image/png' }
     @{ Source = 'website/screenshots/requests-incoming.png'; Name = 'screenshots/requests-incoming.png'; Type = 'image/png' }
+    @{ Source = 'website/screenshots/watch.png'; Name = 'screenshots/watch.png'; Type = 'image/png' }
+    @{ Source = 'website/screenshots/home-loop.webp'; Name = 'screenshots/home-loop.webp'; Type = 'image/webp' }
+    @{ Source = 'website/screenshots/watch-loop.webp'; Name = 'screenshots/watch-loop.webp'; Type = 'image/webp' }
     @{ Source = 'website/404.html'; Name = '404.html'; Type = 'text/html; charset=utf-8' }
     @{ Source = 'assets/logo.png'; Name = 'logo.png'; Type = 'image/png' }
     @{ Source = 'website/index.html'; Name = 'index.html'; Type = 'text/html; charset=utf-8' }
