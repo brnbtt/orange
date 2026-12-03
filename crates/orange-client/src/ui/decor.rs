@@ -20,8 +20,8 @@ pub(crate) fn ambient_field(moving: bool) -> impl IntoElement {
         .overflow_hidden()
         .bg(gpui::linear_gradient(
             135.0,
-            gpui::linear_color_stop(warm.opacity(0.045), 0.0),
-            gpui::linear_color_stop(warm.opacity(0.0), 0.85),
+            gpui::linear_color_stop(warm.opacity(0.085), 0.0),
+            gpui::linear_color_stop(warm.opacity(0.015), 0.85),
         ))
         .child(field::GameField { moving })
 }
