@@ -1070,6 +1070,9 @@ impl Orange {
                     self.refresh_presence_now();
                     self.logging_in = None;
                     self.screen = Screen::Home;
+                    // Sign-in finished in the browser; come back to the front
+                    // so the user lands in the app rather than hunting for it.
+                    client::bring_main_window_to_front();
                 }
                 Some(Err(error)) => {
                     self.show_error(error);

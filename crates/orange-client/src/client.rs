@@ -915,6 +915,39 @@ pub fn show_main_window() {
     }
 }
 
+/// Bring the main window in front of whatever has focus, after something
+/// finished outside the app - a Discord sign-in in the browser.
+///
+/// `SetForegroundWindow` on its own only flashes the taskbar here: Windows
+/// keeps a background process from taking focus from the app the user is in,
+/// and at that moment that is the browser. Sharing the foreground thread's
+/// input state for the duration of the call is the documented way to be
+/// treated as part of the current interaction. Must run on the window's
+/// thread, which is the UI thread.
+pub fn bring_main_window_to_front() {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetWindowThreadProcessId};
+
+    let Some(hwnd) = main_window() else {
+        return;
+    };
+    // SAFETY: plain Win32 calls on a window owned by this thread; the input
+    // attachment is undone before returning.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let ours = GetCurrentThreadId();
+        let theirs = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attached =
+            theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(ours, theirs, false);
+        }
+    }
+}
+
 static MAIN_WINDOW: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 fn main_window() -> Option<HWND> {

@@ -24,7 +24,7 @@
 //! frame, uploaded once, with a GPU-rendered glow breathing behind it. Same
 //! intent, two orders of magnitude cheaper.
 
-use super::theme::{motion, MARK_BRAND, MARK_HERO, MARK_TITLEBAR, ORANGE};
+use super::theme::{motion, BG, MARK_BRAND, MARK_HERO, MARK_TITLEBAR, ORANGE};
 use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, SharedString};
 use std::time::Duration;
 
@@ -143,7 +143,7 @@ fn aura(state: LogoState, px_size: f32, epoch: u64, moving: bool) -> gpui::AnyEl
     const STEPS: usize = 6;
     /// The tube's centre line, as a fraction of the mark's box: matches the
     /// artwork in `assets/logo.png`.
-    const TUBE: f32 = 0.79;
+    const TUBE: f32 = 0.795;
     let Aura {
         strength,
         period,
@@ -210,11 +210,25 @@ pub(crate) fn logo(px_size: f32, state: LogoState, epoch: u64, moving: bool) -> 
 
     div()
         .relative()
+        .flex()
+        .items_center()
+        .justify_center()
         .w(px(px_size))
         .h(px(px_size))
         .flex_shrink_0()
         // The halo first, so the mark paints over it.
         .children((px_size >= HERO).then(|| aura(state, px_size, epoch, moving)))
+        // A dark disc inside the ring, so the ambient field's glyphs do not
+        // crawl through its hollow middle; the mark read as a smudged donut
+        // over the backdrop without it. Too small to matter in the titlebar.
+        .children((px_size >= 32.0).then(|| {
+            div()
+                .absolute()
+                .size(px(px_size * 0.74))
+                .rounded_full()
+                .bg(rgb(BG))
+                .opacity(0.9)
+        }))
         .child(image)
 }
 
