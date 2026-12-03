@@ -618,7 +618,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_CLOSE,
+        IsWindowVisible, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_CLOSE,
     };
 
     #[tokio::test]
@@ -664,6 +664,68 @@ mod tests {
                 "payload": { "id": "watch-session" },
             })]
         );
+    }
+
+    #[tokio::test]
+    async fn joining_window_remains_visible_while_signaling_handshake_is_stalled() {
+        // A TCP peer that never sends a WebSocket handshake separates the local
+        // window from signaling and the host, without relying on network timing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let owner = crate::window::PlaybackWindow::spawn_connecting(
+            "orange stalled handshake test",
+            crate::window::PlaybackProfile::FriendViewer { cascade: 0 },
+        )
+        .unwrap();
+        let playback = owner.handle();
+        let hwnd = playback.hwnd().expect("window did not publish its HWND");
+        let mut watch = Box::pin(run_watch("ABC-234", &url, Output::Window(owner)));
+
+        let (_socket, _) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                result = listener.accept() => result.expect("accept signaling connection"),
+                result = &mut watch => panic!("watch exited before handshake: {result:?}"),
+            }
+        })
+        .await
+        .expect("watch did not open the signaling connection");
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if unsafe { IsWindowVisible(HWND(hwnd as *mut _)).as_bool() } {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("joining window did not appear during the stalled handshake");
+        assert!(playback.is_responsive());
+        assert_eq!(
+            playback.connection_stage(),
+            Some(crate::connection::ConnectionStage::JoiningRoom)
+        );
+        tokio::select! {
+            result = &mut watch => panic!("watch exited while handshake was withheld: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+
+        let closed = unsafe {
+            SendMessageTimeoutW(
+                HWND(hwnd as *mut _),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                1_000,
+                None,
+            )
+        };
+        assert_ne!(closed.0, 0, "could not close the joining window");
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut watch)
+            .await
+            .expect("closing the window did not cancel the stalled handshake")
+            .expect("closing while joining should exit cleanly");
     }
 
     #[tokio::test]
