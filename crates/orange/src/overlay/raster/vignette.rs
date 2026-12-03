@@ -34,14 +34,14 @@ impl Vignette {
     fn strength(self) -> Option<Strength> {
         match self {
             Self::Soft => Some(Strength {
-                top: 0.50,
-                bottom: 0.58,
-                side: 0.20,
+                top: 0.74,
+                bottom: 0.84,
+                side: 0.30,
             }),
             Self::Deep => Some(Strength {
-                top: 0.66,
-                bottom: 0.74,
-                side: 0.30,
+                top: 0.88,
+                bottom: 0.94,
+                side: 0.44,
             }),
             Self::Off => None,
         }
@@ -50,12 +50,12 @@ impl Vignette {
 
 /// How far each band reaches into the picture, in logical pixels. Bottom is
 /// deepest: it carries two rows of controls' worth of reach.
-const TOP: f32 = 150.0;
-const BOTTOM: f32 = 170.0;
-const SIDE: f32 = 120.0;
+const TOP: f32 = 190.0;
+const BOTTOM: f32 = 225.0;
+const SIDE: f32 = 140.0;
 /// No band covers more than this share of the picture, so small windows keep
 /// a clear centre.
-const MAX_SHARE: f32 = 0.34;
+const MAX_SHARE: f32 = 0.38;
 /// Near-black, a touch warm so it sits with the client's palette without
 /// reading as a colour.
 const INK: [u8; 3] = [8, 7, 6];
@@ -199,5 +199,24 @@ mod tests {
         }
         assert_eq!(falloff(SAMPLES - 1), 0.0);
         assert_eq!(falloff(0), 1.0);
+    }
+
+    #[test]
+    fn the_default_shade_carries_the_controls_and_deep_is_clearly_darker() {
+        // The first soft shade (50% at the top edge) left white controls
+        // fighting bright picture; it was raised by about half again.
+        let soft = Vignette::Soft.strength().unwrap();
+        let deep = Vignette::Deep.strength().unwrap();
+        assert!(soft.top >= 0.7 && soft.bottom >= soft.top && soft.side < soft.top);
+        for (soft, deep) in [
+            (soft.top, deep.top),
+            (soft.bottom, deep.bottom),
+            (soft.side, deep.side),
+        ] {
+            assert!(deep >= soft + 0.1, "{soft} vs {deep}");
+            assert!(deep < 1.0);
+        }
+        assert!(Vignette::Off.strength().is_none());
+        const { assert!(BOTTOM > TOP && TOP > SIDE) };
     }
 }
