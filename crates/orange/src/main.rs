@@ -174,6 +174,10 @@ enum Command {
         /// Stand-in viewer count for the persistent status cluster.
         #[arg(long, default_value_t = 5)]
         viewers: usize,
+        /// Draw the overlay as if at this display scaling (1.0 = 100%), to
+        /// review it at scalings this monitor does not use.
+        #[arg(long, hide = true)]
+        overlay_scale: Option<f32>,
         /// Hold the video back and walk the joining surface through its six
         /// stages first, then reveal the picture with the real transition.
         #[arg(long)]
@@ -489,6 +493,7 @@ fn run(cli: Cli) -> Result<()> {
             pin,
             vignette,
             viewers,
+            overlay_scale,
             connecting,
             stage_seconds,
             fail_at,
@@ -520,6 +525,9 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 state.bitrate_kbps = Some(29_000);
                 state.viewers = Some(viewers);
+                if let Some(scale) = overlay_scale.filter(|scale| *scale > 0.0) {
+                    state.dpi = scale;
+                }
                 let profile = |name: &str| {
                     Some(orange_signal::WatchProfile {
                         name: name.into(),

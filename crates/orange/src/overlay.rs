@@ -503,21 +503,14 @@ impl OverlayState {
         self.transitions.hover[control as usize].value(now)
     }
 
-    /// One breath of the live dot, as an alpha multiplier.
-    ///
-    /// Never reaches zero. A dot that blinks fully off reads as a fault light;
-    /// this is a slow swell that says the picture is arriving now rather than
-    /// being a label that happens to be red.
+    /// Where the live mark is in its beat, `0..1` over one breath; `None`
+    /// with animation effects off, when the mark holds still and lit.
     ///
     /// Driven from a fixed birth instant rather than `shown_at`, which resets
-    /// on every mouse move and would restart the breath mid-swell.
-    pub(super) fn live_pulse(&self) -> f32 {
-        if !self.animations_enabled {
-            return 1.0;
-        }
-        let phase = self.born.elapsed().as_secs_f32() / BREATH.as_secs_f32();
-        let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-        0.45 + 0.55 * wave
+    /// on every mouse move and would restart the beat mid-swell.
+    pub(super) fn live_phase(&self) -> Option<f32> {
+        self.animations_enabled
+            .then(|| (self.born.elapsed().as_secs_f32() / BREATH.as_secs_f32()).fract())
     }
 
     /// The shared coordinate space for the sink's rectangles and native input.
