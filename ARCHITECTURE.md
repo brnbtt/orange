@@ -390,6 +390,7 @@ are named in the test that owns them.
 | `ORANGE_TABLE_ACCOUNT`, `ORANGE_TABLE_KEY`, `ORANGE_TABLE_NAME` | `crates/orange-signal/src/store.rs` | Azure Table Storage for durable sessions. All three absent runs the relay with memory-only sessions |
 | `ORANGE_DIAGNOSTICS_CONTAINER` | `crates/orange-signal/src/store/diagnostics.rs` | Enables private support report uploads using the same `ORANGE_TABLE_ACCOUNT` and `ORANGE_TABLE_KEY`; provisioned as `diagnostics` by `deploy/azure.ps1` |
 | `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI` | `crates/orange-signal/src/auth.rs` | Discord OAuth. Absent leaves identity off and peers anonymous |
+| `ORANGE_GOOGLE_SITE_VERIFICATION` | `crates/orange-signal/src/server.rs` | Optional Google Search Console verification filename, served at its exact root-level path |
 | `PORT` | `crates/orange-relay/src/main.rs` | Listen port, injected by Container Apps. Defaults to 9000 |
 
 ## Compatibility Contracts

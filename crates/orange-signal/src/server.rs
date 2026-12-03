@@ -62,7 +62,10 @@ pub async fn serve(addr: &str) -> Result<()> {
         social: crate::social::Social::new(crate::store::TableStore::from_env()),
     };
 
-    let app = router(state);
+    let app = with_site_verification(
+        router(state),
+        std::env::var("ORANGE_GOOGLE_SITE_VERIFICATION").ok(),
+    );
     let app = if let Some(usage) = crate::usage::Meter::from_env() {
         tokio::spawn(usage.clone().flush_completed_minutes());
         app.layer(axum::Extension(usage))
@@ -80,6 +83,22 @@ pub async fn serve(addr: &str) -> Result<()> {
 
 pub(crate) fn router(state: AppState) -> Router {
     router_with_diagnostics(state, crate::diagnostics::Diagnostics::from_env())
+}
+
+/// Allow Search Console to verify the relay's exact hostname without changing
+/// its home page or OAuth routes. Only Google's verification filename is served.
+fn with_site_verification(app: Router, filename: Option<String>) -> Router {
+    let Some(filename) = filename.filter(|filename| {
+        filename
+            .strip_prefix("google")
+            .and_then(|name| name.strip_suffix(".html"))
+            .is_some_and(|token| token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) else {
+        return app;
+    };
+    let path = format!("/{filename}");
+    let contents = format!("google-site-verification: {filename}");
+    app.route(&path, get(move || async move { Html(contents) }))
 }
 
 fn router_with_diagnostics(
@@ -866,6 +885,30 @@ mod tests {
         State((app, connections)): State<(AppState, Arc<tokio::sync::Semaphore>)>,
     ) -> Response {
         ws_upgrade_with_limit(ws, app, connections, None)
+    }
+
+    #[tokio::test]
+    async fn site_verification_serves_only_the_configured_google_file() {
+        let filename = "google0123456789abcdef.html";
+        let request = || {
+            Request::get(format!("/{filename}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let app = with_site_verification(Router::new(), Some(filename.into()));
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 128).await.unwrap();
+        assert_eq!(
+            body.as_ref(),
+            format!("google-site-verification: {filename}").as_bytes()
+        );
+
+        let invalid = with_site_verification(Router::new(), Some(format!("auth/{filename}")));
+        assert_eq!(
+            invalid.oneshot(request()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
