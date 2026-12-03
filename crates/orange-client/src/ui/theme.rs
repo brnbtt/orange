@@ -26,6 +26,8 @@ pub(crate) const ORANGE_DIM: u32 = 0x8a3110;
 /// Orange burnt down to a surface, for the one panel that has to read as ours
 /// without becoming a second accent.
 pub(crate) const ORANGE_WASH: u32 = 0x241608;
+/// A lighter amber for pixels over the update toast's warm surface.
+pub(crate) const UPDATE_AMBER: u32 = 0xffbb69;
 /// The darkest value on the board. Text on an orange fill, and the letterbox
 /// behind a preview - both want the same thing, which is to be the floor.
 pub(crate) const INK: u32 = 0x070708;
@@ -155,6 +157,27 @@ pub(crate) mod motion {
     pub const STAGGER: Duration = Duration::from_millis(60);
     /// One breath of the live indicator.
     pub const BREATH: Duration = Duration::from_millis(1_600);
+
+    /// Honor Windows' Animation effects preference for client-area motion.
+    pub(crate) fn animations_enabled() -> bool {
+        use windows::core::BOOL;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+
+        let mut enabled = BOOL(0);
+        // This SPI action writes one BOOL to the supplied pointer.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&mut enabled as *mut BOOL).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .is_ok()
+            && enabled.as_bool()
+    }
 }
 
 /// Fade an element in on the shared entrance curve.

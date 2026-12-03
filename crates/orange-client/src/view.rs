@@ -81,7 +81,7 @@ impl Render for Orange {
             Screen::Watching => self.render_watching(cx).into_any_element(),
             Screen::Settings => self.render_settings(cx).into_any_element(),
         };
-        let toasts = self.render_toasts(cx);
+        let toasts = self.render_toasts(window, cx);
 
         div()
             .id("orange-app")

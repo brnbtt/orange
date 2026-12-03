@@ -10,7 +10,7 @@ use gpui::{
     Style, TextRun, Window,
 };
 
-use super::ORANGE;
+use super::{motion, ORANGE};
 
 const FONT_SIZE: Pixels = px(11.0);
 const GLYPHS: &str = ". : - = + * # x < > [ ] ^ v A B X Y";
@@ -234,7 +234,7 @@ impl FieldState {
             return;
         }
 
-        let effects = if active && animations_enabled() {
+        let effects = if active && motion::animations_enabled() {
             self.animate(bounds, window, cx)
         } else {
             self.last_frame = None;
@@ -339,24 +339,4 @@ fn game_symbol(column: usize, row: usize, columns: usize, rows: usize) -> Option
         (_, _, 0, 1) => Some(b'A'),
         _ => None,
     }
-}
-
-fn animations_enabled() -> bool {
-    use windows::core::BOOL;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
-
-    let mut enabled = BOOL(0);
-    // This SPI action writes one BOOL to the supplied pointer.
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&mut enabled as *mut BOOL).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    }
-    .is_ok()
-        && enabled.as_bool()
 }

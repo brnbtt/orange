@@ -3,9 +3,13 @@
 //! Absolutely positioned below the titlebar so a toast never reflows the
 //! screen underneath it.
 
+mod dither;
+
 use crate::{ui::*, update, NoticeKind, Orange};
 
-use gpui::{div, point, prelude::*, px, rgb, BoxShadow, Context, FontWeight, Hsla};
+use gpui::{div, point, prelude::*, px, rgb, BoxShadow, Context, FontWeight, Hsla, Window};
+
+const TOAST_RADIUS: f32 = 6.0;
 
 fn toast_shadow(tint: u32) -> Vec<BoxShadow> {
     let color: Hsla = rgb(tint).into();
@@ -24,14 +28,19 @@ impl Orange {
     /// screen underneath it. The update toast collapses but cannot be
     /// dismissed, because an available update stays actionable; the error toast
     /// closes, because a read error has no follow-up.
-    pub(super) fn render_toasts(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let update = self.render_update_toast(cx);
-        let notice = self.render_notice_toast(cx);
-        if update.is_none() && notice.is_none() {
+    pub(super) fn render_toasts(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !self.updates.status().is_visible() && self.notice.is_none() {
             // Nothing to show: render no layer at all, rather than an empty one
             // whose padding would sit over the top of the body.
             return None;
         }
+        let animate = window.is_window_active() && motion::animations_enabled();
+        let update = self.render_update_toast(animate, window, cx);
+        let notice = self.render_notice_toast(animate, window, cx);
         Some(
             div()
                 .absolute()
@@ -48,58 +57,67 @@ impl Orange {
         )
     }
 
-    fn render_notice_toast(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_notice_toast(
+        &self,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let notice = self.notice.as_ref()?;
-        let (background, border, text, shadow) = match notice.kind {
-            NoticeKind::Ordinary => (SURFACE, BORDER, MUTED, INK),
-            NoticeKind::Success => (SUCCESS_WASH, SUCCESS_EDGE, TEXT, SUCCESS_EDGE),
-            NoticeKind::Failure => (DANGER_WASH, DANGER_EDGE, DANGER, INK),
+        let (background, border, text, shadow, tint) = match notice.kind {
+            NoticeKind::Ordinary => (SURFACE, BORDER, MUTED, INK, MUTED),
+            NoticeKind::Success => (SUCCESS_WASH, SUCCESS_EDGE, TEXT, SUCCESS_EDGE, SUCCESS),
+            NoticeKind::Failure => (DANGER_WASH, DANGER_EDGE, DANGER, INK, DANGER),
         };
+        let elapsed =
+            dither::entry_elapsed("notice-entry", Some(notice.expires_at), animate, window, cx);
+        let opacity =
+            gpui::ease_out_quint()((elapsed.as_secs_f32() / motion::ENTER.as_secs_f32()).min(1.0));
         Some(
-            appear(
-                "error",
-                motion::ENTER,
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(background))
-                    .border_1()
-                    .border_color(rgb(border))
-                    .shadow(toast_shadow(shadow))
-                    .children((notice.kind == NoticeKind::Success).then(|| {
-                        label("\u{2713}", SUCCESS)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_xs()
-                            .text_color(rgb(text))
-                            .child(notice.text.clone()),
-                    )
-                    .child(
-                        toast_toggle("dismiss-error", "\u{2715}").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.clear_error();
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .into_any_element(),
+            div()
+                .relative()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .p_3()
+                .rounded(px(TOAST_RADIUS))
+                .bg(rgb(background))
+                .border_1()
+                .border_color(rgb(border))
+                .shadow(toast_shadow(shadow))
+                .opacity(opacity)
+                .child(dither::perimeter(tint, elapsed))
+                .children((notice.kind == NoticeKind::Success).then(|| {
+                    label("\u{2713}", SUCCESS)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(rgb(text))
+                        .child(notice.text.clone()),
+                )
+                .child(
+                    toast_toggle("dismiss-error", "\u{2715}").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.clear_error();
+                            cx.notify();
+                        },
+                    )),
+                ),
         )
     }
 
-    fn render_update_toast(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !self.updates.status().is_visible() {
-            return None;
-        }
+    fn render_update_toast(
+        &self,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let copy = self.copy();
         let action = self.updates.status().action_label(copy);
         let (heading, detail, action) = match self.updates.status() {
@@ -125,18 +143,21 @@ impl Orange {
             _ => return None,
         };
         let collapsed = self.update_collapsed;
+        let elapsed = dither::entry_elapsed("update-entry", None, animate, window, cx);
         Some(
             div()
+                .relative()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_3()
                 .p_3()
-                .rounded_md()
+                .rounded(px(TOAST_RADIUS))
                 .bg(rgb(ORANGE_WASH))
                 .border_1()
                 .border_color(rgb(ORANGE_DIM))
                 .shadow(toast_shadow(INK))
+                .child(dither::perimeter(UPDATE_AMBER, elapsed))
                 .child(
                     div()
                         .flex()
@@ -164,8 +185,7 @@ impl Orange {
                         this.update_collapsed = !this.update_collapsed;
                         cx.notify();
                     })),
-                )
-                .into_any_element(),
+                ),
         )
     }
 }
