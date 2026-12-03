@@ -106,6 +106,7 @@ const ASPECT_MESSAGE: u32 = WM_APP + 2;
 const CONNECTION_MESSAGE: u32 = WM_APP + 3;
 const PIN_MESSAGE: u32 = WM_APP + 4;
 const WORKER_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
+type HoverSender = tokio::sync::mpsc::Sender<Instant>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaybackProfile {
@@ -306,7 +307,15 @@ impl NativeWindowState {
 impl PlaybackWindow {
     /// Create a playback window and run its message loop on a dedicated thread.
     pub fn spawn(title: &str, profile: PlaybackProfile) -> Result<Self> {
-        Self::spawn_with_envelope(title, profile, profile.envelope())
+        Self::spawn_with_envelope(title, profile, profile.envelope(), None)
+    }
+
+    pub(crate) fn spawn_watch(
+        title: &str,
+        profile: PlaybackProfile,
+        hover: Option<HoverSender>,
+    ) -> Result<Self> {
+        Self::spawn_with_envelope(title, profile, profile.envelope(), hover)
     }
 
     /// The design harness can request a particular shell size while retaining
@@ -316,6 +325,7 @@ impl PlaybackWindow {
             title,
             PlaybackProfile::FriendViewer { cascade: 0 },
             (width, height),
+            None,
         )
     }
 
@@ -323,6 +333,7 @@ impl PlaybackWindow {
         title: &str,
         profile: PlaybackProfile,
         envelope: (i32, i32),
+        hover: Option<HoverSender>,
     ) -> Result<Self> {
         let connection = Arc::new(ConnectionTracker::default());
         let mut state = crate::overlay::OverlayState::with_connection(profile, connection.clone());
@@ -336,6 +347,7 @@ impl PlaybackWindow {
             overlay.clone(),
             connection.clone(),
             native.clone(),
+            hover,
         )?;
         Ok(Self {
             handle: PlaybackWindowHandle {

@@ -352,17 +352,36 @@ impl OverlayState {
         !matches!(self.hot, None | Some(Control::Stats))
     }
 
+    fn hit_at(&self, x: f32, y: f32, visible: bool) -> Option<Hit> {
+        self.hits
+            .iter()
+            .find(|h| h.contains(x, y) && (visible || !h.control.is_roster()))
+            .copied()
+    }
+
+    /// Hit geometry shared with mouse input. The audio corridor keeps the
+    /// slider open but has no affordance; the status chip expands on hover.
+    pub(crate) fn hover_feedback_target(&self, x: f32, y: f32) -> Option<Control> {
+        let control = self.hit_at(x, y, self.visible())?.control;
+        match control {
+            Control::AudioGap => None,
+            Control::ShareViewerProfile if self.shareable_watch_roster().is_none() => None,
+            _ => Some(control),
+        }
+    }
+
+    fn shareable_watch_roster(&self) -> Option<&WatchRoster> {
+        self.displayed_watch_roster()
+            .filter(|roster| self.watch_roster_open && roster.can_share_profile)
+    }
+
     /// Feed a mouse position in display coordinates. Returns true if a redraw is
     /// warranted.
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
         let visible = self.visible();
         self.wake();
         let previous = self.hot;
-        let next = self
-            .hits
-            .iter()
-            .find(|h| h.contains(x, y) && (visible || !h.control.is_roster()))
-            .map(|h| h.control);
+        let next = self.hit_at(x, y, visible).map(|h| h.control);
         // The closed audio control carries a latent corridor where its slider
         // will appear. It only activates while leaving an audio control, so
         // moving through quickly is safe without an invisible hover target
@@ -382,12 +401,7 @@ impl OverlayState {
     pub fn on_click(&mut self, x: f32, y: f32) {
         let visible = self.visible();
         self.wake();
-        let Some(hit) = self
-            .hits
-            .iter()
-            .find(|h| h.contains(x, y) && (visible || !h.control.is_roster()))
-            .copied()
-        else {
+        let Some(hit) = self.hit_at(x, y, visible) else {
             return;
         };
         match hit.control {
@@ -398,10 +412,7 @@ impl OverlayState {
             Control::Stats | Control::AudioGap => {}
             Control::WatchRoster => self.toggle_watch_roster(),
             Control::ShareViewerProfile => {
-                if let Some(roster) = self
-                    .displayed_watch_roster()
-                    .filter(|roster| self.watch_roster_open && roster.can_share_profile)
-                {
+                if let Some(roster) = self.shareable_watch_roster() {
                     self.share_viewer_profile_requested = Some(!roster.sharing_profile);
                 }
             }

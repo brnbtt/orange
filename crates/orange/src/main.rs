@@ -400,19 +400,46 @@ fn run(cli: Cli) -> Result<()> {
             profile,
         } => {
             gst::init()?;
+            let (hover_tx, mut hover_rx) = tokio::sync::mpsc::channel::<std::time::Instant>(1);
+            // Only a desktop-supervised playback window has a consumer for UI cues.
+            let hover = std::env::var_os("ORANGE_UI_PID")
+                .is_some()
+                .then_some(hover_tx);
             let output = match out {
-                Some(path) => webrtc::Output::File(path),
+                Some(path) => {
+                    drop(hover);
+                    webrtc::Output::File(path)
+                }
                 None => {
                     let playback_profile = match profile {
                         PlaybackKind::Friend => window::PlaybackProfile::FriendViewer { cascade },
                         PlaybackKind::Monitor => window::PlaybackProfile::LiveMonitor,
                     };
-                    let playback =
-                        window::PlaybackWindow::spawn(watch_window_title(), playback_profile)?;
+                    let playback = window::PlaybackWindow::spawn_watch(
+                        watch_window_title(),
+                        playback_profile,
+                        hover,
+                    )?;
                     webrtc::Output::Window(playback)
                 }
             };
-            runtime()?.block_on(peer::run_watch(&code, &server, output))
+            runtime()?.block_on(async {
+                // Read as soon as the window has a cue, including while it is
+                // still connecting. Pipe writes never run on the HWND thread.
+                let report_hovers = tokio::spawn(async move {
+                    while let Some(entered_at) = hover_rx.recv().await {
+                        if entered_at.elapsed() <= std::time::Duration::from_millis(100)
+                            && writeln!(io::stdout().lock(), "[watch-hover]").is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                let result = peer::run_watch(&code, &server, output).await;
+                // Dropping the playback window closes the sender.
+                let _ = report_hovers.await;
+                result
+            })
         }
         Command::Troubleshoot { server } => runtime()?.block_on(troubleshoot::run(&server)),
         Command::RepairNetwork {

@@ -24,8 +24,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject,
-    EVENT_MODIFY_STATE,
+    CreateEventW, CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenEventW, SetEvent,
+    WaitForSingleObject, EVENT_MODIFY_STATE,
 };
 use windows::Win32::UI::Accessibility::{
     HCF_HIGHCONTRASTON, HIGHCONTRASTW, MSAAMENUINFO, MSAA_MENU_SIG,
@@ -1038,6 +1038,81 @@ impl Drop for PopupMenu {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MenuPointer {
+    menu: HMENU,
+    position: POINT,
+    item: Option<u32>,
+}
+
+impl MenuPointer {
+    fn moved(&mut self, position: POINT, item: impl FnOnce() -> Option<u32>) -> bool {
+        if self.position == position {
+            return false;
+        }
+        self.position = position;
+        let next = item().filter(|id| matches!(*id, ID_SHOW | ID_SETTINGS | ID_QUIT));
+        std::mem::replace(&mut self.item, next) != next && next.is_some()
+    }
+}
+
+thread_local! {
+    static MENU_POINTER: Cell<Option<MenuPointer>> = const { Cell::new(None) };
+}
+
+struct MenuPointerHook(HHOOK);
+
+impl MenuPointerHook {
+    unsafe fn install(menu: HMENU) -> Option<Self> {
+        // Observe the menu's native mouse messages. WM_MENUSELECT and owner
+        // drawing also run for keyboard selections and repainting.
+        let hook = SetWindowsHookExW(
+            WH_MSGFILTER,
+            Some(menu_pointer_proc),
+            None,
+            GetCurrentThreadId(),
+        )
+        .ok()?;
+        MENU_POINTER.set(Some(MenuPointer {
+            menu,
+            position: cursor_pos(),
+            item: None,
+        }));
+        Some(Self(hook))
+    }
+}
+
+impl Drop for MenuPointerHook {
+    fn drop(&mut self) {
+        MENU_POINTER.set(None);
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.0);
+        }
+    }
+}
+
+unsafe extern "system" fn menu_pointer_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        // MSGF_MENU supplies a borrowed MSG for this callback only.
+        let msg = &*(lparam.0 as *const MSG);
+        if matches!(msg.message, WM_MOUSEMOVE | WM_NCMOUSEMOVE) {
+            if let Some(mut pointer) = MENU_POINTER.get() {
+                let menu = pointer.menu;
+                let entered = pointer.moved(msg.pt, || {
+                    // A null HWND asks Windows to locate this tracked popup.
+                    let position = MenuItemFromPoint(None, menu, msg.pt);
+                    (position >= 0).then(|| GetMenuItemID(menu, position))
+                });
+                MENU_POINTER.set(Some(pointer));
+                if entered {
+                    crate::sound::hover();
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
 #[repr(C)]
 struct MenuRow<'a> {
     // Windows reads this prefix through dwItemData to name owner-drawn rows.
@@ -1176,6 +1251,7 @@ unsafe fn track_menu(hwnd: HWND, point: POINT, locale: Locale) -> Result<u32> {
         return Ok(0);
     }
     let _ = SetForegroundWindow(hwnd);
+    let pointer_hook = MenuPointerHook::install(menu.0);
     let choice = TrackPopupMenuEx(
         menu.0,
         (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN).0,
@@ -1184,6 +1260,7 @@ unsafe fn track_menu(hwnd: HWND, point: POINT, locale: Locale) -> Result<u32> {
         hwnd,
         None,
     );
+    drop(pointer_hook);
     // Windows requires a benign post after tracking so the next context
     // menu invocation is not immediately dismissed.
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
@@ -1310,6 +1387,26 @@ mod tests {
     use std::process::Command;
 
     const LIFECYCLE_CHILD: &str = "ORANGE_TRAY_LIFECYCLE_CHILD";
+
+    #[test]
+    fn a_popup_ticks_only_when_the_pointer_enters_an_action_row() {
+        // Showing the popup can synthesize a mouse move without a change in
+        // screen position; native separators and blank space are not actions.
+        let position = |x| POINT { x, y: 1 };
+        let mut pointer = MenuPointer {
+            menu: HMENU::default(),
+            position: position(0),
+            item: None,
+        };
+        assert!(!pointer.moved(position(0), || Some(ID_SHOW)));
+        assert!(pointer.moved(position(1), || Some(ID_SHOW)));
+        assert!(!pointer.moved(position(2), || Some(ID_SHOW)));
+        assert!(pointer.moved(position(3), || Some(ID_SETTINGS)));
+        assert!(!pointer.moved(position(4), || Some(0)));
+        assert!(pointer.moved(position(5), || Some(ID_QUIT)));
+        assert!(!pointer.moved(position(6), || None));
+        assert!(pointer.moved(position(7), || Some(ID_QUIT)));
+    }
 
     #[test]
     fn a_show_signal_crosses_the_process_boundary_by_name() {

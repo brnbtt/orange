@@ -11,12 +11,13 @@ use anyhow::anyhow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, IsWindowVisible, SendMessageTimeoutW, GWL_EXSTYLE,
-    SMTO_ABORTIFHUNG, WM_CLOSE, WM_LBUTTONDOWN, WS_EX_TOPMOST,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, IsWindowVisible, SendMessageTimeoutW,
+    GWL_EXSTYLE, HTCLIENT, SMTO_ABORTIFHUNG, WM_CLOSE, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST,
+    WS_EX_TOPMOST,
 };
 
 fn hidden_window(title: &str) -> PlaybackWindow {
@@ -249,30 +250,60 @@ fn connection_surface_is_actually_presented_to_the_native_client() {
 
 #[test]
 fn connection_surface_close_control_closes_before_video_exists() {
-    let mut owner = hidden_window("orange pre-video close control test");
+    let (hover, mut entries) = tokio::sync::mpsc::channel(1);
+    let mut owner = PlaybackWindow::spawn_watch(
+        "orange pre-video close control test",
+        PlaybackProfile::FriendViewer { cascade: 0 },
+        Some(hover),
+    )
+    .unwrap();
     let handle = owner.handle();
     let hwnd = handle.hwnd().expect("window did not publish its HWND");
     handle.begin_connection();
-    handle.reveal();
-    assert!(wait_until_visible(hwnd));
 
     let mut client = RECT::default();
-    unsafe { GetClientRect(HWND(hwnd as *mut _), &mut client) }.unwrap();
-    let dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) }.max(96) as f32 / 96.0;
-    let x = client.right - (38.0 * dpi).round() as i32;
+    let native = HWND(hwnd as *mut _);
+    unsafe { GetClientRect(native, &mut client) }.unwrap();
+    let dpi = unsafe { GetDpiForWindow(native) }.max(96) as f32 / 96.0;
+    let mut x = client.right - (38.0 * dpi).round() as i32;
     let y = (38.0 * dpi).round() as i32;
-    let point = (x as u16 as u32) | ((y as u16 as u32) << 16);
-    unsafe {
-        SendMessageTimeoutW(
-            HWND(hwnd as *mut _),
-            WM_LBUTTONDOWN,
-            WPARAM(0),
-            LPARAM(point as isize),
-            SMTO_ABORTIFHUNG,
-            1_000,
-            None,
-        )
+    let send_mouse = |msg, x: i32, y: i32| {
+        let point = (x as u16 as u32) | ((y as u16 as u32) << 16);
+        let mut result = 0;
+        let delivered = unsafe {
+            SendMessageTimeoutW(
+                native,
+                msg,
+                WPARAM(0),
+                LPARAM(point as isize),
+                SMTO_ABORTIFHUNG,
+                1_000,
+                Some(&mut result),
+            )
+        };
+        assert_ne!(delivered.0, 0);
+        result
     };
+    let mut screen = POINT { x, y };
+    unsafe { ClientToScreen(native, &mut screen) }.ok().unwrap();
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_ok() && screen == cursor {
+        x += 1;
+        screen.x += 1;
+    }
+    // Keep this window hidden during the synthetic messages so native input
+    // cannot race the assertions. Hit-testing alone does not report a hover.
+    assert_eq!(
+        send_mouse(WM_NCHITTEST, screen.x, screen.y),
+        HTCLIENT as usize
+    );
+    assert!(entries.try_recv().is_err());
+    send_mouse(WM_MOUSEMOVE, x, y);
+    assert!(entries.try_recv().is_ok());
+
+    handle.reveal();
+    assert!(wait_until_visible(hwnd));
+    send_mouse(WM_LBUTTONDOWN, x, y);
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while handle.is_alive() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));

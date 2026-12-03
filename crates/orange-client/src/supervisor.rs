@@ -489,6 +489,11 @@ pub struct Supervisor {
     readers: Vec<std::thread::JoinHandle<()>>,
 }
 
+enum StreamChild {
+    Host,
+    Watch,
+}
+
 impl Supervisor {
     /// Start `orange host` for a window and begin parsing its output.
     pub fn host(
@@ -515,7 +520,7 @@ impl Supervisor {
         if !visible_to.is_empty() {
             command.args(["--visible-to", &visible_to.join(",")]);
         }
-        Self::spawn(command)
+        Self::spawn(command, StreamChild::Host)
     }
 
     /// Start an ordinary friend-viewer playback session.
@@ -531,10 +536,10 @@ impl Supervisor {
             .args(["--server", server])
             .args(["--cascade", &(cascade % 6).to_string()])
             .args(["--profile", profile]);
-        Self::spawn(command)
+        Self::spawn(command, StreamChild::Watch)
     }
 
-    fn spawn(mut command: Command) -> Result<Self> {
+    fn spawn(mut command: Command, kind: StreamChild) -> Result<Self> {
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -546,9 +551,10 @@ impl Supervisor {
 
         if let Some(stdout) = child.stdout.take() {
             let status = status.clone();
+            let on_hover = matches!(kind, StreamChild::Watch).then_some(crate::sound::hover);
             readers.push(std::thread::spawn(move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    parse_line(&line, &status);
+                    read_stdout_line(&line, &status, on_hover);
                 }
             }));
         }
@@ -631,7 +637,7 @@ pub(crate) fn friend_test_child(wait: bool) -> Supervisor {
             "ORANGE_TEST_FRIEND_CHILD",
             if wait { "wait" } else { "exit" },
         );
-    Supervisor::spawn(command).unwrap()
+    Supervisor::spawn(command, StreamChild::Host).unwrap()
 }
 
 #[cfg(test)]
@@ -644,7 +650,7 @@ pub(crate) fn watch_test_child(mode: &str) -> Supervisor {
             "--nocapture",
         ])
         .env("ORANGE_TEST_WATCH_CHILD", mode);
-    Supervisor::spawn(command).unwrap()
+    Supervisor::spawn(command, StreamChild::Watch).unwrap()
 }
 
 /// Printed by `orange watch` when the host stopped, mirroring the constant in
@@ -655,6 +661,23 @@ const WATCH_ENDED: &str = "[watch-status] ended";
 const WATCH_ICE_FAILED: &str = "[watch] ice: Failed";
 const WATCH_ICE_CONNECTED: &str = "[watch] ice: Connected";
 const WATCH_ICE_COMPLETED: &str = "[watch] ice: Completed";
+// Matches the desktop-supervised playback marker written by orange watch.
+const WATCH_HOVER: &str = "[watch-hover]";
+
+fn read_stdout_line(
+    line: &str,
+    status: &Arc<Mutex<StreamStatus>>,
+    on_hover: Option<impl FnOnce()>,
+) {
+    if line == WATCH_HOVER {
+        // Hover feedback must not wait for the UI's stream status poll.
+        if let Some(on_hover) = on_hover {
+            on_hover();
+        }
+    } else {
+        parse_line(line, status);
+    }
+}
 
 /// The Discord identity of whoever this session put us in contact with: the
 /// host when watching, the newest viewer when hosting.
@@ -1126,6 +1149,32 @@ mod tests {
             "wait" => std::thread::sleep(std::time::Duration::from_secs(60)),
             _ => panic!("unknown watch child mode: {mode}"),
         }
+    }
+
+    #[test]
+    fn watch_hover_reaches_the_sound_gate_without_taking_stream_status() {
+        // A hover tick cannot wait behind status parsing or the next UI poll.
+        let status = Arc::new(Mutex::new(StreamStatus::default()));
+        let held = status.lock().unwrap();
+        let (send, received) = mpsc::channel();
+        let reader = std::thread::spawn({
+            let status = status.clone();
+            move || {
+                read_stdout_line(WATCH_HOVER, &status, Some(|| send.send(()).unwrap()));
+                read_stdout_line(WATCH_HOVER, &status, None::<fn()>);
+            }
+        });
+        let prompt_delivery = received.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        reader.join().unwrap();
+        assert_eq!(prompt_delivery, Ok(()));
+
+        let mut hovers = 0;
+        for line in ["[watch-hover] other", "debug: [watch-hover]", WATCH_ENDED] {
+            read_stdout_line(line, &status, Some(|| hovers += 1));
+        }
+        assert_eq!(hovers, 0);
+        assert!(status.lock().unwrap().ended);
     }
 
     #[test]
