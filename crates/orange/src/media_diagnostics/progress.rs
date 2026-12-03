@@ -193,6 +193,13 @@ fn snapshot_stage(counter: &StageCounter, now_ms: u64) -> StageSnapshot {
 pub(crate) fn track_pad(pad: &gst::Pad, stage: MediaStage, progress: Arc<MediaProgress>) {
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         if let Some(gst::PadProbeData::Buffer(buffer)) = &info.data {
+            // A fade over a still picture re-presents a local copy. Counting it
+            // as video arriving would hide a silent sink input in diagnostics.
+            if matches!(stage, MediaStage::VideoSinkInput)
+                && crate::overlay::is_local_redraw(buffer)
+            {
+                return gst::PadProbeReturn::Ok;
+            }
             let flags = buffer.flags();
             let keyframe = matches!(stage, MediaStage::Parsed) && is_keyframe(flags);
             progress.record(stage, buffer.size(), keyframe, buffer_pts_ms(buffer));

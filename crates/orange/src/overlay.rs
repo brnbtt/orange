@@ -32,7 +32,7 @@ use crate::connection::ConnectionStage;
 mod gst;
 mod raster;
 
-pub(crate) use gst::{attach, OverlayRefresh};
+pub(crate) use gst::{attach, is_local_redraw, OverlayRefresh};
 
 #[cfg(test)]
 thread_local! {

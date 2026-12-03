@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -9,6 +9,11 @@ use super::SharedOverlay;
 
 const INPUT_IDLE: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_millis(25);
+const REDRAW_META: &str = "OrangeOverlayRedraw";
+
+pub(crate) fn is_local_redraw(buffer: &gst::BufferRef) -> bool {
+    buffer.pts().is_none() && gst::meta::CustomMeta::from_buffer(buffer, REDRAW_META).is_ok()
+}
 
 #[derive(Default)]
 struct Input {
@@ -25,6 +30,8 @@ pub(crate) struct OverlayRefresh {
 
 impl OverlayRefresh {
     pub(super) fn spawn(composition: &gst::Element, overlay: &SharedOverlay) -> Result<Self> {
+        static REGISTER: Once = Once::new();
+        REGISTER.call_once(|| gst::meta::CustomMeta::register_simple(REDRAW_META));
         let pad = composition
             .static_pad("sink")
             .context("overlay has no sink pad")?;
@@ -147,6 +154,9 @@ fn redraw(pad: &gst::Pad, input: &Mutex<Input>) {
         header.set_dts(None);
         header.set_duration(None);
         header.unset_flags(gst::BufferFlags::DISCONT | gst::BufferFlags::RESYNC);
+        if gst::meta::CustomMeta::add(header, REDRAW_META).is_err() {
+            return;
+        }
         input.redrawing = true;
         frame
     };

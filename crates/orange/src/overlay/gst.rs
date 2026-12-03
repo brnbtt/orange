@@ -8,7 +8,7 @@ use super::raster::{render, transparent_composition};
 use super::SharedOverlay;
 
 mod refresh;
-pub(crate) use refresh::OverlayRefresh;
+pub(crate) use refresh::{is_local_redraw, OverlayRefresh};
 
 fn display_size(video: (u32, u32), par: gst::Fraction) -> Option<(u32, u32)> {
     let (w, h) = video;
@@ -198,6 +198,7 @@ mod tests {
     }
 
     fn check_idle_fade(hardware: bool) {
+        use crate::media_diagnostics::{track_pad, MediaProgress, MediaStage};
         use gst::prelude::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
@@ -231,6 +232,12 @@ mod tests {
         let overlay = playback.overlay().clone();
         let (output, received) = mpsc::channel();
         let sink = pipeline.by_name("screen").unwrap();
+        let progress = Arc::new(MediaProgress::new());
+        track_pad(
+            &sink.static_pad("sink").unwrap(),
+            MediaStage::VideoSinkInput,
+            progress.clone(),
+        );
         let presented = Arc::new(AtomicUsize::new(0));
         if hardware {
             use gst_video::prelude::*;
@@ -294,6 +301,8 @@ mod tests {
             received.recv_timeout(Duration::from_millis(150)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
+        let snapshot = serde_json::to_value(progress.snapshot()).unwrap();
+        assert_eq!(snapshot["video_sink_input"]["buffers"], 1);
         if hardware {
             assert!(presented.load(Ordering::Relaxed) >= 5);
         }
