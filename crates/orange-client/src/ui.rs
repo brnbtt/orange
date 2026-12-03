@@ -4,7 +4,7 @@
 //!
 //! - [`theme`] — the tokens. Colour, type, metrics, motion. No elements.
 //! - [`controls`] — reusable elements. Buttons, pills, cards, chrome.
-//! - [`hover_haptics`] — pointer-entry cues for interactive controls.
+//! - [`focus_ring`] — keyboard-only focus styling.
 //! - [`mark`] — the logo, its states, and the frame generation behind them.
 //! - [`decor`] — the ambient layer. Grid, brackets, crosshairs.
 //!
@@ -14,12 +14,12 @@
 
 mod controls;
 mod decor;
-mod hover_haptics;
+mod focus_ring;
 mod mark;
 mod theme;
 
 pub(crate) use controls::*;
 pub(crate) use decor::*;
-pub(crate) use hover_haptics::{track_hover_haptics, HoverHapticExt};
+pub(crate) use focus_ring::{track_input_modality, FocusRingExt};
 pub(crate) use mark::*;
 pub(crate) use theme::*;
