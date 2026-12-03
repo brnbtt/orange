@@ -239,7 +239,7 @@ test('workflow schedules the report without embedding credentials', () => {
   );
   assert.ok(existsSync(workflowPath));
   const workflow = readFileSync(workflowPath, 'utf8');
-  assert.match(workflow, /cron:\s*['"]0 12 \* \* \*['"]/);
+  assert.match(workflow, /cron:\s*['"]17 12 \* \* \*['"]/);
   assert.match(workflow, /id-token:\s*write/);
   assert.match(workflow, /azure\/login@v3/);
   assert.match(workflow, /secrets\.DISCORD_WEBHOOK_URL/);

@@ -1,7 +1,8 @@
 # Daily Discord usage report
 
 The scheduled GitHub Actions workflow at `.github/workflows/daily-usage-report.yml`
-sends the Orange Daily card to the configured Discord webhook. The card covers
+sends the Orange Daily card to the configured Discord webhook at 09:17 Curitiba
+time (12:17 UTC), away from GitHub's top-of-hour load. The card covers
 the previously completed Curitiba calendar day: midnight inclusive to the
 following midnight exclusive, BRT (UTC−3). Account totals, the current beta,
 and the GitHub download counters are snapshots taken when the job collects

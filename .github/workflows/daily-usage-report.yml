@@ -2,8 +2,8 @@ name: daily Orange usage report
 
 on:
   schedule:
-    # 12:00 UTC is 09:00 in Brazil during the usual UTC-3 offset.
-    - cron: '0 12 * * *'
+    # 09:17 in Curitiba, away from GitHub Actions' top-of-hour load.
+    - cron: '17 12 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
