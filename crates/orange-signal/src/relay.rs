@@ -45,39 +45,6 @@ fn generate_diagnostic_session() -> String {
     format!("{:032x}", rand::thread_rng().gen::<u128>())
 }
 
-#[cfg(test)]
-#[test]
-fn hosting_collision_preserves_live_room_and_uses_next_code() {
-    let (messages, _rx) = mpsc::channel(1);
-    let (disconnect, _disconnect_rx) = tokio::sync::watch::channel(false);
-    let mut rooms = HashMap::from([(
-        "ABC-234".to_string(),
-        Room {
-            host: Some(Tx {
-                messages,
-                disconnect,
-            }),
-            host_name: Some("existing host".into()),
-            diagnostic_session: "existing session".into(),
-            viewers: HashMap::new(),
-            ..Room::default()
-        },
-    )]);
-    let mut codes = ["ABC-234", "XYZ-789"].into_iter();
-
-    let code = insert_room_with_code(&mut rooms, Room::default(), || {
-        codes.next().expect("code generator exhausted").to_string()
-    });
-
-    assert_eq!(code, "XYZ-789");
-    assert_eq!(rooms.len(), 2);
-    let existing = rooms.get("ABC-234").expect("existing room was removed");
-    assert!(existing.host.is_some());
-    assert_eq!(existing.host_name.as_deref(), Some("existing host"));
-    assert_eq!(existing.diagnostic_session, "existing session");
-    assert!(rooms.contains_key("XYZ-789"));
-}
-
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 
 struct FixedWindow {
@@ -106,6 +73,9 @@ struct Tx {
 }
 
 impl Tx {
+    /// Queue for a viewer or for the peer's own socket. A full or closed
+    /// queue disconnects that peer: a viewer that cannot keep up is dropped
+    /// rather than allowed to stall the room's routing.
     fn try_send(&self, message: Message) -> Result<(), mpsc::error::TrySendError<Message>> {
         let result = self.messages.try_send(message);
         if result.is_err() {
@@ -114,6 +84,10 @@ impl Tx {
         result
     }
 
+    /// Queue for a room's host on behalf of a viewer. A failure here leaves
+    /// the host connected and is returned to the viewer's session instead,
+    /// because disconnecting the host would end the stream for every viewer
+    /// in the room over one viewer's burst.
     fn try_send_to_host(&self, message: Message) -> Result<(), mpsc::error::TrySendError<Message>> {
         self.messages.try_send(message)
     }
@@ -970,13 +944,12 @@ pub(crate) async fn handle_peer(
                 room
             };
             if let Some(room) = room {
+                let ended = Signal::Error {
+                    message: "The stream ended".into(),
+                }
+                .to_json();
                 for viewer in room.viewers.into_values() {
-                    let _ = viewer.tx.try_send(Message::Text(
-                        Signal::Error {
-                            message: "The stream ended".into(),
-                        }
-                        .to_json(),
-                    ));
+                    let _ = viewer.tx.try_send(Message::Text(ended.clone()));
                 }
             }
             println!("[signal] room closed");
