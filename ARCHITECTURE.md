@@ -39,6 +39,14 @@ ownership, media defaults, compatibility contracts, and validation paths.
   same signal server for local use.
 - Direct ICE media and public STUN are implemented. No TURN configuration exists, so TURN-required networks are unsupported.
 
+The production relay serves `wss://relay.brnbtt.com/ws`, and Discord returns to
+`https://relay.brnbtt.com/auth/callback`. The generated Azure hostname still
+routes to the same Container App for existing desktop builds. Both callbacks
+remain registered in Discord, while `DISCORD_REDIRECT_URI` selects the one the
+relay uses for new sign-ins. The `relay` CNAME at Squarespace points directly
+to the generated Azure hostname, and `asuid.relay` holds Azure's verification
+record for the custom domain and managed certificate.
+
 ## Crates
 
 | Crate | Artifact | Responsibility |
@@ -378,7 +386,7 @@ are named in the test that owns them.
 
 | Variable | Read by | Meaning |
 | --- | --- | --- |
-| `ORANGE_SERVER` | `crates/orange/src/main.rs`, `crates/orange-client/src/main.rs` | Relay URL used by the desktop client and the CLI default for `login`, `host` and `watch`. An explicit CLI `--server` wins |
+| `ORANGE_SERVER` | `crates/orange/src/main.rs`, `crates/orange-client/src/main.rs` | Override the relay URL. The desktop defaults to `wss://relay.brnbtt.com/ws`; standalone CLI commands default to loopback. An explicit CLI `--server` wins |
 | `GSTREAMER_1_0_ROOT_MSVC_X86_64` | `crates/orange-client/src/supervisor.rs` | Development GStreamer root. The bundled runtime wins when present; this is the next lookup before installed locations |
 | `ORANGE_UI_PID` | `crates/orange/src/peer/host.rs`, `crates/orange/src/main.rs` | Client PID, so whole-screen capture can exclude the client's own cues. Also identifies supervised watch sessions that emit hover markers. Set by the supervisor |
 | `ORANGE_MEDIA_DIAGNOSTICS` | `crates/orange-client/src/supervisor.rs`, `crates/orange/src/media_diagnostics/writer.rs` | Directory for the JSONL diagnostic log. The client supplies its default to media children; absent in a media child disables the log |

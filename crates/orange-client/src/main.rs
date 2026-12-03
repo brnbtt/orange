@@ -32,8 +32,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use supervisor::{LoginAttempt, Quality, Supervisor, WindowTarget, QUALITIES};
 
-const DEFAULT_SERVER: &str =
-    "wss://orange-relay.redmushroom-80c79f12.brazilsouth.azurecontainerapps.io/ws";
+const DEFAULT_SERVER: &str = "wss://relay.brnbtt.com/ws";
 const APP_USER_MODEL_ID: &str = "brnbtt.orange";
 
 fn set_taskbar_identity() -> windows::core::Result<()> {
