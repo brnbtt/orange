@@ -18,7 +18,8 @@ day; the workflow has no delivery ledger.
   **Viewer time** sums time per attached viewer: two simultaneous viewers for
   one hour contribute two viewer-hours. **Hosted with a viewer** counts each
   room only once while it has at least one viewer. The card also shows observed
-  room openings, viewer joins (including rejoins), and sampled concurrent peaks.
+  room openings, viewer joins (including rejoins), and the highest concurrency
+  observed on any one relay instance.
   Authenticated and anonymous rooms and viewer connections are included. These
   figures measure relay signalling; they do not establish that media reached
   a player or played successfully.
