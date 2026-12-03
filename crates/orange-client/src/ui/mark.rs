@@ -24,7 +24,7 @@
 //! frame, uploaded once, with a GPU-rendered glow breathing behind it. Same
 //! intent, two orders of magnitude cheaper.
 
-use super::theme::{motion, BG, MARK_BRAND, MARK_HERO, MARK_TITLEBAR, ORANGE};
+use super::theme::{motion, BG, MARK_BRAND, MARK_HERO, ORANGE, ORANGE_HOT};
 use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, SharedString};
 use std::time::Duration;
 
@@ -76,12 +76,12 @@ impl LogoState {
     }
 }
 
-/// Below this the mark is drawn bare. A halo around an eighteen-pixel logo in
-/// the titlebar is a smudge, and it would put a permanent repaint behind every
-/// screen in the app rather than just the one with a hero on it.
+/// Below this the full-size artwork is drawn bare. A halo around a small mark
+/// is a smudge, and it would put a permanent repaint behind every screen in the
+/// app rather than just the one with a hero on it. The titlebar uses a separate
+/// vector mark and never schedules this aura.
 const HERO: f32 = 64.0;
 
-// The titlebar mark must land below the threshold, or the whole app animates.
 const _: () = assert!(HERO > 44.0);
 
 // Every mark that carries a state has to be big enough to show one.
@@ -93,10 +93,9 @@ const _: () = assert!(HERO > 44.0);
 // test, because there is no version of this that should ever build.
 const _: () = assert!(MARK_BRAND >= HERO);
 const _: () = assert!(MARK_HERO >= HERO);
-const _: () = assert!(MARK_TITLEBAR < HERO);
 
-/// The mark itself: one frame, decoded once, uploaded to the sprite atlas
-/// once, and reused by every instance at every size.
+/// The larger logo artwork: one frame, decoded once, uploaded to the sprite
+/// atlas once, and reused by the hero and sign-in instances.
 fn mark() -> Option<std::sync::Arc<gpui::RenderImage>> {
     static MARK: std::sync::OnceLock<Option<std::sync::Arc<gpui::RenderImage>>> =
         std::sync::OnceLock::new();
@@ -223,6 +222,43 @@ pub(crate) fn logo(px_size: f32, state: LogoState, epoch: u64, moving: bool) -> 
         .child(image)
 }
 
+const TITLEBAR_RING_DIAMETER: f32 = 0.80;
+const TITLEBAR_RING_STROKE: f32 = 0.10;
+const TITLEBAR_HIGHLIGHT_DIAMETER: f32 = 0.48;
+const TITLEBAR_HIGHLIGHT_STROKE: f32 = 0.05;
+
+/// A purpose-drawn ring for the titlebar, where the full-resolution glow
+/// artwork is too detailed to survive reduction to a few pixels. The two
+/// simple strokes stay distinct at Windows display scales without an aura.
+pub(crate) fn titlebar_mark(size: f32) -> impl IntoElement {
+    let outer = size * TITLEBAR_RING_DIAMETER;
+    let tube = (size * TITLEBAR_RING_STROKE).max(1.5);
+    let highlight = size * TITLEBAR_HIGHLIGHT_DIAMETER;
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(size))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(outer))
+                .rounded_full()
+                .border(px(tube))
+                .border_color(rgb(ORANGE))
+                .child(
+                    div()
+                        .size(px(highlight))
+                        .rounded_full()
+                        .border(px((size * TITLEBAR_HIGHLIGHT_STROKE).max(1.0)))
+                        .border_color(rgb(ORANGE_HOT)),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +307,18 @@ mod tests {
             1,
             "the mark became an animated sheet again; see this module's header \
              for what that costs"
+        );
+    }
+
+    #[test]
+    fn titlebar_highlight_fits_inside_the_vector_ring() {
+        // A downsampled glow blurred into the outer stroke, so the small mark
+        // needs a visible gap rather than a second ring that merges into it.
+        let outer_inner = TITLEBAR_RING_DIAMETER - 2.0 * TITLEBAR_RING_STROKE;
+        let highlight_outer = TITLEBAR_HIGHLIGHT_DIAMETER + 2.0 * TITLEBAR_HIGHLIGHT_STROKE;
+        assert!(
+            highlight_outer < outer_inner,
+            "the titlebar highlight must have clear space inside the ring"
         );
     }
 }

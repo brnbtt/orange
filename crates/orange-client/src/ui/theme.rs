@@ -56,9 +56,6 @@ pub(crate) const DIVIDER: u32 = 0x222226;
 /// trade is worth making: nothing wraps it, ellipsises it or selects it.
 pub(crate) const WORDMARK: &str = "O R A N G E";
 
-/// The titlebar ring already supplies the O, so the adjacent label completes it.
-pub(crate) const TITLEBAR_WORDMARK_REMAINDER: &str = "R A N G E";
-
 /// The window, at the one size it is ever drawn.
 ///
 /// It used to be four sizes - 400x540, 400x660, 480x640 and 576x660 - with a
@@ -132,7 +129,8 @@ const _: () = assert!(
     "the stream preview is wider than the content column"
 );
 
-/// The three sizes the mark is drawn at.
+/// The three sizes the mark is drawn at. The titlebar uses a purpose-drawn
+/// vector at its small size; the larger marks use the shared PNG artwork.
 ///
 /// Named rather than written at the call sites, because two of them carry a
 /// state and one does not, and the difference is a threshold inside `mark`
@@ -140,7 +138,7 @@ const _: () = assert!(
 /// 64px threshold for exactly one build: it rendered, it looked fine, and the
 /// "waiting for Discord" animation silently did nothing. `ui::mark` has a test
 /// that holds these to the threshold.
-pub(crate) const MARK_TITLEBAR: f32 = 18.0;
+pub(crate) const MARK_TITLEBAR: f32 = 22.0;
 pub(crate) const MARK_BRAND: f32 = 76.0;
 pub(crate) const MARK_HERO: f32 = 104.0;
 

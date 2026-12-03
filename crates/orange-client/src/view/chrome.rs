@@ -36,9 +36,11 @@ impl Orange {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(logo(MARK_TITLEBAR, LogoState::Idle, 0, false))
+                            // The full-screen PNG carries glow detail that collapses
+                            // into a fuzzy edge at titlebar size. Use a crisp vector ring here.
+                            .child(titlebar_mark(MARK_TITLEBAR))
                             .child(
-                                label(TITLEBAR_WORDMARK_REMAINDER, TEXT)
+                                label(WORDMARK, TEXT)
                                     .font_family("Bahnschrift")
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD),
