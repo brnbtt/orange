@@ -112,6 +112,12 @@ impl Tx {
     }
 }
 
+struct Viewer {
+    tx: Tx,
+    /// Authenticated Discord id at the time this socket joined the room.
+    id: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct Room {
     host: Option<Tx>,
@@ -132,12 +138,12 @@ pub(crate) struct Room {
     /// join -- it only decides who is handed the code without being told it.
     visible_to: Vec<String>,
     diagnostic_session: String,
-    viewers: HashMap<String, Tx>,
+    viewers: HashMap<String, Viewer>,
 }
 
 pub(crate) type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
-/// What one friend's stream looks like to someone allowed to see it.
+/// What one friend's stream activity looks like to someone allowed to see it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub(crate) enum Presence {
@@ -152,14 +158,15 @@ pub(crate) enum Presence {
     /// because a viewer shown a join button that immediately fails with
     /// "stream is full" was misled by the button.
     Full,
+    /// Attached to another stream. The stream and its host are private.
+    Watching,
 }
 
 /// One friend's answer: their state, plus whatever the relay currently knows
 /// about their Discord profile.
 ///
-/// The profile is only populated while they are live, because that is the only
-/// time the relay holds their identity. A caller keeps the last value it saw
-/// for everyone else, which is why the client caches it locally.
+/// The live room can refresh the host's profile. Watching presence only
+/// indicates activity; callers already have the viewer's friend profile.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Found {
     pub(crate) presence: Presence,
@@ -177,22 +184,31 @@ pub(crate) async fn presence_for(
     viewer: &str,
     ids: &[String],
 ) -> Vec<(String, Found)> {
-    find_presence(rooms, Some(viewer), ids).await
+    find_presence(rooms, Some(viewer), ids, false).await
 }
 
 /// IDs have already been authorized against accepted canonical friendships.
-pub(crate) async fn presence_for_friends(rooms: &Rooms, ids: &[String]) -> Vec<(String, Found)> {
-    find_presence(rooms, None, ids).await
+pub(crate) async fn presence_for_friends(
+    rooms: &Rooms,
+    ids: &[String],
+    report_watching: bool,
+) -> Vec<(String, Found)> {
+    find_presence(rooms, None, ids, report_watching).await
 }
 
 async fn find_presence(
     rooms: &Rooms,
     legacy_viewer: Option<&str>,
     ids: &[String],
+    report_watching: bool,
 ) -> Vec<(String, Found)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let rooms = rooms.lock().await;
     let mut best: HashMap<&str, Found> = HashMap::new();
+    let mut watching = HashSet::new();
 
     let mut ordered: Vec<_> = rooms.iter().collect();
     ordered.sort_by_key(|(code, _)| *code);
@@ -200,6 +216,15 @@ async fn find_presence(
     for (code, room) in ordered {
         if room.host.is_none() {
             continue;
+        }
+        if report_watching {
+            watching.extend(room.viewers.values().filter_map(|viewer| {
+                let id = viewer.id.as_deref()?;
+                (wanted.contains(id)
+                    && Some(id) != room.host_id.as_deref()
+                    && !*viewer.tx.disconnect.borrow())
+                .then_some(id)
+            }));
         }
         let Some(host_id) = room.host_id.as_deref() else {
             continue;
@@ -235,7 +260,11 @@ async fn find_presence(
     ids.iter()
         .map(|id| {
             let found = best.get(id.as_str()).cloned().unwrap_or(Found {
-                presence: Presence::Offline,
+                presence: if watching.contains(id.as_str()) {
+                    Presence::Watching
+                } else {
+                    Presence::Offline
+                },
                 name: None,
                 avatar_url: None,
             });
@@ -283,7 +312,9 @@ mod presence_tests {
             host: Some(tx()),
             host_id: Some(host_id.to_string()),
             visible_to: visible_to.iter().map(|id| id.to_string()).collect(),
-            viewers: (0..viewers).map(|n| (format!("viewer{n}"), tx())).collect(),
+            viewers: (0..viewers)
+                .map(|n| (format!("viewer{n}"), Viewer { tx: tx(), id: None }))
+                .collect(),
             ..Room::default()
         }
     }
@@ -432,6 +463,49 @@ mod presence_tests {
         );
     }
 
+    #[tokio::test]
+    async fn watching_never_replaces_live_or_full_presence() {
+        // A friend can watch from a second socket while hosting. Keep their
+        // own stream discoverable even when it has no free viewer slots.
+        let mut watched = room("anonymous", &[], 0);
+        watched.host_id = None;
+        watched.viewers.insert(
+            "viewer".into(),
+            Viewer {
+                tx: tx(),
+                id: Some("friend".into()),
+            },
+        );
+        let rooms = rooms(vec![
+            ("AAA-111", watched),
+            ("BBB-222", room("friend", &[], ROOM_VIEWER_CAPACITY)),
+        ]);
+        let ids = ["friend".to_string()];
+
+        assert_eq!(
+            presence_for_friends(&rooms, &ids, true).await[0].1.presence,
+            Presence::Full
+        );
+        rooms
+            .lock()
+            .await
+            .get_mut("BBB-222")
+            .unwrap()
+            .viewers
+            .clear();
+        assert_eq!(
+            presence_for_friends(&rooms, &ids, true).await[0].1.presence,
+            Presence::Live {
+                code: "BBB-222".into()
+            }
+        );
+        rooms.lock().await.remove("BBB-222");
+        assert_eq!(
+            presence_for_friends(&rooms, &ids, true).await[0].1.presence,
+            Presence::Watching
+        );
+    }
+
     /// The client renders one row per friend and pairs the answers up by
     /// position. Dropping offline friends from the reply would silently shift
     /// every row after them onto the wrong person.
@@ -466,9 +540,11 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
         disconnect,
     };
 
+    let writer_disconnect = tx.disconnect.clone();
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if sink.send(msg).await.is_err() {
+                writer_disconnect.send_replace(true);
                 break;
             }
         }
@@ -579,19 +655,18 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
                                     break peer;
                                 }
                             };
-                            room.viewers.insert(peer.clone(), tx.clone());
                             let host_name = room.host_name.clone();
                             let host_id = room.host_id.clone();
                             let host_avatar = room.host_avatar.clone();
                             let diagnostic_session = room.diagnostic_session.clone();
-                            joined = Some((code.clone(), Role::Viewer(peer.clone())));
+                            let id = identity.as_ref().map(|i| i.id.clone());
 
                             if let Some(host) = &room.host {
                                 host.try_send_to_host(Message::Text(
                                     Signal::ViewerJoined {
-                                        peer,
+                                        peer: peer.clone(),
                                         name: identity.as_ref().map(|i| i.name.clone()),
-                                        id: identity.as_ref().map(|i| i.id.clone()),
+                                        id: id.clone(),
                                         avatar_url: identity
                                             .as_ref()
                                             .and_then(|i| i.avatar_url.clone()),
@@ -599,7 +674,12 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
                                     .to_json(),
                                 ))?;
                             }
-                            let _ = tx.try_send(Message::Text(
+                            // Keep the room lock through insertion so the host
+                            // cannot route its first reply before we attach.
+                            room.viewers
+                                .insert(peer.clone(), Viewer { tx: tx.clone(), id });
+                            joined = Some((code, Role::Viewer(peer)));
+                            tx.try_send(Message::Text(
                                 Signal::StreamInfo {
                                     host_name,
                                     host_id,
@@ -607,7 +687,7 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
                                     diagnostic_session: Some(diagnostic_session),
                                 }
                                 .to_json(),
-                            ));
+                            ))?;
                         }
                         Some(room) if room.host.is_some() => {
                             tx.try_send(Message::Text(
@@ -641,7 +721,7 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
                             if let Some(target) =
                                 other.peer_id().and_then(|id| room.viewers.get(id))
                             {
-                                let _ = target.try_send(Message::Text(other.to_json()));
+                                let _ = target.tx.try_send(Message::Text(other.to_json()));
                             }
                         }
                         Role::Viewer(peer) => {
@@ -664,7 +744,7 @@ pub(crate) async fn handle_peer(socket: WebSocket, rooms: Rooms, auth: auth::Aut
             let room = rooms.lock().await.remove(&code);
             if let Some(room) = room {
                 for viewer in room.viewers.into_values() {
-                    let _ = viewer.try_send(Message::Text(
+                    let _ = viewer.tx.try_send(Message::Text(
                         Signal::Error {
                             message: "The stream ended".into(),
                         }

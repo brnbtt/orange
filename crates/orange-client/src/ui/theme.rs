@@ -8,14 +8,7 @@
 use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, FontWeight, SharedString};
 use std::time::Duration;
 
-// The palette from the identity boards: five neutrals from ink to sand, one
-// accent, and two semantics.
-//
-// The boards also name an info blue, a warning amber and a violet accent.
-// None of them are here, because nothing in this app is coloured by them. A
-// constant nobody uses is a promise the interface never keeps, and the next
-// person to need a colour reaches for one of these five instead of inventing
-// a sixth.
+// Neutrals and orange from the identity boards, plus colors for app states.
 pub(crate) const BG: u32 = 0x0d0d10;
 pub(crate) const SURFACE: u32 = 0x1a1a1d;
 pub(crate) const SURFACE_HOVER: u32 = 0x232327;
@@ -37,14 +30,13 @@ pub(crate) const ORANGE_WASH: u32 = 0x241608;
 /// behind a preview - both want the same thing, which is to be the floor.
 pub(crate) const INK: u32 = 0x070708;
 pub(crate) const SUCCESS: u32 = 0x22c55e;
+pub(crate) const WATCHING: u32 = 0xfacc15;
 pub(crate) const DANGER: u32 = 0xef4444;
 pub(crate) const DANGER_WASH: u32 = 0x2a1210;
 pub(crate) const DANGER_EDGE: u32 = 0x4a1e1c;
 /// Only the close button turns red under the cursor, so it is the one control
 /// that says what it does before it is clicked.
 pub(crate) const DANGER_HOVER: u32 = 0x9a2e2e;
-/// Neutral hairlines under the warm ambient light; faded further by decor.
-pub(crate) const GRID: u32 = 0x242127;
 /// The viewfinder brackets and registration marks framing a screen.
 pub(crate) const FRAME: u32 = 0x40180c;
 
@@ -161,8 +153,6 @@ pub(crate) mod motion {
     pub const STAGGER: Duration = Duration::from_millis(60);
     /// One breath of the live indicator.
     pub const BREATH: Duration = Duration::from_millis(1_600);
-    /// A shallow lighting cycle, slow enough to stay behind the content.
-    pub const AMBIENT: Duration = Duration::from_secs(24);
 }
 
 /// Fade an element in on the shared entrance curve.

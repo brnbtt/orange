@@ -94,7 +94,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/ui/theme.rs` | Design tokens: colour, type, metrics, motion. No elements |
 | `crates/orange-client/src/ui/controls.rs` | Reusable GPUI controls: buttons, pills, cards, rows, titlebar |
 | `crates/orange-client/src/ui/mark.rs` | The logo, its states, and the glow behind it |
-| `crates/orange-client/src/ui/decor.rs` | Ambient layer: faint stationary grid, slow warm lighting, viewfinder brackets, registration marks |
+| `crates/orange-client/src/ui/decor.rs`, `ui/decor/field.rs` | Ambient layer: pointer-reactive orange ASCII field, controller motifs, viewfinder brackets, registration marks |
 | `crates/orange-client/src/sound.rs` | Synthesised cues for things that happen while the user is looking elsewhere |
 | `crates/orange-client/src/background.rs` | Owned discovery, thumbnail and avatar jobs; nonblocking cancellation, coalesced replacement, joined cleanup, bounded avatar download/decode and failed-avatar retry backoff |
 | `crates/orange-client/src/background_tests.rs` | Background-job ownership, cancellation, retry and HTTP reuse regression tests |
@@ -200,7 +200,7 @@ host client            relay                       viewer client
     |                     |                              |
     |                     |--- per id, authorized by     |
     |                         the mutual friendship:     |
-    |                         offline | live{code} | full |
+    |              offline | live{code} | full | watching |
     |                                                    |
     |<========== ordinary code join with that code ======|
 ```
@@ -230,11 +230,17 @@ host client            relay                       viewer client
   Already-admitted waits queue up to five seconds for a social I/O permit on
   refresh, so a burst of simultaneous wakeups does not immediately reject
   everyone beyond the 32 active readers.
-- A short cue marks an observed offline-to-streaming transition, including a
-  stream already full when observed. Initial snapshots and room-capacity
-  changes are silent. Per-friend stream-alert mutes are stored by signed-in
-  account on this device. Home's friend-management panel can be collapsed;
-  its saved state leaves friend rows and request navigation available.
+- A short cue marks an observed transition from offline or watching to
+  streaming, including a stream already full when observed. Initial snapshots,
+  room-capacity changes, and transitions into watching are silent. Per-friend
+  stream-alert mutes are stored by signed-in account on this device. Home's
+  friend-management panel can be collapsed; its saved state leaves friend rows
+  and request navigation available.
+- `watching=true` opts into the `watching` presence state. It is derived from
+  an authenticated viewer's attachment to another stream and is shown only
+  to accepted friends who have no visible live or full room for that account.
+  The reply identifies neither the watched room nor its host. Watching ends
+  once no qualifying attachment remains, whether viewers leave or rooms close.
 - `visible_to` is not an access boundary on the room. Anyone holding the code
   can still join. It decides only who is *handed* the code without being told
   it, so the security model is unchanged and the discovery model is new.
@@ -393,7 +399,7 @@ are named in the test that owns them.
 | Signal JSON tags, fields, defaults, and peer stamping | `crates/orange-signal/src/protocol.rs` |
 | Client window discovery JSON from `orange list --json` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --visible-to`; `watch --code --server --cascade --profile` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
-| `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; optional `wait`/`since` opt into bounded waiting and a response `revision` | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |
+| `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; `wait`/`since` opt into bounded waiting and a response `revision`, `watching=true` opts into the `watching` state | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Watch stdout markers `[watch-status] ended`, `[watch-host] <json>` and exact `[watch] ice: Failed/Connected/Completed` lines; normal exit 1 qualifies initial ICE failure for one client retry | producer: `crates/orange/src/peer.rs`, `peer/watch.rs`; consumer: `crates/orange-client/src/supervisor.rs` and `main.rs` |
@@ -425,7 +431,7 @@ are named in the test that owns them.
 | Friends list, presence polling, add/remove | `crates/orange-client/src/presence.rs`, `crates/orange-client/src/view/home.rs`, `crates/orange-client/src/main.rs` |
 | Who may discover a stream | `visible_to` on `Signal::Host`, set in `crates/orange-client/src/main.rs`, filtered in `crates/orange-signal/src/relay.rs` |
 | Client colors/components | `crates/orange-client/src/ui/theme.rs`, `crates/orange-client/src/ui/controls.rs` |
-| Logo, glow, ambient grid | `crates/orange-client/src/ui/mark.rs`, `crates/orange-client/src/ui/decor.rs` |
+| Logo, glow, ambient ASCII field | `crates/orange-client/src/ui/mark.rs`, `crates/orange-client/src/ui/decor.rs` |
 | Client sound cues | `crates/orange-client/src/sound.rs` |
 | Client quality tiers and child log parsing | `crates/orange-client/src/supervisor.rs` |
 | Frame-rate options and the 120 fps cap | `crates/orange-client/src/supervisor.rs` (`FRAME_RATES`), `crates/orange/src/pipeline.rs` (`MAX_FPS`) |

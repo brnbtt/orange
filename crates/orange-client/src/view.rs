@@ -131,11 +131,9 @@ impl Render for Orange {
                     .pt_4()
                     .pb_4()
                     .gap_4()
-                    // Behind everything, and first, so it never takes a hit
-                    // test. One instance for the whole app rather than one per
-                    // screen: it is the room, and the room does not restart
-                    // its lighting cycle because you opened settings.
-                    .child(grid(animate))
+                    // Keep the decorative field behind the content and retain
+                    // its position in the animation across screen changes.
+                    .child(ambient_field(animate))
                     .child(
                         div()
                             .relative()

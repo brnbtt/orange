@@ -322,13 +322,16 @@ struct PresenceParams {
     wait: Option<u64>,
     #[serde(default)]
     since: Option<String>,
+    /// Old clients cannot decode the extra `watching` state.
+    #[serde(default)]
+    watching: bool,
 }
 
 #[derive(Serialize)]
 struct PresenceEntry {
     id: String,
-    /// Omitted for an offline friend: the relay only holds a profile while
-    /// its owner is connected. The caller keeps the last one it saw.
+    /// The live room can refresh the host's profile. Otherwise the caller
+    /// keeps the friend profile it already has.
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -360,7 +363,7 @@ struct PresenceSnapshot {
     authz: PresenceAuthz,
 }
 
-/// Who among the caller's friends is streaming right now.
+/// Who among the caller's friends is streaming or watching right now.
 ///
 /// Unlike `/ws`, this refuses an unauthenticated caller. Presence is answered
 /// in terms of "who are you", so there is no anonymous form of the question,
@@ -405,7 +408,7 @@ async fn presence(
     if let Err(error) = app.social.admit_read(&identity.id).await {
         return social_error(error);
     }
-    let mut snapshot = match snapshot_for_presence(&app, &identity, &ids).await {
+    let mut snapshot = match snapshot_for_presence(&app, &identity, &ids, params.watching).await {
         Ok(snapshot) => snapshot,
         Err(error) => return social_error(error),
     };
@@ -449,7 +452,9 @@ async fn presence(
         }
         tokio::time::sleep(sleep_for).await;
 
-        let candidate = candidate_revision(&app, &viewer_id, &ids, &snapshot.authz).await;
+        let friends =
+            presence_entries(&app, &viewer_id, &ids, &snapshot.authz, params.watching).await;
+        let candidate = revision_for_presence(&friends);
         if candidate != since {
             let _permit = match app.social.admit_presence_refresh().await {
                 Ok(permit) => permit,
@@ -460,7 +465,9 @@ async fn presence(
                 Err(response) => return *response,
             };
             viewer_id = refreshed_identity.id.clone();
-            snapshot = match snapshot_for_presence(&app, &refreshed_identity, &ids).await {
+            snapshot = match snapshot_for_presence(&app, &refreshed_identity, &ids, params.watching)
+                .await
+            {
                 Ok(snapshot) => snapshot,
                 Err(error) => return social_error(error),
             };
@@ -482,7 +489,7 @@ async fn presence(
         Ok(identity) => identity,
         Err(response) => return *response,
     };
-    snapshot = match snapshot_for_presence(&app, &refreshed_identity, &ids).await {
+    snapshot = match snapshot_for_presence(&app, &refreshed_identity, &ids, params.watching).await {
         Ok(snapshot) => snapshot,
         Err(error) => return social_error(error),
     };
@@ -507,6 +514,7 @@ async fn snapshot_for_presence(
     app: &AppState,
     identity: &crate::auth::Identity,
     ids: &[String],
+    report_watching: bool,
 ) -> std::result::Result<PresenceSnapshot, crate::social::Error> {
     let relationships = app.social.relationships(&identity.id).await?;
     let states: HashMap<_, _> = relationships
@@ -531,33 +539,31 @@ async fn snapshot_for_presence(
         .cloned()
         .collect();
 
-    let mut found: HashMap<_, _> = presence_for(&app.rooms, &identity.id, &legacy)
-        .await
-        .into_iter()
-        .collect();
-    found.extend(crate::relay::presence_for_friends(&app.rooms, &accepted).await);
-    let friends = materialize_presence_entries(ids, &mut found);
+    let authz = PresenceAuthz { accepted, legacy };
+    let friends = presence_entries(app, &identity.id, ids, &authz, report_watching).await;
     let revision = revision_for_presence(&friends);
     Ok(PresenceSnapshot {
         friends,
         revision,
-        authz: PresenceAuthz { accepted, legacy },
+        authz,
     })
 }
 
-async fn candidate_revision(
+async fn presence_entries(
     app: &AppState,
     viewer_id: &str,
     ids: &[String],
     authz: &PresenceAuthz,
-) -> String {
+    report_watching: bool,
+) -> Vec<PresenceEntry> {
     let mut found: HashMap<_, _> = presence_for(&app.rooms, viewer_id, &authz.legacy)
         .await
         .into_iter()
         .collect();
-    found.extend(crate::relay::presence_for_friends(&app.rooms, &authz.accepted).await);
-    let friends = materialize_presence_entries(ids, &mut found);
-    revision_for_presence(&friends)
+    found.extend(
+        crate::relay::presence_for_friends(&app.rooms, &authz.accepted, report_watching).await,
+    );
+    materialize_presence_entries(ids, &mut found)
 }
 
 fn materialize_presence_entries(

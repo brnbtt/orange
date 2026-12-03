@@ -1,82 +1,29 @@
 //! The ambient layer: the things behind the content rather than in it.
 //!
-//! Everything here is decoration and none of it is interactive, so it all
-//! renders underneath and never takes a hit test. The grid stays still; only
-//! the soft lighting changes, so the backdrop never competes with the list.
+//! The game field responds to the pointer without taking any hit tests from
+//! the content. Brackets and register marks frame the boards above it.
+
+mod field;
 
 use super::theme::*;
-use gpui::{div, prelude::*, px, rgb, Animation, AnimationExt, SharedString};
-
-const CELL: f32 = 64.0;
+use gpui::{div, prelude::*, px, rgb};
 
 /// A hairline. Width or height of one, depending which way it runs.
 const HAIR: f32 = 1.0;
 
-/// A wide, stationary grid fading into ink, with slow light from the corner.
-/// Only opacity animates: no moving hairlines or blurred shadows on each frame.
-/// `moving` remains false on inactive windows to avoid full-window repaints.
-pub(crate) fn grid(moving: bool) -> impl IntoElement {
-    let mut field = div().absolute().inset_0();
-
-    let mut x = CELL / 2.0;
-    while x < WINDOW_WIDTH {
-        field = field.child(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(0.0))
-                .w(px(HAIR))
-                .h_full()
-                .bg(rgb(GRID)),
-        );
-        x += CELL;
-    }
-    let mut y = CELL / 2.0;
-    while y < WINDOW_HEIGHT {
-        field = field.child(
-            div()
-                .absolute()
-                .top(px(y))
-                .left(px(0.0))
-                .w_full()
-                .h(px(HAIR))
-                .bg(rgb(GRID)),
-        );
-        y += CELL;
-    }
-
-    let ink: gpui::Hsla = rgb(BG).into();
+pub(crate) fn ambient_field(moving: bool) -> impl IntoElement {
     let warm: gpui::Hsla = rgb(ORANGE).into();
-    let light = div().absolute().inset_0().bg(gpui::linear_gradient(
-        135.0,
-        gpui::linear_color_stop(warm.opacity(0.065), 0.0),
-        gpui::linear_color_stop(warm.opacity(0.0), 0.8),
-    ));
     div()
         .absolute()
         .inset_0()
+        .flex()
         .overflow_hidden()
-        .child(field.opacity(0.45))
-        // The old full-contrast grid continued through every gap and the
-        // account footer. Fade it away so content owns the centre of the app.
-        .child(div().absolute().inset_0().bg(gpui::linear_gradient(
-            180.0,
-            gpui::linear_color_stop(ink.opacity(0.0), 0.0),
-            gpui::linear_color_stop(ink, 0.85),
-        )))
-        .child(if moving {
-            light
-                .with_animation(
-                    SharedString::from("ambient-light"),
-                    Animation::new(motion::AMBIENT)
-                        .repeat()
-                        .with_easing(gpui::pulsating_between(0.45, 0.85)),
-                    |element, delta| element.opacity(delta),
-                )
-                .into_any_element()
-        } else {
-            light.opacity(0.65).into_any_element()
-        })
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(warm.opacity(0.045), 0.0),
+            gpui::linear_color_stop(warm.opacity(0.0), 0.85),
+        ))
+        .child(field::GameField { moving })
 }
 
 /// One corner bracket, as two bars meeting at a right angle.

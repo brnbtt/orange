@@ -174,7 +174,7 @@ fn friend_started_streaming(
     matches!(
         (previous, current),
         (
-            Some(presence::Presence::Offline),
+            Some(presence::Presence::Offline | presence::Presence::Watching),
             presence::Presence::Live { .. } | presence::Presence::Full
         )
     )
@@ -2395,7 +2395,7 @@ mod tests {
     }
 
     #[test]
-    fn friend_live_alert_only_fires_on_offline_to_live_or_full_transitions() {
+    fn friend_live_alert_marks_stream_starts_but_not_initial_state_or_capacity_changes() {
         let previous =
             std::collections::HashMap::from([("42".to_string(), presence::Presence::Offline)]);
         let accepted = std::collections::HashSet::from(["42".to_string()]);
@@ -2447,6 +2447,31 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn watching_is_silent_and_does_not_hide_a_stream_start() {
+        // Watching changes the friend row, but the sound is reserved for
+        // a friend starting a stream, including when they had been watching.
+        use presence::Presence;
+        assert!(!friend_started_streaming(
+            Some(&Presence::Offline),
+            &Presence::Watching
+        ));
+        assert!(!friend_started_streaming(
+            Some(&Presence::Full),
+            &Presence::Watching
+        ));
+        assert!(friend_started_streaming(
+            Some(&Presence::Watching),
+            &Presence::Full
+        ));
+        assert!(friend_started_streaming(
+            Some(&Presence::Watching),
+            &Presence::Live {
+                code: "ABC-234".into()
+            }
+        ));
     }
 
     #[test]

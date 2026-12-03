@@ -401,7 +401,15 @@ async fn viewer_can_retry_after_a_full_room_on_the_same_socket() {
                 host: Some(dummy.clone()),
                 diagnostic_session: "full-session".into(),
                 viewers: (0..16)
-                    .map(|peer| (peer.to_string(), dummy.clone()))
+                    .map(|peer| {
+                        (
+                            peer.to_string(),
+                            Viewer {
+                                tx: dummy.clone(),
+                                id: None,
+                            },
+                        )
+                    })
                     .collect(),
                 ..Room::default()
             },
@@ -415,9 +423,19 @@ async fn viewer_can_retry_after_a_full_room_on_the_same_socket() {
             },
         ),
     ]);
+    let auth = auth::Auth::new(None);
+    auth.insert_session_for_test(
+        "viewer-token",
+        Identity {
+            id: "1".into(),
+            name: "Viewer".into(),
+            avatar_url: None,
+        },
+    )
+    .await;
     let app = server::router(server::AppState {
         rooms: rooms.clone(),
-        auth: auth::Auth::new(None),
+        auth,
         social: crate::social::Social::new(None),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -425,6 +443,19 @@ async fn viewer_can_retry_after_a_full_room_on_the_same_socket() {
     let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let url = format!("ws://{address}/ws");
     let (mut viewer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    viewer
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            Signal::Authenticate {
+                session: "viewer-token".into(),
+            }
+            .to_json(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        receive_signal(&mut viewer).await,
+        Signal::Authenticated { .. }
+    ));
 
     viewer
         .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -439,6 +470,15 @@ async fn viewer_can_retry_after_a_full_room_on_the_same_socket() {
         panic!("full room did not return an error");
     };
     assert_eq!(message, "stream is full");
+
+    // Authenticating and attempting to join a full stream must not put a
+    // Watching badge on the friend's row before a successful retry.
+    assert_eq!(
+        presence_for_friends(&rooms, &["1".into()], true).await[0]
+            .1
+            .presence,
+        Presence::Offline
+    );
 
     viewer
         .send(tokio_tungstenite::tungstenite::Message::Text(
@@ -932,6 +972,132 @@ async fn abrupt_host_disconnect_notifies_existing_viewers() {
     assert_eq!(message, "The stream ended");
     assert!(rooms.lock().await.is_empty());
 
+    relay.abort();
+}
+
+async fn receive_client_signal(client: &mut crate::SignalClient) -> Signal {
+    tokio::time::timeout(Duration::from_secs(2), client.incoming.recv())
+        .await
+        .expect("timed out waiting for relay")
+        .expect("relay closed unexpectedly")
+}
+
+async fn join_private_stream(
+    url: &str,
+    host: &mut crate::SignalClient,
+    code: &str,
+) -> crate::SignalClient {
+    let mut viewer = crate::connect(url).await.unwrap();
+    // Queue authentication before joining, as the watch process does.
+    viewer
+        .outgoing
+        .send(Signal::Authenticate {
+            session: "1".into(),
+        })
+        .unwrap();
+    viewer
+        .outgoing
+        .send(Signal::Join { code: code.into() })
+        .unwrap();
+    assert!(matches!(
+        receive_client_signal(&mut viewer).await,
+        Signal::Authenticated { .. }
+    ));
+    assert!(matches!(
+        receive_client_signal(&mut viewer).await,
+        Signal::StreamInfo { .. }
+    ));
+    assert!(
+        matches!(receive_client_signal(host).await, Signal::ViewerJoined { id: Some(id), .. } if id == "1")
+    );
+    viewer
+}
+
+#[tokio::test]
+async fn watching_presence_is_private_and_tracks_all_active_viewer_connections() {
+    // A code join can be to a private stream. Presence must show only the
+    // activity, and only to a mutual friend whose client understands it.
+    let (relay, http, base, _unused_host) = accepted_friendship_server().await;
+    let ws = base.replacen("http://", "ws://", 1) + "/ws";
+    let presence_url = format!("{base}/presence?ids=1&watching=true");
+    let legacy_url = format!("{base}/presence?ids=1&wait=1");
+    let offline = presence_json(&http, format!("{presence_url}&wait=1"), "2").await;
+    let offline_revision = offline["revision"].as_str().unwrap();
+    let offline_entries = serde_json::json!([{"id":"1", "state":"offline"}]);
+    let watching_entries = serde_json::json!([{"id":"1", "state":"watching"}]);
+    assert_eq!(offline["friends"], offline_entries);
+
+    let mut host = crate::connect(&ws).await.unwrap();
+    host.outgoing
+        .send(Signal::Authenticate {
+            session: "3".into(),
+        })
+        .unwrap();
+    host.outgoing
+        .send(Signal::Host { visible_to: vec![] })
+        .unwrap();
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::Authenticated { .. }
+    ));
+    let Signal::Hosting { code, .. } = receive_client_signal(&mut host).await else {
+        panic!("private host did not receive a room code");
+    };
+
+    let begin_http = http.clone();
+    let begin_url = format!("{presence_url}&wait=20&since={offline_revision}");
+    let begin_wait = tokio::spawn(async move { presence_json(&begin_http, begin_url, "2").await });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let viewer = join_private_stream(&ws, &mut host, &code).await;
+    let watching = tokio::time::timeout(Duration::from_secs(2), begin_wait)
+        .await
+        .expect("waited presence did not wake when friend started watching")
+        .unwrap();
+    assert_eq!(watching["friends"], watching_entries);
+    let watching_revision = watching["revision"].as_str().unwrap();
+    assert_ne!(watching_revision, offline_revision);
+    assert_eq!(presence_json(&http, legacy_url, "2").await, offline);
+    assert_eq!(
+        presence_json(&http, presence_url.clone(), "3").await["friends"],
+        offline_entries
+    );
+
+    viewer.close().await;
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerLeft { .. }
+    ));
+    assert_eq!(
+        presence_json(&http, presence_url.clone(), "2").await["friends"],
+        offline_entries
+    );
+
+    let first = join_private_stream(&ws, &mut host, &code).await;
+    let mut second = join_private_stream(&ws, &mut host, &code).await;
+    drop(first);
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerLeft { .. }
+    ));
+    let still_watching = presence_json(&http, format!("{presence_url}&wait=1"), "2").await;
+    assert_eq!(still_watching, watching);
+
+    let end_http = http.clone();
+    let end_url = format!("{presence_url}&wait=20&since={watching_revision}");
+    let end_wait = tokio::spawn(async move { presence_json(&end_http, end_url, "2").await });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    host.close().await;
+    assert!(
+        matches!(receive_client_signal(&mut second).await, Signal::Error { message } if message == "The stream ended")
+    );
+    // The host ending the room clears the status even with the viewer still connected.
+    let ended = tokio::time::timeout(Duration::from_secs(2), end_wait)
+        .await
+        .expect("waited presence did not wake when the watched stream ended")
+        .unwrap();
+    assert_eq!(ended, offline);
+
+    second.close().await;
     relay.abort();
 }
 

@@ -100,6 +100,7 @@ impl Orange {
         let (status, status_color) = match (&state, polled) {
             (Some(Presence::Live { .. }), _) => (copy.home.streaming_now, SUCCESS),
             (Some(Presence::Full), _) => (copy.home.stream_full, MUTED),
+            (Some(Presence::Watching), _) => (copy.home.watching, WATCHING),
             (Some(Presence::Offline), _) | (None, true) => (copy.home.not_streaming, MUTED),
             (None, false) => (copy.home.checking, FAINT),
         };

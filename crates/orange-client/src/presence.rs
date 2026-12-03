@@ -1,4 +1,4 @@
-//! Asking the relay which friends are streaming right now.
+//! Asking the relay which friends are streaming or watching right now.
 //!
 //! A bounded HTTP long-poll returns when the visible snapshot changes without
 //! consuming one of the relay's streaming WebSocket permits. Older relays omit
@@ -26,6 +26,7 @@ pub(crate) enum Presence {
     Offline,
     Live { code: String },
     Full,
+    Watching,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -216,7 +217,7 @@ fn fetch(
         let mut request = client
             .get(url)
             .query(&[("ids", ids.join(","))])
-            .query(&[("wait", "20")]);
+            .query(&[("wait", "20"), ("watching", "true")]);
         if let Some(since) = since.filter(|revision| !revision.is_empty()) {
             request = request.query(&[("since", since)]);
         }
@@ -278,7 +279,9 @@ mod tests {
             requests[0].0, requests[1].0,
             "each poll created a fresh connection"
         );
-        assert!(requests[0].1.starts_with("GET /presence?ids=42&wait=20 "));
+        assert!(requests[0]
+            .1
+            .starts_with("GET /presence?ids=42&wait=20&watching=true "));
         assert!(requests[0]
             .1
             .to_ascii_lowercase()
@@ -416,8 +419,10 @@ mod tests {
         let requests = server.finish();
         assert!(requests[0]
             .1
-            .starts_with("GET /presence?ids=42&wait=20&since=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef "));
-        assert!(requests[1].1.starts_with("GET /presence?ids=42&wait=20 "));
+            .starts_with("GET /presence?ids=42&wait=20&watching=true&since=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef "));
+        assert!(requests[1]
+            .1
+            .starts_with("GET /presence?ids=42&wait=20&watching=true "));
     }
 
     /// `ORANGE_SERVER` and the shipped default are both WebSocket URLs ending
@@ -448,7 +453,8 @@ mod tests {
             r#"{"friends":[
                 {"id":"a","state":"offline"},
                 {"id":"b","name":"Bee","avatar_url":"https://cdn/b.png","state":"live","code":"ABC-234"},
-                {"id":"c","state":"full"}
+                {"id":"c","state":"full"},
+                {"id":"d","state":"watching"}
             ]}"#,
         )
         .unwrap();
@@ -475,6 +481,12 @@ mod tests {
                     name: None,
                     avatar_url: None,
                     presence: Presence::Full
+                },
+                Entry {
+                    id: "d".into(),
+                    name: None,
+                    avatar_url: None,
+                    presence: Presence::Watching
                 },
             ]
         );
