@@ -649,7 +649,12 @@ impl Orange {
     pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let copy = self.copy();
         let groups = [
-            (copy.settings.account, None, vec![self.settings_account(cx)]),
+            (
+                SettingsSectionIcon::Account,
+                copy.settings.account,
+                None,
+                vec![self.settings_account(cx)],
+            ),
             // VIDEO, not STREAMING: the titlebar already uses "/ STREAMING" to
             // mean a stream is live right now, and this section configures
             // none of that. DEFAULTS, because resolution can still be changed
@@ -657,11 +662,13 @@ impl Orange {
             // sets 1080p here and sees something else there concludes the
             // setting is broken.
             (
+                SettingsSectionIcon::Video,
                 copy.settings.video,
                 Some(copy.settings.defaults),
                 vec![self.settings_resolution(cx), self.settings_frame_rate(cx)],
             ),
             (
+                SettingsSectionIcon::System,
                 copy.settings.system,
                 None,
                 vec![
@@ -671,12 +678,17 @@ impl Orange {
                     self.settings_diagnostics(cx),
                 ],
             ),
-            (copy.settings.help, None, self.settings_troubleshoot(cx)),
+            (
+                SettingsSectionIcon::Help,
+                copy.settings.help,
+                None,
+                self.settings_troubleshoot(cx),
+            ),
         ];
         let sections: Vec<_> = groups
             .into_iter()
             .enumerate()
-            .map(|(index, (title, readout, rows))| {
+            .map(|(index, (icon, title, readout, rows))| {
                 // Same start, staggered finish: the groups settle in order
                 // without a delay primitive, which GPUI does not have.
                 rise(
@@ -687,7 +699,7 @@ impl Orange {
                         .flex_col()
                         .flex_shrink_0()
                         .gap_2()
-                        .child(settings_label(title, readout))
+                        .child(settings_label(icon, title, readout))
                         .child(settings_group(rows)),
                 )
             })

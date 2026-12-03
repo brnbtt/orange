@@ -385,15 +385,104 @@ pub(crate) fn settings_group(rows: Vec<gpui::AnyElement>) -> gpui::Div {
         }))
 }
 
-/// A group's label: the brand ring, the name, and an optional readout
-/// at the far edge in the machine voice.
-pub(crate) fn settings_label(title: &'static str, readout: Option<&'static str>) -> gpui::Div {
+/// One visual language for settings headings, but a distinct silhouette for
+/// each section. Reusing the brand ring at every heading made separate areas
+/// read as copies of the same setting.
+#[derive(Clone, Copy)]
+pub(crate) enum SettingsSectionIcon {
+    Account,
+    Video,
+    System,
+    Help,
+}
+
+fn settings_section_icon(icon: SettingsSectionIcon) -> gpui::AnyElement {
+    match icon {
+        SettingsSectionIcon::Account => div()
+            .relative()
+            .w(px(18.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(1.0))
+                    .left(px(6.0))
+                    .size(px(6.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(MUTED)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(1.0))
+                    .left(px(3.0))
+                    .w(px(12.0))
+                    .h(px(7.0))
+                    .rounded_t(px(6.0))
+                    .border_1()
+                    .border_color(rgb(MUTED)),
+            )
+            .into_any_element(),
+        SettingsSectionIcon::Video => action_icon(
+            &[
+                &[
+                    (3.0, 4.0),
+                    (21.0, 4.0),
+                    (21.0, 16.0),
+                    (3.0, 16.0),
+                    (3.0, 4.0),
+                ],
+                &[(12.0, 16.0), (12.0, 21.0)],
+                &[(8.0, 21.0), (16.0, 21.0)],
+            ],
+            MUTED,
+        )
+        .into_any_element(),
+        SettingsSectionIcon::System => action_icon(
+            &[
+                &[(3.0, 7.0), (21.0, 7.0)],
+                &[(8.0, 5.0), (8.0, 9.0)],
+                &[(3.0, 12.0), (21.0, 12.0)],
+                &[(15.0, 10.0), (15.0, 14.0)],
+                &[(3.0, 17.0), (21.0, 17.0)],
+                &[(11.0, 15.0), (11.0, 19.0)],
+            ],
+            MUTED,
+        )
+        .into_any_element(),
+        SettingsSectionIcon::Help => div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(18.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(MUTED))
+            .child(
+                label("?", MUTED)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .into_any_element(),
+    }
+}
+
+/// A group's label: a section-specific icon, the name, and an optional
+/// readout at the far edge in the machine voice.
+pub(crate) fn settings_label(
+    icon: SettingsSectionIcon,
+    title: &'static str,
+    readout: Option<&'static str>,
+) -> gpui::Div {
     div()
         .flex()
         .items_center()
         .gap_2()
         .px_1()
-        .child(ring_mark(8.0))
+        .child(settings_section_icon(icon))
         .child(micro(title, MUTED))
         .child(div().flex_1())
         .children(readout.map(|text| micro(text, FAINT)))
