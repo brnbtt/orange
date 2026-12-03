@@ -61,6 +61,16 @@ explicit public files are uploaded, with correct MIME types and `no-cache`
 revalidation; the index is uploaded last. Re-running deploy updates these files.
 The script does not deploy the relay or publish an app release.
 
+Once the upload succeeds, the script also starts the `brnbtt/brnbtt.com`
+"Deploy website" workflow (`gh workflow run deploy.yml`). That site serves a
+copy of this one at **https://brnbtt.com/orange/**, fetched by
+`scripts/stage-orange.mjs` in that repository, and nothing else refreshes it:
+after the 1.5 deploy it kept serving the old page. `gh` must be signed in with
+the `workflow` scope; the script checks for it before changing anything. Pass
+`-SkipMirror` to update only the Azure copy. A new public file must also be
+added to `stage-orange.mjs`, or the brnbtt.com copy will link to a file it never
+fetched.
+
 To undo a website content change, check out the previous website revision and
 run the same deployment script. Do not delete the shared storage account: it
 also holds installers and sessions.

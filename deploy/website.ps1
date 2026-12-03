@@ -8,11 +8,25 @@
 # The index is uploaded last so its dependencies exist before it becomes live.
 # Each deploy snapshots the public beta download into a temporary index, leaving
 # the checked-in preview fallback untouched.
+#
+# https://brnbtt.com/orange/ is a second copy of this site, which brnbtt.com's
+# own GitHub deploy fetches from here when it runs. Nothing else refreshes it:
+# after the 1.5 site went out, that copy kept serving the old page until its
+# workflow happened to run again. So once the upload succeeds, this starts that
+# workflow (needs `gh` signed in with the workflow scope). Pass -SkipMirror to
+# update only this copy.
+
+param(
+    [switch]$SkipMirror
+)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $storageAccount = 'orangealpha0d8d5893e69a3'
 $resourceGroup = 'orange-rg'
+$mirrorRepository = 'brnbtt/brnbtt.com'
+$mirrorWorkflow = 'deploy.yml'
+$mirrorUrl = 'https://brnbtt.com/orange/'
 
 function Invoke-WebsiteAzure([string[]]$Arguments) {
     # Check the native exit before parsing: Azure can return an error object
@@ -60,6 +74,9 @@ foreach ($upload in $uploads) {
     }
 }
 Get-Command az -ErrorAction Stop | Out-Null
+# Checked before anything changes, so a machine without gh cannot publish a
+# site whose mirror then silently stays behind.
+if (-not $SkipMirror) { Get-Command gh -ErrorAction Stop | Out-Null }
 
 # GitHub releases are private. Fetch the public manifest before any mutation so
 # a failed release lookup cannot replace the site's working download snapshot.
@@ -145,6 +162,16 @@ try {
     }
 
     Write-Host "Website deployed: $endpoint" -ForegroundColor Green
+
+    if ($SkipMirror) {
+        Write-Host "Not refreshing $mirrorUrl (-SkipMirror); it still serves the previous copy." -ForegroundColor Yellow
+    } else {
+        & gh workflow run $mirrorWorkflow --repo $mirrorRepository --ref main
+        if ($LASTEXITCODE -ne 0) {
+            throw "Website deployed, but starting the $mirrorUrl refresh failed (gh exit $LASTEXITCODE). Retry with: gh workflow run $mirrorWorkflow --repo $mirrorRepository --ref main"
+        }
+        Write-Host "Refreshing $mirrorUrl (about a minute). Follow it with: gh run list --repo $mirrorRepository --limit 1" -ForegroundColor Green
+    }
 }
 finally {
     if ($null -ne $stagedIndex -and (Test-Path -LiteralPath $stagedIndex)) {

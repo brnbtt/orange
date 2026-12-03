@@ -22,7 +22,16 @@ function Reset-Azure {
         httpError = $false
         uploadedIndex = $null
         stagedPath = $null
+        ghCalls = New-Object System.Collections.Generic.List[object]
+        ghFail = $false
     }
+}
+
+# Stands in for the GitHub CLI that starts brnbtt.com's mirror refresh.
+function gh {
+    $state = $global:OrangeWebsiteTestState
+    $state.ghCalls.Add(@{ Arguments = [string[]]$args; AzureCalls = $state.calls.Count })
+    $global:LASTEXITCODE = if ($state.ghFail) { 1 } else { 0 }
 }
 
 # Public HTTP and Azure are the only replaced boundaries; fixture files and
@@ -110,6 +119,7 @@ try {
         try { & $deploy | Out-Null } catch { $caught = $_ }
         Assert ($null -ne $caught) "Missing $asset must fail preflight"
         Assert ($global:OrangeWebsiteTestState.calls.Count -eq 0) "Missing $asset must fail before any Azure command"
+        Assert ($global:OrangeWebsiteTestState.ghCalls.Count -eq 0) "Missing $asset must not refresh the brnbtt.com mirror"
         Assert ($global:OrangeWebsiteTestState.requests.Count -eq 0) "Missing $asset must fail before fetching the manifest"
         [IO.File]::WriteAllBytes($path, $originalBytes)
     }
@@ -138,6 +148,7 @@ try {
         try { & $deploy | Out-Null } catch { $caught = $_ }
         Assert ($null -ne $caught) "Invalid/unavailable manifest ($($case.field)) must fail deployment"
         Assert ($global:OrangeWebsiteTestState.calls.Count -eq 0) 'Invalid/unavailable manifest must fail before Azure mutation'
+        Assert ($global:OrangeWebsiteTestState.ghCalls.Count -eq 0) 'Invalid/unavailable manifest must not refresh the brnbtt.com mirror'
         Assert ([IO.File]::ReadAllText($indexPath) -ceq $sourceIndex) 'Manifest failure must leave source HTML untouched'
         Assert (@(Get-ChildItem -LiteralPath "$fixture\temp" -Force).Count -eq 0) 'Manifest failure must leave no staging files'
     }
@@ -239,6 +250,15 @@ try {
     }
     Write-Host 'PASS: Deployment enables hosting and uploads only the public assets with correct headers and index last'
 
+    # brnbtt.com/orange/ is fetched from this site by brnbtt.com's own deploy,
+    # and kept serving the old page after the 1.5 site went out because nothing
+    # started that deploy. It must start once, after the index is live.
+    $mirror = @($global:OrangeWebsiteTestState.ghCalls.ToArray())
+    Assert ($mirror.Count -eq 1) 'A successful deployment must start the brnbtt.com mirror refresh once'
+    Assert (($mirror[0].Arguments -join ' ') -ceq 'workflow run deploy.yml --repo brnbtt/brnbtt.com --ref main') "Unexpected mirror refresh command: gh $($mirror[0].Arguments -join ' ')"
+    Assert ($mirror[0].AzureCalls -eq $firstCalls.Count) 'The mirror refresh must start only after every upload, so it copies the new site'
+    Write-Host 'PASS: A full deployment starts the brnbtt.com mirror refresh after the last upload'
+
     $global:OrangeWebsiteTestState.manifest.version = '1.0.1'
     $global:OrangeWebsiteTestState.manifest.installer_url = 'https://orangealpha0d8d5893e69a3.blob.core.windows.net/releases/orange-setup-1.0.1.exe'
     & $deploy | Out-Null
@@ -247,6 +267,22 @@ try {
     Assert ($global:OrangeWebsiteTestState.requests[1].AzureCalls -eq $firstCalls.Count) 'Repeated deployment must fetch before its first Azure command'
     Assert ($global:OrangeWebsiteTestState.uploadedIndex -ceq $expectedIndex.Replace('1.0.0', '1.0.1')) 'Repeated deployment must snapshot the newly published version'
     Write-Host 'PASS: Repeating deployment refreshes the snapshot without duplicating CORS'
+
+    Reset-Azure
+    & $deploy -SkipMirror | Out-Null
+    Assert ($global:OrangeWebsiteTestState.ghCalls.Count -eq 0) '-SkipMirror must not refresh the brnbtt.com mirror'
+    Assert (@($global:OrangeWebsiteTestState.calls | Where-Object { ($_ | Select-Object -First 3) -join ' ' -eq 'storage blob upload' }).Count -eq 19) '-SkipMirror must still deploy every asset'
+
+    Reset-Azure
+    $global:OrangeWebsiteTestState.ghFail = $true
+    $caught = $null
+    try { & $deploy | Out-Null } catch { $caught = $_ }
+    Assert ($null -ne $caught) 'A failed mirror refresh must fail the deployment visibly'
+    Assert ("$caught" -like '*Website deployed*gh workflow run deploy.yml --repo brnbtt/brnbtt.com --ref main*') 'A failed mirror refresh must say the site is live and how to retry'
+    Assert (@($global:OrangeWebsiteTestState.calls | Where-Object { ($_ | Select-Object -First 3) -join ' ' -eq 'storage blob upload' }).Count -eq 19) 'A failed mirror refresh happens after the site is fully deployed'
+    Assert ([IO.File]::ReadAllText($indexPath) -ceq $sourceIndex) 'A failed mirror refresh must leave source HTML untouched'
+    Assert (@(Get-ChildItem -LiteralPath "$fixture\temp" -Force).Count -eq 0) 'A failed mirror refresh must still clean up its staged index'
+    Write-Host 'PASS: -SkipMirror skips the refresh, and a failed refresh start is reported after a full deployment'
 
     # A shared account may already serve other origins. Replacing its rule list
     # or testing an origin without its methods would break those consumers.
@@ -278,6 +314,7 @@ try {
             try { & $deploy | Out-Null } catch { $caught = $_ }
             Assert ($null -ne $caught) "Azure $mode failure at command $i must fail deployment"
             Assert ($global:OrangeWebsiteTestState.calls.Count -eq $i) "Azure $mode failure at command $i must prevent subsequent commands"
+            Assert ($global:OrangeWebsiteTestState.ghCalls.Count -eq 0) "Azure $mode failure at command $i must not refresh the brnbtt.com mirror"
             Assert ([IO.File]::ReadAllText($indexPath) -ceq $sourceIndex) 'Azure failure must leave source HTML untouched'
             Assert (@(Get-ChildItem -LiteralPath "$fixture\temp" -Force).Count -eq 0) "Azure $mode failure at command $i must clean up its staged index"
         }
