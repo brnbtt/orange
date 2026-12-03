@@ -18,17 +18,37 @@ test('weights room and viewer time, deduplicates samples and unions coverage', (
     twoViewers, room, room, sample('new', 120_000, 180_000),
   ], 0, 240_000), {
     roomMs: 75_000, watchedRoomMs: 30_000, viewerMs: 45_000, streamsStarted: 2,
-    viewerJoins: 2, peakRooms: 1, peakViewers: 2, coverageMs: 120_000,
+    viewerJoins: 2, peakRooms: 1, peakViewers: 2, coverageMs: 120_000, busiestHour: 0,
   });
+});
+
+test('finds the busiest local hour by combined viewer time, with the earliest hour winning ties', () => {
+  const start = Date.parse('2026-12-03T03:00:00Z');
+  const hourMs = 3_600_000;
+  const minute = (instance, hour, index, ms) => {
+    const from = start + hour * hourMs + index * 60_000;
+    return sample(instance, from, from + 60_000, { viewer_ms: ms, peak_viewers: 2 });
+  };
+  const early = minute('a', 1, 0, 50_000);
+  const rows = [minute('a', 8, 0, 120_000), minute('a', 1, 1, 50_000), early, early];
+  assert.equal(summarizeStreamUsage(rows, start, start + 24 * hourMs).busiestHour, 8);
+  rows.push(minute('b', 1, 0, 20_000));
+  const summary = summarizeStreamUsage(rows, start, start + 24 * hourMs);
+  assert.equal(summary.busiestHour, 1);
+  assert.equal(summary.coverageMs, 180_000);
 });
 
 test('keeps quiet sampled minutes separate from missing and malformed data', () => {
   assert.equal(summarizeStreamUsage([], 0, 60_000), null);
   assert.equal(summarizeStreamUsage([sample('a', 0, 60_000, { room_ms: null })], 0, 60_000), null);
   assert.equal(summarizeStreamUsage([sample('a', 0, 60_000, { room_ms: '1' })], 0, 60_000), null);
+  assert.equal(summarizeStreamUsage([sample('a', 0, 60_000, {
+    room_ms: 10, peak_rooms: 1, watched_room_ms: 5, viewer_ms: 4, peak_viewers: 1,
+  })], 0, 60_000), null);
   const quiet = summarizeStreamUsage([sample('a', 0, 60_000)], 0, 60_000);
   assert.equal(quiet.roomMs, 0);
   assert.equal(quiet.coverageMs, 60_000);
+  assert.equal(quiet.busiestHour, null);
 });
 
 test('scopes the query to the relay and selected calendar interval', () => {

@@ -1,11 +1,12 @@
 # Daily Discord usage report
 
 The scheduled GitHub Actions workflow at `.github/workflows/daily-usage-report.yml`
-sends the Orange Daily card to the configured Discord webhook. The card covers
+sends the Orange Daily card to the configured Discord webhook at 09:17 Curitiba
+time (12:17 UTC), away from GitHub's top-of-hour load. The card covers
 the previously completed Curitiba calendar day: midnight inclusive to the
-following midnight exclusive, BRT (UTC−3). Accounts and the current beta are
-snapshots taken when the job collects them. A delayed job on the same Curitiba
-date still reports the same calendar day.
+following midnight exclusive, BRT (UTC−3). Account totals, the current beta,
+and the GitHub download counters are snapshots taken when the job collects
+them. A delayed job on the same Curitiba date still reports the same calendar day.
 
 Run the workflow manually with `dry_run=true` to collect and print the card
 without sending it. A normal run asks Discord to confirm that it created the
@@ -17,9 +18,12 @@ day; the workflow has no delivery ledger.
 - **Hosted time** is sampled relay room time, including rooms without viewers.
   **Viewer time** sums time per attached viewer: two simultaneous viewers for
   one hour contribute two viewer-hours. **Hosted with a viewer** counts each
-  room only once while it has at least one viewer. The card also shows observed
-  room openings, viewer joins (including rejoins), and the highest concurrency
-  observed on any one relay instance.
+  room only once while it has at least one viewer, with its share of total
+  observed hosted time. The card also shows observed room openings, viewer joins
+  (including rejoins), and the highest room and viewer concurrency on a single
+  relay instance. **Busiest sampled hour** is the Curitiba clock hour with the
+  most combined observed viewer time; ties go to the earlier hour. It is omitted
+  when the samples contain no viewer time.
   Authenticated and anonymous rooms and viewer connections are included. These
   figures measure relay signalling; they do not establish that media reached
   a player or played successfully.
@@ -42,13 +46,15 @@ day; the workflow has no delivery ledger.
   can generate multiple rows; a row can be persisted before the desktop
   retrieves its login. Account counts use only valid Discord IDs, never the
   session row key, which identifies a token. Counts exclude anonymous launches.
-- **Public storage traffic** shows Azure Monitor `Transactions` scoped to the
-  Blob service, filtered to successful anonymous `GetBlob` requests, with all
-  24 hourly totals required. It covers the storage account's public blobs,
-  including the manifest and installers. Static-site requests can instead appear
-  as `GetWebContent`. Retries, range requests and repeat requests can each
-  count, and Azure does not identify the installer path or unique downloaders in
-  this metric. The card omits it if the query fails or hourly data are incomplete.
+- **GitHub installer downloads** sums GitHub's cumulative `download_count`
+  across currently published, uploaded `orange-setup-<version>.exe` release
+  assets. It also shows the count for the version currently advertised by the
+  beta manifest when its GitHub installer exists. Manifest requests, source
+  archives, diagnostic downloads, and Azure downloads are excluded. This is a
+  count of downloads, including repeats, rather than a count of installs or
+  people. The website and in-app updater use Azure, where account-wide Blob GETs
+  do not identify installer downloads. Failed or incomplete GitHub queries show
+  as unavailable.
 - **Current beta** is the version advertised by the public `orange-beta.json`
   manifest at collection time. It does not measure which versions people use.
 
@@ -60,24 +66,13 @@ credential for `brnbtt/orange` (the `main` branch or the repository's chosen
 production environment), and save its client ID, tenant ID, and subscription
 ID as GitHub Actions secrets.
 
-Grant the service principal only the read roles needed by the report. Azure
-Monitor requires resource read access in addition to its monitoring role:
+Grant the service principal read access to the sessions table:
 
 ```powershell
 $storageId = az storage account show `
   --resource-group orange-rg `
   --name orangealpha0d8d5893e69a3 `
   --query id -o tsv
-
-az role assignment create `
-  --assignee <AZURE_CLIENT_ID> `
-  --role Reader `
-  --scope $storageId
-
-az role assignment create `
-  --assignee <AZURE_CLIENT_ID> `
-  --role "Monitoring Reader" `
-  --scope $storageId
 
 az role assignment create `
   --assignee <AZURE_CLIENT_ID> `
@@ -102,7 +97,7 @@ For stream telemetry, set the GitHub repository variable
 (`customerId`). The workflow passes the variable to the reporter. Grant
 the workflow identity query access to that workspace, for example **Log
 Analytics Reader** scoped to the workspace. The report queries `orange-relay` by
-default. The account and storage portions still run if stream telemetry is not
+default. The account and download portions still run if stream telemetry is not
 configured or cannot be queried.
 
 ## GitHub secrets
@@ -133,8 +128,8 @@ gh run watch --repo brnbtt/orange
 The workflow sets `AZURE_CORE_OUTPUT=none`; the reporter explicitly captures
 JSON from its queries without printing table rows or individual relay log
 records. A normal run fails if Azure login or a required Table query fails,
-including an invalid page, looping marker, or pagination limit. Storage traffic
-is optional; the card reports stream and beta availability separately.
+including an invalid page, looping marker, or pagination limit. The card shows
+stream, beta, and GitHub download availability separately.
 
 Check the workflow's **state** as well as its run history if no card arrives.
 GitHub can disable public-repository schedules after prolonged inactivity, and

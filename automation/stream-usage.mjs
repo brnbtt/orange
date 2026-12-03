@@ -1,4 +1,5 @@
 const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 const PREFIX = '[orange_usage_v1] ';
 const COUNTERS = {
   roomMs: 'room_ms',
@@ -27,7 +28,8 @@ export function summarizeStreamUsage(rows, start, end) {
         typeof row.instance !== 'string' || !row.instance) continue;
 
     const counters = Object.fromEntries(Object.entries(COUNTERS).map(([field, key]) => [field, integer(row[key])]));
-    if (Object.values(counters).includes(null) || counters.watchedRoomMs > counters.roomMs ||
+    if (Object.values(counters).includes(null) ||
+        counters.watchedRoomMs > Math.min(counters.roomMs, counters.viewerMs) ||
         counters.roomMs > counters.peakRooms * (until - from) ||
         counters.viewerMs > counters.peakViewers * (until - from)) continue;
     samples.set(`${row.instance}:${from}:${until}`, { from, until, counters });
@@ -35,6 +37,7 @@ export function summarizeStreamUsage(rows, start, end) {
   if (!samples.size) return null;
 
   const total = { coverageMs: 0, ...Object.fromEntries(Object.keys(COUNTERS).map((field) => [field, 0])) };
+  const viewerMsByHour = new Map();
   let coveredThrough = start;
   for (const { from, until, counters } of [...samples.values()].sort((a, b) => a.from - b.from)) {
     // Two Azure revisions can briefly overlap. Sum their actual room time,
@@ -44,8 +47,20 @@ export function summarizeStreamUsage(rows, start, end) {
     for (const [field, value] of Object.entries(counters)) {
       total[field] = field.startsWith('peak') ? Math.max(total[field], value) : total[field] + value;
     }
+    // Samples end at minute boundaries, so each falls within one report hour.
+    const hour = Math.floor((from - start) / HOUR_MS);
+    viewerMsByHour.set(hour, (viewerMsByHour.get(hour) ?? 0) + counters.viewerMs);
   }
-  return total;
+  let busiestHour = null;
+  let mostViewerMs = 0;
+  for (const [hour, viewerMs] of viewerMsByHour) {
+    // Keep the earlier hour on ties and leave a quiet day without a peak hour.
+    if (viewerMs > mostViewerMs) {
+      mostViewerMs = viewerMs;
+      busiestHour = hour;
+    }
+  }
+  return { ...total, busiestHour };
 }
 
 export function collectStreamUsage({ workspace, appName, start, end, runAz }) {
@@ -53,7 +68,7 @@ export function collectStreamUsage({ workspace, appName, start, end, runAz }) {
       !/^[a-z][a-z0-9-]{0,62}[a-z0-9]$/.test(appName ?? '')) {
     throw new Error('Invalid relay telemetry configuration');
   }
-  const lastLog = new Date(end.getTime() + 60 * MINUTE_MS);
+  const lastLog = new Date(end.getTime() + HOUR_MS);
   const projection = ['start_ms', 'end_ms', ...Object.values(COUNTERS)]
     .map((field) => `${field} = tolong(bucket.${field})`).join(', ');
   const query = [
