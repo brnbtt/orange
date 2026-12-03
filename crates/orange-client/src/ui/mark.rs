@@ -43,8 +43,6 @@ pub(crate) enum LogoState {
     Idle,
     /// Waiting on something outside the app, like a browser finishing a login.
     Loading,
-    /// A stream is going out right now.
-    Live,
 }
 
 /// The glow behind the mark: how bright, and how slowly it breathes.
@@ -73,13 +71,6 @@ impl LogoState {
                 strength: 0.42,
                 period: motion::BREATH,
                 spread: 1.15,
-            },
-            // Bright, and on the same slow rhythm as the live dot in the
-            // status line, so the two read as one heartbeat.
-            LogoState::Live => Aura {
-                strength: 0.72,
-                period: motion::BREATH,
-                spread: 1.6,
             },
         }
     }
@@ -236,24 +227,21 @@ pub(crate) fn logo(px_size: f32, state: LogoState, epoch: u64, moving: bool) -> 
 mod tests {
     use super::*;
 
-    const EVERY: [LogoState; 3] = [LogoState::Idle, LogoState::Loading, LogoState::Live];
+    const EVERY: [LogoState; 2] = [LogoState::Idle, LogoState::Loading];
 
-    /// Live has to out-glow idle, or going live changes nothing anyone sees.
+    /// Waiting has to read as different from resting, or a sign-in in progress
+    /// looks like nothing is happening.
     #[test]
-    fn the_glow_separates_live_from_idle() {
+    fn the_glow_separates_loading_from_idle() {
         let idle = LogoState::Idle.aura();
-        let live = LogoState::Live.aura();
+        let loading = LogoState::Loading.aura();
         assert!(
-            live.strength > idle.strength,
-            "live is no brighter than idle"
+            loading.strength > idle.strength,
+            "loading is no brighter than idle"
         );
         assert!(
-            live.spread > idle.spread,
-            "live spreads no further than idle"
-        );
-        assert!(
-            live.period < idle.period,
-            "live breathes no faster than idle"
+            loading.period < idle.period,
+            "loading breathes no faster than idle"
         );
     }
 

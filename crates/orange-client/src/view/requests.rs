@@ -7,7 +7,7 @@ use crate::{
     ui::*,
     Orange,
 };
-use gpui::{div, prelude::*, px, rgb, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, Context, FontWeight, SharedString};
 
 impl Orange {
     /// One request: who, what it is, and the actions on the right. Accept is
@@ -186,36 +186,13 @@ impl Orange {
         if snapshot.incoming.is_empty() && snapshot.outgoing.is_empty() {
             // Nothing in either direction: say what the screen is for and how
             // to put something on it, rather than two grey "none" lines.
-            return list.items_center().justify_center().child(rise(
-                "requests-empty",
-                motion::ENTER,
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_3()
-                    .max_w(px(320.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(56.0))
-                            .rounded_full()
-                            .bg(rgb(SURFACE))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .child(people_mark(22.0, ORANGE)),
-                    )
-                    .child(heading(copy.requests.empty_title, 15.0))
-                    .child(
-                        label(copy.requests.empty_body, MUTED)
-                            .text_xs()
-                            .text_center(),
-                    ),
-            ));
+            return empty_state(
+                "request-list",
+                copy.requests.empty_title,
+                copy.requests.empty_body,
+                None,
+            );
         }
-
         list.child(self.request_section(
             copy.requests.incoming,
             &snapshot.incoming,

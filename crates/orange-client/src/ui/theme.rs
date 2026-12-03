@@ -41,8 +41,6 @@ pub(crate) const DANGER_EDGE: u32 = 0x4a1e1c;
 /// Only the close button turns red under the cursor, so it is the one control
 /// that says what it does before it is clicked.
 pub(crate) const DANGER_HOVER: u32 = 0x9a2e2e;
-/// The viewfinder brackets and registration marks framing a screen.
-pub(crate) const FRAME: u32 = 0x40180c;
 /// Sunk below the surface: the track a segmented control or switch sits in.
 pub(crate) const WELL: u32 = 0x111114;
 /// Lifted above the surface: the selected segment riding in its well.

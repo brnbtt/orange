@@ -748,6 +748,66 @@ pub(crate) fn identity(
         )
 }
 
+/// What a list says when it has nothing in it yet: an icon in a soft well, a
+/// title, what to do about it, and an optional hint set apart as a chip.
+///
+/// Shared by Friends and Requests, so the two empty screens read as one
+/// design rather than as two grey sentences.
+pub(crate) fn empty_state(
+    id: &'static str,
+    title: &'static str,
+    body: &'static str,
+    hint: Option<&'static str>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .items_center()
+        .justify_center()
+        .child(rise(
+            SharedString::from(format!("{id}-in")),
+            motion::ENTER,
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .max_w(px(320.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(56.0))
+                        .rounded_full()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(people_mark(22.0, ORANGE)),
+                )
+                .child(heading(title, 15.0))
+                .child(label(body, MUTED).text_xs().text_center())
+                .children(hint.map(|hint| {
+                    div()
+                        .mt_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(SURFACE))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(join_icon(MUTED))
+                        .child(label(hint, MUTED).text_xs())
+                })),
+        ))
+}
 /// A small coloured dot, for status.
 pub(crate) fn dot(color: u32) -> gpui::Div {
     div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(color))
