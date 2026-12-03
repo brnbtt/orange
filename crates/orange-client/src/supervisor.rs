@@ -395,13 +395,13 @@ pub fn start_login(server: &str) -> Result<LoginAttempt> {
     let stderr_reader = child.stderr.take().map(|stderr| {
         let last_stderr = last_stderr.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for_each_line(stderr, |line| {
                 if !line.trim().is_empty() {
                     if let Ok(mut last) = last_stderr.lock() {
-                        *last = line;
+                        line.clone_into(&mut *last);
                     }
                 }
-            }
+            });
         })
     });
     Ok(LoginAttempt {
@@ -554,21 +554,19 @@ impl Supervisor {
             let status = status.clone();
             let on_cue = matches!(kind, StreamChild::Watch).then_some(play_watch_cue);
             readers.push(std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    read_stdout_line(&line, &status, on_cue);
-                }
+                for_each_line(stdout, |line| read_stdout_line(line, &status, on_cue));
             }));
         }
         if let Some(stderr) = child.stderr.take() {
             let status = status.clone();
             readers.push(std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                for_each_line(stderr, |line| {
                     if line.contains("Error") || line.contains("error") {
                         if let Ok(mut status) = status.lock() {
-                            status.error = Some(line);
+                            status.error = Some(line.to_owned());
                         }
                     }
-                }
+                });
             }));
         }
 
@@ -622,6 +620,28 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Hand each line of a child's output to `handle` until the pipe closes.
+///
+/// `BufRead::lines` ends at the first line that is not UTF-8. The reader
+/// thread then drops its end of the pipe while the child keeps running, and
+/// the child's next `println!` fails on the closed pipe and panics. Text from
+/// native libraries is not guaranteed to be UTF-8 on Windows, so decode it
+/// lossily instead. One buffer is reused for the life of the stream.
+fn for_each_line(output: impl Read, mut handle: impl FnMut(&str)) {
+    let mut output = BufReader::new(output);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match output.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = buffer.strip_suffix(b"\n").unwrap_or(&buffer);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        handle(&String::from_utf8_lossy(line));
     }
 }
 
@@ -931,6 +951,25 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_stop_reading_the_child() {
+        // `BufRead::lines` ended the reader at the first invalid line, which
+        // closed the pipe under a live child; its next print would panic. The
+        // markers after it must still arrive, with CRLF endings stripped.
+        let output: &[u8] =
+            b"N\xe3o foi poss\xedvel\r\n  Share this code:  ABC-234\r\n[watch-status] ended";
+        let mut lines = Vec::new();
+        for_each_line(output, |line| lines.push(line.to_owned()));
+        assert_eq!(
+            lines,
+            [
+                "N\u{fffd}o foi poss\u{fffd}vel",
+                "  Share this code:  ABC-234",
+                WATCH_ENDED
+            ]
+        );
     }
 
     #[test]
