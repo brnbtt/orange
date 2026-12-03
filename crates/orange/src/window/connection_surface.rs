@@ -91,7 +91,7 @@ fn surface_scale(width: u32, height: u32, dpi: f32) -> f32 {
 }
 
 pub(super) fn close_hit_test(x: f32, y: f32, width: u32, height: u32, dpi: f32) -> bool {
-    let scale = surface_scale(width, height, dpi);
+    let scale = chrome_scale(width, height, dpi);
     let left = width as f32 - (MARGIN + BUTTON) * scale;
     let top = MARGIN * scale;
     x >= left.max(0.0)
@@ -100,6 +100,24 @@ pub(super) fn close_hit_test(x: f32, y: f32, width: u32, height: u32, dpi: f32) 
         && y >= top
         && y <= top + BUTTON * scale
         && y < height as f32
+}
+
+/// The window chrome's scale: the video overlay's, so the close button and
+/// the mark beside the status pill stay exactly where they are when the
+/// first frame replaces this surface.
+fn chrome_scale(width: u32, height: u32, dpi: f32) -> f32 {
+    crate::overlay::ui_scale_for((width as f32, height as f32), dpi.clamp(0.75, 4.0))
+}
+
+#[cfg(test)]
+pub(crate) fn close_hit_test_for_tests(x: f32, y: f32, width: u32, height: u32, dpi: f32) -> bool {
+    close_hit_test(x, y, width, height, dpi)
+}
+
+/// How far the chrome reaches from the top-right corner, in client pixels:
+/// the region a hover change repaints.
+pub(crate) fn chrome_reach(width: u32, height: u32, dpi: f32) -> f32 {
+    (MARGIN + BUTTON + 2.0) * chrome_scale(width, height, dpi)
 }
 
 /// The failure's Close button, when the window is tall enough to show it.
@@ -125,6 +143,8 @@ pub(crate) struct Geometry {
     width: f32,
     height: f32,
     scale: f32,
+    /// The window chrome's scale, shared with the video overlay.
+    chrome: f32,
     cx: f32,
     cy: f32,
 }
@@ -135,6 +155,7 @@ impl Geometry {
             width: width as f32,
             height: height as f32,
             scale: surface_scale(width, height, dpi),
+            chrome: chrome_scale(width, height, dpi),
             cx: width as f32 / 2.0,
             cy: height as f32 / 2.0,
         }
@@ -1093,7 +1114,7 @@ fn paint_failure(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
 /// The wordmark top-left and the close button top-right: the window's
 /// only chrome, since it has no title bar.
 pub(crate) fn paint_chrome(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
-    let s = geometry.scale;
+    let s = geometry.chrome;
     let axis = (MARGIN + BUTTON / 2.0) * s;
     let size = 20.0 * s;
     mark(canvas, (MARGIN * s + size / 2.0 + 2.0 * s, axis), size);
@@ -1242,13 +1263,16 @@ mod tests {
 
     #[test]
     fn pre_video_close_target_matches_the_visible_top_right_control() {
+        // The chrome now shares the video overlay's scale (22% larger than
+        // the old fixed 18/40 geometry), so these points follow the larger
+        // button: it spans x 1209..1258, y 22..71 at 1280x720 and 100%.
         assert!(close_hit_test(1242.0, 38.0, 1280, 720, 1.0));
-        assert!(close_hit_test(1222.0, 18.0, 1280, 720, 1.0));
+        assert!(close_hit_test(1222.0, 23.0, 1280, 720, 1.0));
         assert!(!close_hit_test(640.0, 360.0, 1280, 720, 1.0));
-        assert!(!close_hit_test(1215.0, 65.0, 1280, 720, 1.0));
+        assert!(!close_hit_test(1205.0, 75.0, 1280, 720, 1.0));
         // In a narrow window the close rectangle can start before the clip.
-        assert!(close_hit_test(1.0, 15.0, 30, 30, 1.0));
-        assert!(!close_hit_test(-1.0, 15.0, 30, 30, 1.0));
+        assert!(close_hit_test(1.0, 20.0, 30, 30, 1.0));
+        assert!(!close_hit_test(-1.0, 20.0, 30, 30, 1.0));
     }
 
     #[test]
