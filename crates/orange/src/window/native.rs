@@ -925,12 +925,16 @@ unsafe fn cursor_inside(hwnd: HWND) -> bool {
     false
 }
 
+/// The connection stage drawn in place of video, until the first frame.
+unsafe fn connecting_stage(hwnd: HWND) -> Option<crate::connection::ConnectionStage> {
+    with_context(hwnd, |ctx| ctx.connection.snapshot())
+        .flatten()
+        .filter(|stage| !stage.is_connected())
+}
+
 /// Whether the controls are currently on screen. The cursor follows them.
 unsafe fn controls_visible(hwnd: HWND) -> bool {
-    if with_context(hwnd, |ctx| ctx.connection.snapshot())
-        .flatten()
-        .is_some_and(|stage| !stage.is_connected())
-    {
+    if connecting_stage(hwnd).is_some() {
         return true;
     }
     let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) else {
@@ -940,10 +944,7 @@ unsafe fn controls_visible(hwnd: HWND) -> bool {
 }
 
 unsafe fn connection_close_hit_test(hwnd: HWND, x: f32, y: f32) -> bool {
-    let connecting = with_context(hwnd, |ctx| ctx.connection.snapshot())
-        .flatten()
-        .is_some_and(|stage| !stage.is_connected());
-    if !connecting {
+    if connecting_stage(hwnd).is_none() {
         return false;
     }
     let mut rect = RECT::default();
@@ -1211,10 +1212,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     unsafe {
         match msg {
             CONNECTION_MESSAGE => {
-                let connecting = with_context(hwnd, |ctx| ctx.connection.snapshot())
-                    .flatten()
-                    .is_some_and(|stage| !stage.is_connected());
-                if connecting {
+                if connecting_stage(hwnd).is_some() {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);
                 }
@@ -1225,10 +1223,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_PAINT => {
-                let stage = with_context(hwnd, |ctx| ctx.connection.snapshot())
-                    .flatten()
-                    .filter(|stage| !stage.is_connected());
-                if let Some(stage) = stage {
+                if let Some(stage) = connecting_stage(hwnd) {
                     paint_connection_surface(hwnd, stage);
                     LRESULT(0)
                 } else {
@@ -1248,9 +1243,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 })
                 .flatten();
                 if let Some(activate) = activate {
-                    let connecting = with_context(hwnd, |ctx| ctx.connection.snapshot())
-                        .flatten()
-                        .is_some_and(|stage| !stage.is_connected());
+                    let connecting = connecting_stage(hwnd).is_some();
                     if connecting {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                         let _ = UpdateWindow(hwnd);
@@ -1433,10 +1426,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         overlay.client = (width, height);
                     }
                 }
-                let connecting = with_context(hwnd, |ctx| ctx.connection.snapshot())
-                    .flatten()
-                    .is_some_and(|stage| !stage.is_connected());
-                if connecting {
+                if connecting_stage(hwnd).is_some() {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
