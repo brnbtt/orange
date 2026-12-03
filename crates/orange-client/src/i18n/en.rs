@@ -58,6 +58,7 @@ pub const CATALOG: Catalog = Catalog {
         start_streaming: "Start streaming",
         join_with_code: "Join with a code",
         signed_in_as: "SIGNED IN AS",
+        anonymous: "Anonymous",
         sign_out: "Sign out",
     },
     requests: Requests {
@@ -105,6 +106,8 @@ pub const CATALOG: Catalog = Catalog {
         watching_friends: "Watching friends",
         watch_another: "Watch another stream",
         close_all: "Close all viewer windows",
+        viewer_window_open: "{} VIEWER WINDOW OPEN",
+        viewer_windows_open: "{} VIEWER WINDOWS OPEN",
     },
     settings: Settings {
         not_signed_in: "Not signed in",

@@ -682,7 +682,7 @@ impl Orange {
             .session
             .as_ref()
             .map(|session| session.name.clone())
-            .unwrap_or_else(|| "Anonymous".into());
+            .unwrap_or_else(|| copy.home.anonymous.into());
         let avatar_image = self.avatar.clone();
         let live = self
             .friends

@@ -293,10 +293,13 @@ impl Orange {
             .gap_3()
             .flex_1()
             .child(micro(
-                format!(
-                    "{} VIEWER WINDOW{} OPEN",
+                crate::i18n::fill(
+                    if count == 1 {
+                        copy.stream.viewer_window_open
+                    } else {
+                        copy.stream.viewer_windows_open
+                    },
                     count,
-                    if count == 1 { "" } else { "S" }
                 ),
                 SUCCESS,
             ))

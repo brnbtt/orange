@@ -164,6 +164,7 @@ pub struct Home {
     pub start_streaming: &'static str,
     pub join_with_code: &'static str,
     pub signed_in_as: &'static str,
+    pub anonymous: &'static str,
     pub sign_out: &'static str,
 }
 
@@ -217,6 +218,8 @@ pub struct Stream {
     pub watching_friends: &'static str,
     pub watch_another: &'static str,
     pub close_all: &'static str,
+    pub viewer_window_open: &'static str,
+    pub viewer_windows_open: &'static str,
 }
 
 #[derive(Clone, Copy)]

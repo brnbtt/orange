@@ -58,6 +58,7 @@ pub const CATALOG: Catalog = Catalog {
         start_streaming: "Começar a transmitir",
         join_with_code: "Entrar com código",
         signed_in_as: "CONECTADO COMO",
+        anonymous: "Anônimo",
         sign_out: "Sair",
     },
     requests: Requests {
@@ -105,6 +106,8 @@ pub const CATALOG: Catalog = Catalog {
         watching_friends: "Assistindo amigos",
         watch_another: "Assistir outra transmissão",
         close_all: "Fechar todas as janelas",
+        viewer_window_open: "{} JANELA DE TRANSMISSÃO ABERTA",
+        viewer_windows_open: "{} JANELAS DE TRANSMISSÃO ABERTAS",
     },
     settings: Settings {
         not_signed_in: "Não conectado",
