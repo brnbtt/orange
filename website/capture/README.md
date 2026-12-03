@@ -69,6 +69,9 @@ empty session tokens (a fixed fake token for Settings), and configures an unused
 There is no active capture, media child or network session. `game_art.py` draws
 only fictional game-preview pixels, never the Orange interface.
 
+Set `ORANGE_CAPTURE_MANY_FRIENDS=1` for a longer Home roster when checking the
+scroll edges. Leave it unset for the usual captures and friend-control test.
+
 `ORANGE_CAPTURE_SCREEN=settings` opens the real Settings renderer with System
 expanded. This fixture polls only its troubleshooting job, so Troubleshoot,
 Cancel, Run again and Copy report can be exercised without account polling or
@@ -120,6 +123,8 @@ prevented the native mouse-down default; hit-test assertions alone missed it.
 
 Against a current prepared fixture, run `test-friend-controls.py` with the same
 worktree and optional `--binary` arguments. It checks mouse activation, keyboard
-dismissal, and persisted per-account mute changes with Enter and Space.
+dismissal, persisted per-account mute changes, and friend reordering with the
+keyboard menu and drag handle. It also checks that holding a drag at the edge
+continues scrolling a long roster.
 Run native input checks separately from the workspace tests, which also open
 Windows and can take focus.

@@ -230,6 +230,11 @@ host client            relay                       viewer client
   resets discard cancelled results. `preferences.json` caches roster and
   suggestions by Discord account; legacy device-wide friends migrate once as
   suggestions, never as accepted cloud friendships.
+- A manually rearranged friends list is saved locally per Discord account.
+  The relay remains authoritative for membership and profiles; snapshots
+  preserve the saved order for existing friends and append new ones. The order
+  is not synced between devices. The row grip supports dragging, and the friend
+  menu offers Move up/Move down for keyboard navigation.
 - Stream presence uses a separate bounded HTTP long-poll: `wait=20` opts into
   a `revision` in the response, and `since=<revision>` waits for the caller's
   visible snapshot to change. The relay checks in-memory room state every

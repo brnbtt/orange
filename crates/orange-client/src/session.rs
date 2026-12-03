@@ -111,6 +111,9 @@ pub struct AccountFriends {
     pub friends: Vec<Friend>,
     pub suggestions: Vec<Friend>,
     pub muted_stream_alert_friend_ids: Vec<String>,
+    /// Absent until this account explicitly rearranges its friends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_friend_order: Option<Vec<String>>,
 }
 
 impl Preferences {
@@ -406,6 +409,85 @@ mod tests {
             loaded.friend_account("2").muted_stream_alert_friend_ids,
             vec!["99".to_string()]
         );
+    }
+
+    #[test]
+    fn older_account_preferences_have_no_custom_friend_order() {
+        // Existing caches were relay-sorted, not an instruction to pin that
+        // order when a friend's name later changes.
+        let json = r#"{"friend_accounts":{"1":{"friends":[{"id":"42","name":"Old"}]}}}"#;
+        let mut preferences: Preferences = serde_json::from_str(json).unwrap();
+        let account = preferences.friend_account("1");
+        assert_eq!(account.custom_friend_order, None);
+        assert_eq!(account.friends[0].id, "42");
+    }
+
+    #[test]
+    fn friend_orders_persist_independently_for_each_account() {
+        // Both identities can be used on one device; writing one account's
+        // reordered roster must not replace the other account's preference.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut preferences = Preferences::default();
+        for id in ["1", "2"] {
+            preferences.friend_accounts.insert(
+                id.into(),
+                AccountFriends {
+                    friends: vec![
+                        Friend {
+                            id: "a".into(),
+                            name: "A".into(),
+                            avatar_url: None,
+                        },
+                        Friend {
+                            id: "b".into(),
+                            name: "B".into(),
+                            avatar_url: None,
+                        },
+                        Friend {
+                            id: "c".into(),
+                            name: "C".into(),
+                            avatar_url: None,
+                        },
+                    ],
+                    ..AccountFriends::default()
+                },
+            );
+        }
+        let a = preferences.friend_accounts.get_mut("1").unwrap();
+        assert!(crate::friend_order::move_to(
+            &mut a.friends,
+            &mut a.custom_friend_order,
+            "a",
+            "c"
+        ));
+        save_preferences_to(&path, &preferences).unwrap();
+        let mut loaded = load_preferences_from(&path).unwrap();
+        assert_eq!(
+            loaded.friend_account("1").custom_friend_order,
+            Some(vec!["b".into(), "c".into(), "a".into()])
+        );
+        assert_eq!(loaded.friend_account("2").custom_friend_order, None);
+
+        let b = loaded.friend_accounts.get_mut("2").unwrap();
+        assert!(crate::friend_order::move_to(
+            &mut b.friends,
+            &mut b.custom_friend_order,
+            "c",
+            "a"
+        ));
+        save_preferences_to(&path, &loaded).unwrap();
+        let mut loaded = load_preferences_from(&path).unwrap();
+        assert_eq!(
+            loaded.friend_account("1").custom_friend_order,
+            Some(vec!["b".into(), "c".into(), "a".into()])
+        );
+        assert_eq!(
+            loaded.friend_account("2").custom_friend_order,
+            Some(vec!["c".into(), "a".into(), "b".into()])
+        );
+        assert_eq!(loaded.friend_account("1").friends[0].id, "b");
+        assert_eq!(loaded.friend_account("2").friends[0].id, "c");
     }
 
     #[test]

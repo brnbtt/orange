@@ -10,8 +10,66 @@ use crate::{
 
 use gpui::{
     anchored, deferred, div, prelude::*, px, rgb, AnchoredPositionMode, Animation, AnimationExt,
-    ClickEvent, Context, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
+    ClickEvent, Context, DragMoveEvent, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, Point, SharedString, Timer, Window,
 };
+use std::time::Duration;
+
+#[derive(Clone)]
+struct FriendDrag {
+    account_id: String,
+    friend_id: String,
+    name: String,
+}
+
+impl Render for FriendDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .max_w(px(240.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(ORANGE))
+            .bg(rgb(SURFACE))
+            .shadow_md()
+            .child(label("⠿", ORANGE))
+            .child(label(self.name.clone(), TEXT).text_ellipsis())
+    }
+}
+
+/// Scroll a little while the pointer is held at a list edge. Returns false
+/// once the pointer leaves the edge or that end is reached.
+fn scroll_friend_drag(scroll: &gpui::ScrollHandle, pointer: Point<Pixels>) -> bool {
+    let bounds = scroll.bounds();
+    if pointer.x < bounds.left()
+        || pointer.x > bounds.right()
+        || pointer.y < bounds.top() - px(8.0)
+        || pointer.y > bounds.bottom() + px(8.0)
+    {
+        return false;
+    }
+    let step = if pointer.y < bounds.top() + px(28.0) {
+        px(12.0)
+    } else if pointer.y > bounds.bottom() - px(28.0) {
+        -px(12.0)
+    } else {
+        return false;
+    };
+    let mut offset = scroll.offset();
+    let next = (offset.y + step)
+        .max(-scroll.max_offset().height)
+        .min(px(0.0));
+    if next == offset.y {
+        return false;
+    }
+    offset.y = next;
+    scroll.set_offset(offset);
+    true
+}
 
 impl Orange {
     pub(super) fn render_signed_out(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -120,6 +178,16 @@ impl Orange {
             .as_ref()
             .is_some_and(|code| self.watches.iter().any(|watch| &watch.code == code));
         let friend_id = friend.id.clone();
+        let drag = self
+            .session
+            .as_ref()
+            .filter(|_| self.friends.len() > 1)
+            .map(|session| FriendDrag {
+                account_id: session.id.clone(),
+                friend_id: friend.id.clone(),
+                name: friend.name.clone(),
+            });
+        let drop_target = friend.id.clone();
         let friend_for_menu = friend.clone();
         let menu_open = self
             .friend_menu
@@ -147,6 +215,28 @@ impl Orange {
             .border_color(rgb(BORDER))
             .hover(|style| style.border_color(rgb(BORDER_HOVER)))
             .hover_wash(format!("friend-row-{}", friend.id), 0x1f1f24, RADIUS_MD)
+            .drag_over::<FriendDrag>(move |style, drag, _, _| {
+                if drag.friend_id == drop_target {
+                    style
+                } else {
+                    style.border_color(rgb(ORANGE)).bg(rgb(SURFACE_HOVER))
+                }
+            })
+            .on_drop(cx.listener({
+                let target_id = friend.id.clone();
+                move |this, drag: &FriendDrag, _, cx| {
+                    if this.screen == Screen::Home
+                        && !this.requests_open
+                        && this
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.id == drag.account_id)
+                        && this.move_friend_to(&drag.friend_id, &target_id)
+                    {
+                        cx.notify();
+                    }
+                }
+            }))
             // Tab changes focus on key-down in the frame. Key-up reaches the
             // newly focused row, including rows outside the current viewport.
             .on_key_up(cx.listener(move |this, event: &gpui::KeyUpEvent, _, cx| {
@@ -177,6 +267,24 @@ impl Orange {
                     .items_center()
                     .gap_2()
                     .min_w(px(0.0))
+                    .children(drag.map(|drag| {
+                        div()
+                            .id(SharedString::from(format!(
+                                "friend-drag-{}",
+                                drag.friend_id
+                            )))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(16.0))
+                            .h(px(32.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(FAINT))
+                            .cursor_move()
+                            .hover(|style| style.text_color(rgb(ORANGE)))
+                            .child("⠿")
+                            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    }))
                     .child(avatar(
                         self.friend_avatars.get(&friend.id).cloned(),
                         &friend.name,
@@ -296,6 +404,22 @@ impl Orange {
             )
     }
 
+    fn move_friend_from_menu(&mut self, offset: isize) -> Option<gpui::FocusHandle> {
+        let id = self.friend_menu_target()?.id.clone();
+        let index = self.friends.iter().position(|friend| friend.id == id)?;
+        let target = index.checked_add_signed(offset)?;
+        let target_id = self.friends.get(target)?.id.clone();
+        let focus = self
+            .friend_menu
+            .as_ref()
+            .and_then(|menu| menu.return_focus.clone());
+        self.close_friend_menu();
+        if self.move_friend_to(&id, &target_id) {
+            self.friends_scroll.scroll_to_item(target);
+        }
+        focus
+    }
+
     fn render_friend_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Deferred> {
         let menu = self.friend_menu.as_ref()?;
         let target = self.friend_menu_target()?;
@@ -337,6 +461,52 @@ impl Orange {
         } else {
             mute
         };
+        let index = self
+            .friends
+            .iter()
+            .position(|friend| friend.id == target.id)?;
+        let move_action = |id, title, offset, focus: Option<gpui::FocusHandle>| {
+            let action = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .px_2()
+                .h(px(30.0))
+                .rounded_md()
+                .text_color(rgb(TEXT))
+                .text_xs()
+                .cursor_pointer()
+                .hover_wash(id, SURFACE_HOVER, RADIUS_MD)
+                .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
+                .child(title)
+                .on_activate(cx, UiCue::Select, move |this, _, window, cx| {
+                    if let Some(focus) = this.move_friend_from_menu(offset) {
+                        focus.focus(window);
+                    }
+                    cx.notify();
+                });
+            if let Some(focus) = focus {
+                action.track_focus(&focus)
+            } else {
+                action
+            }
+        };
+        let move_up = (index > 0).then(|| {
+            move_action(
+                "friend-menu-move-up",
+                copy.home.move_friend_up,
+                -1,
+                menu.move_up_focus.clone(),
+            )
+        });
+        let move_down = (index + 1 < self.friends.len()).then(|| {
+            move_action(
+                "friend-menu-move-down",
+                copy.home.move_friend_down,
+                1,
+                menu.move_down_focus.clone(),
+            )
+        });
         let remove = div()
             .id("friend-menu-remove")
             .flex()
@@ -397,6 +567,8 @@ impl Orange {
                     .text_ellipsis(),
             )
             .child(mute)
+            .children(move_up)
+            .children(move_down)
             .child(remove);
         let menu_card = if let Some(menu_focus) = menu.menu_focus.clone() {
             menu_card.track_focus(&menu_focus)
@@ -873,6 +1045,10 @@ impl Orange {
                                 if live > 0 { SUCCESS } else { MUTED },
                             ))
                             .child(div().flex_1().h(px(1.0)).bg(rgb(BORDER)))
+                            .children(
+                                (self.friends.len() > 1 && !watching)
+                                    .then(|| micro(copy.home.drag_to_reorder, FAINT)),
+                            )
                             .children(watching.then(|| {
                                 div()
                                     .id("open-watching")
@@ -957,9 +1133,50 @@ impl Orange {
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .overflow_y_scroll()
+                                    .on_drag_move(cx.listener(
+                                        |this, event: &DragMoveEvent<FriendDrag>, window, cx| {
+                                            if this.friend_drag_scrolling
+                                                || !scroll_friend_drag(
+                                                    &this.friends_scroll,
+                                                    event.event.position,
+                                                )
+                                            {
+                                                return;
+                                            }
+                                            this.friend_drag_scrolling = true;
+                                            cx.notify();
+                                            // Mouse-move events stop when the pointer is held still.
+                                            // Keep scrolling at the edge until release, exit or the end.
+                                            cx.spawn_in(window, async move |this, cx| loop {
+                                                Timer::after(Duration::from_millis(32)).await;
+                                                let keep_going =
+                                                    this.update_in(cx, |this, window, cx| {
+                                                        let active = cx.has_active_drag()
+                                                            && window.is_window_active()
+                                                            && this.screen == Screen::Home
+                                                            && !this.requests_open;
+                                                        let moved = active
+                                                            && scroll_friend_drag(
+                                                                &this.friends_scroll,
+                                                                window.mouse_position(),
+                                                            );
+                                                        if moved {
+                                                            cx.notify();
+                                                        } else {
+                                                            this.friend_drag_scrolling = false;
+                                                        }
+                                                        moved
+                                                    });
+                                                if !matches!(keep_going, Ok(true)) {
+                                                    break;
+                                                }
+                                            })
+                                            .detach();
+                                        },
+                                    ))
                                     .children(rows),
                             )
-                            .child(scroll_edge_fades(&self.friends_scroll)),
+                            .child(list_scroll_edge_affordances(&self.friends_scroll)),
                     )
                     .into_any_element()
             })

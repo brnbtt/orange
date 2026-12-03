@@ -818,8 +818,8 @@ pub(crate) fn dot(color: u32) -> gpui::Div {
 ///
 /// GPUI has no scrollbar, so `overflow_y_scroll` on its own gives a list no
 /// edge: a picker showing four sources out of twelve looks exactly like one
-/// showing four out of four. Every scrolling region uses this one helper so
-/// they cannot drift apart on when they show an edge.
+/// showing four out of four. This shared helper keeps those regions aligned
+/// on when they show an edge.
 ///
 /// Paint inside the scroll viewport after layout, so the fades reflect the
 /// current clipped rows even on the first frame and leave input to the list.
@@ -876,6 +876,115 @@ pub(crate) fn scroll_edge_fades(scroll: &gpui::ScrollHandle) -> impl IntoElement
     .absolute()
     .size_full()
 }
+
+/// A stronger scrolling cue for a compact list of rows. Place after the
+/// scrollable element in the same relative container, like `scroll_edge_fades`.
+///
+/// The shade reaches further into the rows, and directional chevrons remain
+/// visible even when the viewport edge happens to fall in the gap between
+/// them. This is a paint-only canvas: it has no hitbox and does not interfere
+/// with the wheel, row actions or their focus. It is not a backdrop blur.
+pub(crate) fn list_scroll_edge_affordances(scroll: &gpui::ScrollHandle) -> impl IntoElement {
+    // GPUI gradients have two stops, so join several for an eased falloff.
+    const BANDS: [(f32, f32, f32); 4] = [
+        (0.0, 0.99, 0.93),
+        (0.20, 0.93, 0.60),
+        (0.50, 0.60, 0.24),
+        (0.75, 0.24, 0.0),
+    ];
+    let scroll = scroll.clone();
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let bounds = scroll.bounds();
+            let height = px(72.0).min(bounds.size.height / 3.0);
+            if height <= px(0.0) || bounds.size.width <= px(0.0) {
+                return;
+            }
+            let (top, bottom) =
+                list_scroll_edge_strengths(scroll.offset().y, scroll.max_offset().height);
+            let base: gpui::Hsla = rgb(BG).into();
+            for (presence, at_top) in [(top, true), (bottom, false)] {
+                if presence == 0.0 {
+                    continue;
+                }
+                for (index, &(start, from, to)) in BANDS.iter().enumerate() {
+                    let end = BANDS.get(index + 1).map_or(1.0, |band| band.0);
+                    let band_height = height * (end - start);
+                    let offset = height * start;
+                    let y = if at_top {
+                        bounds.top() + offset
+                    } else {
+                        bounds.bottom() - offset - band_height
+                    };
+                    window.paint_quad(gpui::fill(
+                        gpui::Bounds {
+                            origin: gpui::point(bounds.left(), y),
+                            size: gpui::size(bounds.size.width, band_height),
+                        },
+                        gpui::linear_gradient(
+                            if at_top { 180.0 } else { 0.0 },
+                            gpui::linear_color_stop(base.opacity(from * presence), 0.0),
+                            gpui::linear_color_stop(base.opacity(to * presence), 1.0),
+                        ),
+                    ));
+                }
+
+                // In a very small viewport the two markers would collide or
+                // protrude; the bounded fade still indicates the hidden rows.
+                if bounds.size.width < px(40.0) || bounds.size.height < px(40.0) {
+                    continue;
+                }
+                let center_x = bounds.left() + bounds.size.width / 2.0;
+                let marker_y = if at_top {
+                    bounds.top() + px(3.0)
+                } else {
+                    bounds.bottom() - px(17.0)
+                };
+                let marker = gpui::Bounds {
+                    origin: gpui::point(center_x - px(18.0), marker_y),
+                    size: gpui::size(px(36.0), px(14.0)),
+                };
+                let edge: gpui::Hsla = rgb(ORANGE_DIM).into();
+                window.paint_quad(
+                    gpui::fill(marker, base.opacity(0.9 * presence))
+                        .corner_radii(px(7.0))
+                        .border_widths(px(1.0))
+                        .border_color(edge.opacity(0.8 * presence)),
+                );
+
+                let mid_y = marker_y + px(7.0);
+                let direction = if at_top { -1.0 } else { 1.0 };
+                let mut chevron = gpui::PathBuilder::stroke(px(1.5));
+                chevron.move_to(gpui::point(center_x - px(5.0), mid_y - px(2.0 * direction)));
+                chevron.line_to(gpui::point(center_x, mid_y + px(2.0 * direction)));
+                chevron.line_to(gpui::point(center_x + px(5.0), mid_y - px(2.0 * direction)));
+                if let Ok(chevron) = chevron.build() {
+                    let accent: gpui::Hsla = rgb(ORANGE).into();
+                    window.paint_path(chevron, accent.opacity(0.85 * presence));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+fn list_scroll_edge_strengths(offset: gpui::Pixels, max_offset: gpui::Pixels) -> (f32, f32) {
+    let max_offset = max_offset.max(px(0.0));
+    let travelled = (-offset).clamp(px(0.0), max_offset);
+    let strength = |hidden: gpui::Pixels| {
+        if hidden <= px(0.5) {
+            0.0
+        } else {
+            // Keep the marker legible even for a small amount of overflow,
+            // but soften it as the user approaches the end of the list.
+            0.35 + 0.65 * (f32::from(hidden - px(0.5)) / 24.0).min(1.0)
+        }
+    };
+    (strength(travelled), strength(max_offset - travelled))
+}
+
 /// A dot that breathes, for "this is live right now".
 pub(crate) fn live_dot(moving: bool) -> impl IntoElement {
     match live_dot_animation(moving) {
@@ -957,5 +1066,36 @@ mod tests {
         // kept invalidating their entire containing screen in the background.
         assert!(live_dot_animation(false).is_none());
         assert!(live_dot_animation(true).is_some());
+    }
+
+    #[test]
+    fn list_scroll_cues_follow_the_hidden_content_on_each_edge() {
+        // A static bottom fade can imply more rows even at the end, while a
+        // missing top cue gives no way to discover the earlier rows again.
+        assert_eq!(list_scroll_edge_strengths(px(0.0), px(0.0)), (0.0, 0.0));
+        assert_eq!(list_scroll_edge_strengths(px(0.0), px(100.0)), (0.0, 1.0));
+        assert_eq!(list_scroll_edge_strengths(px(-50.0), px(100.0)), (1.0, 1.0));
+        assert_eq!(
+            list_scroll_edge_strengths(px(-100.0), px(100.0)),
+            (1.0, 0.0)
+        );
+        // The layout can shrink around an old offset; never show an edge in
+        // the direction where there is no longer any scrollable content.
+        assert_eq!(
+            list_scroll_edge_strengths(px(-120.0), px(100.0)),
+            (1.0, 0.0)
+        );
+        assert_eq!(list_scroll_edge_strengths(px(-120.0), px(0.0)), (0.0, 0.0));
+        assert_eq!(list_scroll_edge_strengths(px(10.0), px(100.0)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn list_scroll_cues_stay_visible_for_small_overflow_and_fade_near_ends() {
+        // A gap at the clipped boundary makes a faint gradient disappear;
+        // even a small real overflow needs a visible directional marker.
+        let (_, small) = list_scroll_edge_strengths(px(0.0), px(1.0));
+        let (_, more) = list_scroll_edge_strengths(px(0.0), px(12.0));
+        assert!(small >= 0.35 && small < more && more < 1.0);
+        assert_eq!(list_scroll_edge_strengths(px(0.0), px(0.5)), (0.0, 0.0));
     }
 }

@@ -11,6 +11,7 @@
 mod background;
 mod capture;
 mod client;
+mod friend_order;
 mod friends;
 mod i18n;
 mod presence;
@@ -112,6 +113,8 @@ struct FriendMenu {
     return_focus: Option<FocusHandle>,
     menu_focus: Option<FocusHandle>,
     mute_focus: Option<FocusHandle>,
+    move_up_focus: Option<FocusHandle>,
+    move_down_focus: Option<FocusHandle>,
     remove_focus: Option<FocusHandle>,
 }
 
@@ -245,6 +248,8 @@ struct Orange {
     settings_scroll: gpui::ScrollHandle,
     /// Keep the newly focused friend visible when tabbing through a long roster.
     friends_scroll: gpui::ScrollHandle,
+    /// One edge-scroll task at most while a friend is being dragged.
+    friend_drag_scrolling: bool,
     /// Whether the update toast is collapsed to its heading. The toast cannot
     /// be dismissed, only folded away: an available update stays actionable.
     update_collapsed: bool,
@@ -395,7 +400,7 @@ impl Orange {
         for friend in self.legacy_friends.drain(..) {
             session::remember_friend(&mut account.suggestions, friend);
         }
-        self.friends = account.friends.clone();
+        self.friends = friend_order::cached(account.friends.clone(), &account.custom_friend_order);
         self.friend_offers = account.suggestions.clone();
         self.muted_stream_alert_friend_ids = account
             .muted_stream_alert_friend_ids
@@ -473,8 +478,10 @@ impl Orange {
         cx: &mut Context<Self>,
     ) {
         let return_focus = window.focused(cx);
-        let menu_focus = cx.focus_handle().tab_stop(true);
+        let menu_focus = cx.focus_handle().tab_stop(false);
         let mute_focus = cx.focus_handle().tab_stop(true);
+        let move_up_focus = cx.focus_handle().tab_stop(true);
+        let move_down_focus = cx.focus_handle().tab_stop(true);
         let remove_focus = cx.focus_handle().tab_stop(true);
         mute_focus.focus(window);
         self.friend_menu = Some(FriendMenu {
@@ -484,6 +491,8 @@ impl Orange {
             return_focus,
             menu_focus: Some(menu_focus),
             mute_focus: Some(mute_focus),
+            move_up_focus: Some(move_up_focus),
+            move_down_focus: Some(move_down_focus),
             remove_focus: Some(remove_focus),
         });
     }
@@ -511,10 +520,14 @@ impl Orange {
 
     fn remove_friend_from_menu(&mut self) -> Option<FocusHandle> {
         let id = self.friend_menu_target().map(|friend| friend.id.clone());
-        let return_focus = self
-            .friend_menu
-            .as_ref()
-            .and_then(|menu| menu.return_focus.clone());
+        // The removed row's More button may disappear with the authoritative
+        // roster snapshot. Keep focus on the app root instead of a stale row,
+        // while mute and move actions return to the control that opened the menu.
+        let return_focus = self.root_focus.clone().or_else(|| {
+            self.friend_menu
+                .as_ref()
+                .and_then(|menu| menu.return_focus.clone())
+        });
         self.close_friend_menu();
         if let Some(id) = id {
             self.remove_friend(&id);
@@ -540,6 +553,8 @@ impl Orange {
             && [
                 menu.menu_focus.as_ref(),
                 menu.mute_focus.as_ref(),
+                menu.move_up_focus.as_ref(),
+                menu.move_down_focus.as_ref(),
                 menu.remove_focus.as_ref(),
             ]
             .into_iter()
@@ -562,6 +577,8 @@ impl Orange {
                 [
                     menu.menu_focus.as_ref(),
                     menu.mute_focus.as_ref(),
+                    menu.move_up_focus.as_ref(),
+                    menu.move_down_focus.as_ref(),
                     menu.remove_focus.as_ref(),
                 ]
                 .into_iter()
@@ -582,6 +599,28 @@ impl Orange {
             self.muted_stream_alert_friend_ids.remove(id);
         }
         self.save_preferences();
+    }
+
+    /// Move one friend to another friend's current position by identity.
+    pub(crate) fn move_friend_to(&mut self, source_id: &str, target_id: &str) -> bool {
+        let Some(account_id) = self.session.as_ref().map(|session| session.id.clone()) else {
+            return false;
+        };
+        let mut order = self
+            .friend_accounts
+            .get(&account_id)
+            .and_then(|account| account.custom_friend_order.clone());
+        if !friend_order::move_to(&mut self.friends, &mut order, source_id, target_id) {
+            return false;
+        }
+        self.friend_accounts
+            .entry(account_id)
+            .or_default()
+            .custom_friend_order = order;
+        self.save_preferences();
+        // Presence revisions depend on the order of IDs in the request.
+        self.refresh_presence_now();
+        true
     }
 
     fn toggle_friend_stream_alerts_from_menu(&mut self) -> Option<FocusHandle> {
@@ -612,13 +651,24 @@ impl Orange {
             .map(|s| (self.server.as_str(), s.token.as_str()));
         match self.friend_sync.poll(self.presence_client.clone(), session) {
             Some(friends::Event::Snapshot) => {
-                let friends: Vec<_> = self
+                let mut friends: Vec<_> = self
                     .friend_sync
                     .snapshot
                     .friends
                     .iter()
                     .map(|contact| contact.profile.clone())
                     .collect();
+                let mut order_changed = false;
+                if let Some(session) = self.session.as_ref() {
+                    let order = &mut self
+                        .friend_accounts
+                        .entry(session.id.clone())
+                        .or_default()
+                        .custom_friend_order;
+                    let previous = order.clone();
+                    friends = friend_order::reconcile(friends, order);
+                    order_changed = *order != previous;
+                }
                 let changed = friends != self.friends;
                 // A friend who was not on the list a poll ago, after the first
                 // sync: somebody accepted, or an acceptance made elsewhere landed.
@@ -633,8 +683,10 @@ impl Orange {
                     .retain(|id, _| self.friends.iter().any(|friend| &friend.id == id));
                 self.friend_offers
                     .retain(|offer| !self.friends.iter().any(|friend| friend.id == offer.id));
-                if changed || !was_synced {
+                if changed || order_changed || !was_synced {
                     self.save_preferences();
+                }
+                if changed || !was_synced {
                     self.refresh_presence_now();
                 }
                 if was_synced
@@ -703,7 +755,7 @@ impl Orange {
             update_status: self.updates.settings_detail(self.copy()),
             presence: fingerprint(|hasher| {
                 for friend in &self.friends {
-                    (&friend.id, self.presence.get(&friend.id)).hash(hasher);
+                    (friend, self.presence.get(&friend.id)).hash(hasher);
                 }
             }),
             presence_error: self.presence_error.clone(),
@@ -989,6 +1041,7 @@ impl Orange {
             picker_scroll: gpui::ScrollHandle::new(),
             settings_scroll: gpui::ScrollHandle::new(),
             friends_scroll: gpui::ScrollHandle::new(),
+            friend_drag_scrolling: false,
             update_collapsed: false,
             choice_motion: None,
             entered: (Screen::Home, false),
@@ -996,7 +1049,7 @@ impl Orange {
             copied_code: None,
             own_codes: preferences.own_codes,
             viewers_seen: 0,
-            friends: account.friends,
+            friends: friend_order::cached(account.friends, &account.custom_friend_order),
             friend_offers: account.suggestions,
             friend_accounts: preferences.friend_accounts,
             legacy_friends: preferences.friends,
@@ -1378,14 +1431,10 @@ impl Orange {
             let mut muted_stream_alert_friend_ids: Vec<String> =
                 self.muted_stream_alert_friend_ids.iter().cloned().collect();
             muted_stream_alert_friend_ids.sort();
-            self.friend_accounts.insert(
-                session.id.clone(),
-                session::AccountFriends {
-                    friends: self.friends.clone(),
-                    suggestions: self.friend_offers.clone(),
-                    muted_stream_alert_friend_ids,
-                },
-            );
+            let account = self.friend_accounts.entry(session.id.clone()).or_default();
+            account.friends = self.friends.clone();
+            account.suggestions = self.friend_offers.clone();
+            account.muted_stream_alert_friend_ids = muted_stream_alert_friend_ids;
         }
         let preferences = session::Preferences {
             quality: self.quality,
@@ -1995,6 +2044,7 @@ mod tests {
             picker_scroll: gpui::ScrollHandle::new(),
             settings_scroll: gpui::ScrollHandle::new(),
             friends_scroll: gpui::ScrollHandle::new(),
+            friend_drag_scrolling: false,
             update_collapsed: false,
             choice_motion: None,
             entered: (Screen::Home, false),
@@ -2054,6 +2104,65 @@ mod tests {
             revision: "r1".into(),
         }];
         assert!(app.digest() != live, "a new request must repaint");
+    }
+
+    #[test]
+    fn account_load_uses_its_own_cached_order_and_clears_previous_presence() {
+        // A second identity must not inherit the first one's ordering or live
+        // indicators, even when both accounts know the same people.
+        let mut app = friend_test_app();
+        app.friend_accounts.insert(
+            "one".into(),
+            session::AccountFriends {
+                friends: vec![friend("a"), friend("b")],
+                custom_friend_order: Some(vec!["b".into(), "a".into()]),
+                ..Default::default()
+            },
+        );
+        app.friend_accounts.insert(
+            "two".into(),
+            session::AccountFriends {
+                friends: vec![friend("a"), friend("b")],
+                ..Default::default()
+            },
+        );
+        app.load_friend_account("one");
+        assert_eq!(app.friends[0].id, "b");
+        app.presence.insert("a".into(), presence::Presence::Full);
+        app.load_friend_account("two");
+        assert_eq!(app.friends[0].id, "a");
+        assert!(app.presence.is_empty());
+        app.load_friend_account("one");
+        assert_eq!(app.friends[0].id, "b");
+    }
+
+    #[test]
+    fn profile_change_is_visible_to_the_tick_digest() {
+        // Presence can refresh a name without changing the relay roster or
+        // live state, and the next tick must still repaint the row.
+        let mut app = friend_test_app();
+        app.friends = vec![friend("42")];
+        let before = app.digest();
+        app.friends[0].name = "Renamed".into();
+        assert!(app.digest() != before);
+    }
+
+    #[test]
+    fn invalid_friend_moves_do_not_touch_account_order_or_presence() {
+        // A stale drag target must not write preferences or disturb an active
+        // presence subscription; these cases return before any file access.
+        let mut app = friend_test_app();
+        app.friends = vec![friend("a"), friend("b")];
+        app.presence.insert("a".into(), presence::Presence::Full);
+        app.presence_revision = Some("revision".into());
+        let before = app.friends.clone();
+        assert!(!app.move_friend_to("a", "a"));
+        assert!(!app.move_friend_to("a", "missing"));
+        assert!(!app.move_friend_to("missing", "b"));
+        assert_eq!(app.friends, before);
+        assert!(app.friend_accounts.is_empty());
+        assert_eq!(app.presence.get("a"), Some(&presence::Presence::Full));
+        assert_eq!(app.presence_revision.as_deref(), Some("revision"));
     }
 
     #[test]
@@ -2491,6 +2600,8 @@ mod tests {
             return_focus: None,
             menu_focus: None,
             mute_focus: None,
+            move_up_focus: None,
+            move_down_focus: None,
             remove_focus: None,
         });
 
@@ -2514,6 +2625,8 @@ mod tests {
             return_focus: None,
             menu_focus: None,
             mute_focus: None,
+            move_up_focus: None,
+            move_down_focus: None,
             remove_focus: None,
         });
 
@@ -2542,6 +2655,8 @@ mod tests {
             return_focus: None,
             menu_focus: None,
             mute_focus: None,
+            move_up_focus: None,
+            move_down_focus: None,
             remove_focus: None,
         });
 
@@ -2563,6 +2678,8 @@ mod tests {
             return_focus: None,
             menu_focus: None,
             mute_focus: None,
+            move_up_focus: None,
+            move_down_focus: None,
             remove_focus: None,
         });
 

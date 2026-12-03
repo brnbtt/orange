@@ -50,8 +50,14 @@ fn state() -> Orange {
     .map(|(id, file)| (id, preview(file)))
     .collect();
     let active_target = Some(windows[1].clone());
-    let friends: Vec<_> = ["fragbyte", "nightshift"]
-        .into_iter()
+    let names: &[&str] = if std::env::var_os("ORANGE_CAPTURE_MANY_FRIENDS").is_some() {
+        &["fragbyte", "nightshift", "respawned", "aimassist", "pixel", "racer", "pilot", "arcade"]
+    } else {
+        &["fragbyte", "nightshift"]
+    };
+    let friends: Vec<_> = names
+        .iter()
+        .copied()
         .map(|name| session::Friend {
             id: format!("demo-{name}"),
             name: name.into(),
@@ -117,6 +123,7 @@ fn state() -> Orange {
         picker_scroll: gpui::ScrollHandle::new(),
         settings_scroll: gpui::ScrollHandle::new(),
         friends_scroll: gpui::ScrollHandle::new(),
+        friend_drag_scrolling: false,
         update_collapsed: false,
         choice_motion: None,
         entered: (Screen::Home, false),
