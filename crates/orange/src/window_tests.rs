@@ -3,8 +3,8 @@
 
 use super::{
     finish_window_startup, join_after_worker_completion, set_taskbar_identity, shutdown_policy,
-    CleanupFailure, CleanupResult, FeedbackKind, FeedbackTarget, PlaybackProfile, PlaybackWindow,
-    ShutdownPolicy, WorkerFinish, APP_USER_MODEL_ID,
+    CleanupFailure, CleanupResult, PlaybackProfile, PlaybackWindow, ShutdownPolicy, WorkerFinish,
+    APP_USER_MODEL_ID,
 };
 use crate::connection::{ConnectionEvent, ConnectionFailure, ConnectionStage};
 use anyhow::anyhow;
@@ -16,9 +16,8 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, IsWindowVisible, SendMessageTimeoutW,
-    GWL_EXSTYLE, HTCLIENT, SMTO_ABORTIFHUNG, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCHITTEST, WS_EX_TOPMOST,
+    GetClientRect, GetWindowLongPtrW, IsWindowVisible, SendMessageTimeoutW, GWL_EXSTYLE, HTCLIENT,
+    SMTO_ABORTIFHUNG, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCHITTEST, WS_EX_TOPMOST,
 };
 
 fn hidden_window(title: &str) -> PlaybackWindow {
@@ -101,15 +100,8 @@ fn pin_message_moves_the_player_in_and_out_of_the_topmost_band() {
 
 #[test]
 fn holding_f11_does_not_toggle_fullscreen_again() {
-    // Holding F11 sent another toggle on each keyboard repeat. Sent input
-    // still drives the real control but must remain silent.
-    let (feedback, mut entries) = tokio::sync::mpsc::channel(2);
-    let owner = PlaybackWindow::spawn_watch(
-        "orange fullscreen key repeat test",
-        PlaybackProfile::FriendViewer { cascade: 0 },
-        Some(feedback),
-    )
-    .unwrap();
+    // Holding F11 sent another toggle on each keyboard repeat.
+    let owner = hidden_window("orange fullscreen key repeat test");
     let handle = owner.handle();
     let hwnd = HWND(handle.hwnd().expect("window did not publish its HWND") as *mut _);
     for (key, previous_state, fullscreen) in [
@@ -130,7 +122,6 @@ fn holding_f11_does_not_toggle_fullscreen_again() {
         };
         assert_ne!(delivered.0, 0);
         assert_eq!(handle.overlay().lock().unwrap().fullscreen, fullscreen);
-        assert!(entries.try_recv().is_err());
     }
     shutdown_hidden(owner);
 }
@@ -286,14 +277,8 @@ fn connection_surface_is_actually_presented_to_the_native_client() {
 }
 
 #[test]
-fn connection_surface_reports_entry_and_closes_before_video_exists() {
-    let (feedback, mut entries) = tokio::sync::mpsc::channel(2);
-    let mut owner = PlaybackWindow::spawn_watch(
-        "orange pre-video close control test",
-        PlaybackProfile::FriendViewer { cascade: 0 },
-        Some(feedback),
-    )
-    .unwrap();
+fn connection_surface_close_control_closes_before_video_exists() {
+    let mut owner = hidden_window("orange pre-video close control test");
     let handle = owner.handle();
     let hwnd = handle.hwnd().expect("window did not publish its HWND");
     handle.begin_connection();
@@ -302,7 +287,7 @@ fn connection_surface_reports_entry_and_closes_before_video_exists() {
     let native = HWND(hwnd as *mut _);
     unsafe { GetClientRect(native, &mut client) }.unwrap();
     let dpi = unsafe { GetDpiForWindow(native) }.max(96) as f32 / 96.0;
-    let mut x = client.right - (38.0 * dpi).round() as i32;
+    let x = client.right - (38.0 * dpi).round() as i32;
     let y = (38.0 * dpi).round() as i32;
     let send_mouse = |msg, x: i32, y: i32| {
         let point = (x as u16 as u32) | ((y as u16 as u32) << 16);
@@ -321,27 +306,12 @@ fn connection_surface_reports_entry_and_closes_before_video_exists() {
         assert_ne!(delivered.0, 0);
         result
     };
+    // The close control must take the click rather than start a window drag.
     let mut screen = POINT { x, y };
     unsafe { ClientToScreen(native, &mut screen) }.ok().unwrap();
-    let mut cursor = POINT::default();
-    if unsafe { GetCursorPos(&mut cursor) }.is_ok() && screen == cursor {
-        x += 1;
-        screen.x += 1;
-    }
-    // Keep this window hidden during the synthetic messages so native input
-    // cannot race the assertions. Hit-testing alone does not report a hover.
     assert_eq!(
         send_mouse(WM_NCHITTEST, screen.x, screen.y),
         HTCLIENT as usize
-    );
-    assert!(entries.try_recv().is_err());
-    send_mouse(WM_MOUSEMOVE, x, y);
-    let entry = entries
-        .try_recv()
-        .expect("connection close hover not reported");
-    assert_eq!(
-        (entry.kind, entry.target),
-        (FeedbackKind::Hover, FeedbackTarget::ConnectionClose)
     );
 
     handle.reveal();
@@ -353,7 +323,6 @@ fn connection_surface_reports_entry_and_closes_before_video_exists() {
     }
 
     assert!(!handle.is_alive());
-    assert!(entries.try_recv().is_err());
     assert_eq!(
         owner.try_shutdown_worker(Duration::from_secs(1)),
         WorkerFinish::Joined(Ok(()))

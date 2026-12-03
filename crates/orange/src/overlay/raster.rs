@@ -1106,26 +1106,18 @@ mod tests {
             assert!(chip.y > close.y + close.h);
             assert!((chip.x + chip.w - close.x - close.w).abs() < 0.1);
             assert!((chip.h / state.scale() - 34.0).abs() < 0.1);
-            assert_eq!(
-                state.hover_feedback_target(chip.x + 1.0, chip.y + 1.0),
-                Some(Control::WatchRoster)
-            );
             state.on_click(chip.x + chip.w / 2.0, chip.y + chip.h / 2.0);
             let expanded = render(&mut state).unwrap();
             assert_eq!(expanded.n_rectangles(), collapsed.n_rectangles() + 1);
             let consent = hit(Control::ShareViewerProfile, &state);
             let fullscreen = hit(Control::Fullscreen, &state);
             assert!(consent.y + consent.h < fullscreen.y);
-            assert_eq!(
-                state.hover_feedback_target(consent.x + 1.0, consent.y + 1.0),
-                Some(Control::ShareViewerProfile)
-            );
             let share = (consent.x + 1.0, consent.y + 1.0);
             assert_eq!(
                 state.on_click(share.0, share.1),
                 Some(super::super::Activation::ShareViewerProfile)
             );
-            // While the request is queued, a second click should not play a cue.
+            // While the request is queued, a second click is not accepted.
             assert_eq!(state.on_click(share.0, share.1), None);
             let mut roster = state.watch_roster.clone().unwrap();
             let enabled = !roster.sharing_profile;
@@ -1327,30 +1319,10 @@ mod tests {
             .find(|hit| hit.control == Control::Mute)
             .unwrap();
         let center = (speaker.x + speaker.w / 2.0, speaker.y + speaker.h / 2.0);
-        assert_eq!(
-            state.hover_feedback_target(center.0, center.1),
-            Some(Control::Mute)
-        );
         state.on_mouse_move(center.0, center.1);
         let open = audio_scrim(&mut state);
         assert!(open.render_rectangle().2 > closed.render_rectangle().2);
         assert_eq!(open.render_rectangle().3, closed.render_rectangle().3);
-        for (control, expected) in [
-            (Control::AudioGap, None),
-            (Control::VolumeTrack, Some(Control::VolumeTrack)),
-        ] {
-            let hit = state
-                .hits
-                .iter()
-                .find(|hit| hit.control == control)
-                .unwrap();
-            // Sample near the gap's edge beside the speaker, before the track.
-            let x = hit.x + state.scale();
-            assert_eq!(
-                state.hover_feedback_target(x, hit.y + hit.h / 2.0),
-                expected
-            );
-        }
 
         let pixels = |rect: &gst_video::VideoOverlayRectangle| {
             let buffer = rect.pixels_unscaled_raw(rect.flags());

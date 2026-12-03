@@ -334,6 +334,7 @@ impl OverlayState {
             .filter(|roster| !roster.others.is_empty() || roster.can_share_profile)
     }
 
+    /// Open or close the co-viewer list. False when there is no list to show.
     pub(crate) fn toggle_watch_roster(&mut self) -> bool {
         if self.displayed_watch_roster().is_none() || self.connection_stage().is_some() {
             return false;
@@ -341,11 +342,7 @@ impl OverlayState {
         self.wake();
         self.watch_roster_open = !self.watch_roster_open;
         self.cache = None;
-        // The W shortcut can wake the overlay at any size, but there is no
-        // actionable roster affordance in a layout too small to draw it.
-        self.hits
-            .iter()
-            .any(|hit| hit.control == Control::WatchRoster)
+        true
     }
 
     pub(crate) fn take_share_viewer_profile_request(&mut self) -> Option<bool> {
@@ -371,22 +368,6 @@ impl OverlayState {
             .iter()
             .find(|h| h.contains(x, y) && (visible || !h.control.is_roster()))
             .copied()
-    }
-
-    /// Hit geometry shared with mouse input. The audio corridor keeps the
-    /// slider open but has no affordance; the status chip expands on hover.
-    pub(crate) fn hover_feedback_target(&self, x: f32, y: f32) -> Option<Control> {
-        let control = self.hit_at(x, y, self.visible())?.control;
-        match control {
-            Control::AudioGap => None,
-            Control::ShareViewerProfile
-                if self.share_viewer_profile_requested.is_some()
-                    || self.shareable_watch_roster().is_none() =>
-            {
-                None
-            }
-            _ => Some(control),
-        }
     }
 
     fn shareable_watch_roster(&self) -> Option<&WatchRoster> {

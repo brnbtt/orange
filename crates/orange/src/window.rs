@@ -40,7 +40,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::connection::{ConnectionEvent, ConnectionTracker, ConnectionTransition};
-use crate::overlay::Control;
 
 mod connection_surface;
 mod native;
@@ -107,73 +106,6 @@ const ASPECT_MESSAGE: u32 = WM_APP + 2;
 const CONNECTION_MESSAGE: u32 = WM_APP + 3;
 const PIN_MESSAGE: u32 = WM_APP + 4;
 const WORKER_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
-type FeedbackSender = tokio::sync::mpsc::Sender<PlaybackFeedback>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PlaybackFeedback {
-    pub(crate) at: Instant,
-    pub(crate) kind: FeedbackKind,
-    pub(crate) target: FeedbackTarget,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FeedbackKind {
-    Hover,
-    Press,
-}
-
-impl FeedbackKind {
-    pub(crate) fn marker(self) -> &'static str {
-        match self {
-            Self::Hover => "[watch-hover]",
-            Self::Press => "[watch-press]",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FeedbackTarget {
-    ConnectionClose,
-    Close,
-    Mute,
-    Volume,
-    Pin,
-    Fullscreen,
-    Stats,
-    Roster,
-    ShareProfile,
-}
-
-impl FeedbackTarget {
-    fn from_overlay(control: Control) -> Option<Self> {
-        Some(match control {
-            Control::Close => Self::Close,
-            Control::Mute => Self::Mute,
-            Control::VolumeTrack => Self::Volume,
-            Control::Pin => Self::Pin,
-            Control::Fullscreen => Self::Fullscreen,
-            Control::Stats => Self::Stats,
-            Control::WatchRoster => Self::Roster,
-            Control::ShareViewerProfile => Self::ShareProfile,
-            Control::AudioGap => return None,
-        })
-    }
-
-    /// Fixed stdout identifiers recognised by the desktop supervisor.
-    pub(crate) fn marker_key(self) -> &'static str {
-        match self {
-            Self::ConnectionClose => "connection-close",
-            Self::Close => "close",
-            Self::Mute => "mute",
-            Self::Volume => "volume",
-            Self::Pin => "pin",
-            Self::Fullscreen => "fullscreen",
-            Self::Stats => "stats",
-            Self::Roster => "roster",
-            Self::ShareProfile => "share-profile",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaybackProfile {
@@ -374,15 +306,7 @@ impl NativeWindowState {
 impl PlaybackWindow {
     /// Create a playback window and run its message loop on a dedicated thread.
     pub fn spawn(title: &str, profile: PlaybackProfile) -> Result<Self> {
-        Self::spawn_with_envelope(title, profile, profile.envelope(), None)
-    }
-
-    pub(crate) fn spawn_watch(
-        title: &str,
-        profile: PlaybackProfile,
-        feedback: Option<FeedbackSender>,
-    ) -> Result<Self> {
-        Self::spawn_with_envelope(title, profile, profile.envelope(), feedback)
+        Self::spawn_with_envelope(title, profile, profile.envelope())
     }
 
     /// The design harness can request a particular shell size while retaining
@@ -392,7 +316,6 @@ impl PlaybackWindow {
             title,
             PlaybackProfile::FriendViewer { cascade: 0 },
             (width, height),
-            None,
         )
     }
 
@@ -400,7 +323,6 @@ impl PlaybackWindow {
         title: &str,
         profile: PlaybackProfile,
         envelope: (i32, i32),
-        feedback: Option<FeedbackSender>,
     ) -> Result<Self> {
         let connection = Arc::new(ConnectionTracker::default());
         let mut state = crate::overlay::OverlayState::with_connection(profile, connection.clone());
@@ -414,7 +336,6 @@ impl PlaybackWindow {
             overlay.clone(),
             connection.clone(),
             native.clone(),
-            feedback,
         )?;
         Ok(Self {
             handle: PlaybackWindowHandle {
