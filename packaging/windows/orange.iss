@@ -31,6 +31,10 @@ AllowCancelDuringInstall=no
 SetupLogging=yes
 CloseApplications=force
 RestartApplications=no
+; Ask Explorer to reload icons when setup finishes. An update replaces the exe
+; at the same path, and without this the taskbar pin and Start entry can keep
+; showing the previous version's cached icon.
+ChangesAssociations=yes
 
 [Files]
 Source: "..\..\target\release\orange.exe"; DestDir: "{app}"; Flags: ignoreversion

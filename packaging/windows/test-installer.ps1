@@ -9,6 +9,7 @@ $checks = [ordered]@{
     "ready page disabled" = 'DisableReadyPage=yes'
     "finished page disabled" = 'DisableFinishedPage=yes'
     "force close support" = 'CloseApplications=force'
+    "icon cache refreshed on update" = 'ChangesAssociations=yes'
     "updater installed" = 'Source: "\.\.\\\.\.\\target\\release\\orange-updater\.exe"'
     "app-local VC runtime" = 'Source: "\.\.\\\.\.\\target\\package\\vcruntime140\.dll"; DestDir: "\{app\}"'
     "MIT license installed" = 'Source: "\.\.\\\.\.\\LICENSE"; DestDir: "\{app\}"'
