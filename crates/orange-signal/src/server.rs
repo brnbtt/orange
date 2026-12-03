@@ -235,10 +235,11 @@ struct StartResponse {
 }
 
 async fn auth_start(State(app): State<AppState>) -> impl IntoResponse {
-    match app.auth.start().await {
+    let response = match app.auth.start().await {
         Ok((url, state)) => Json(StartResponse { url, state }).into_response(),
         Err(err) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response(),
-    }
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response)
 }
 
 #[derive(Deserialize)]
@@ -254,22 +255,28 @@ async fn auth_callback(
     State(app): State<AppState>,
     Query(params): Query<CallbackParams>,
 ) -> Response {
-    if let Some(error) = params.error {
+    if params.error.is_some() {
         if let Some(state) = params.state.as_deref() {
             app.auth.fail(state).await;
         }
-        return auth_page("Login cancelled", &error);
+        return auth_page(
+            "Discord sign-in cancelled",
+            "You can close this tab and try again in Orange.",
+        );
     }
     let (Some(code), Some(state)) = (params.code, params.state) else {
-        return auth_page("Login failed", "Discord did not return a code.");
+        return auth_page("Discord sign-in failed", "Discord did not return a code.");
     };
 
     match app.auth.complete(&state, &code).await {
-        Ok(identity) => auth_page(
-            &format!("Signed in as {}", identity.name),
-            "You can close this tab and go back to orange.",
+        Ok(_) => auth_page(
+            "Signed in to Orange",
+            "You can close this tab and return to the desktop app.",
         ),
-        Err(err) => auth_page("Login failed", &err.to_string()),
+        Err(_) => auth_page(
+            "Discord sign-in failed",
+            "Return to Orange and start sign-in again.",
+        ),
     }
 }
 
@@ -309,7 +316,7 @@ async fn auth_poll(
         PollResult::Failed(message) => PollBody::Failed { message },
         PollResult::Unknown => PollBody::Unknown,
     };
-    Json(body)
+    ([(header::CACHE_CONTROL, "no-store")], Json(body))
 }
 
 /// Cap on ids per presence query. Far above any plausible friend list, but it
@@ -736,17 +743,16 @@ async fn handle_socket(socket: WebSocket, app: AppState, usage: Option<Arc<crate
     }
 }
 
-/// Minimal styled page for the browser leg of the login.
+/// A fixed status page for the browser leg of the login. Request text and
+/// profile fields belong in the app, where the desktop client polls for them.
 ///
 /// The palette is the app's, so the tab that opens mid-sign-in does not look
 /// like somebody else's site. The faces are the system's: the CSP on this
 /// response is `default-src 'none'`, and widening it to fetch a webfont for
 /// two seconds of copy is not a trade worth making.
-fn page(title: &str, body: &str) -> String {
-    let title = escape_html(title);
-    let body = escape_html(body);
+fn page(title: &'static str, body: &'static str) -> String {
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><title>orange</title>
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Orange · Discord sign-in</title>
 <style>
  body{{background:#070708;color:#e6e0d1;font:15px/1.6 system-ui,sans-serif;
       display:grid;place-items:center;height:100vh;margin:0;text-align:center}}
@@ -757,27 +763,21 @@ fn page(title: &str, body: &str) -> String {
     )
 }
 
-fn auth_page(title: &str, body: &str) -> Response {
+fn auth_page(title: &'static str, body: &'static str) -> Response {
     (
         [
             (
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::HeaderName::from_static("x-robots-tag"), "noindex, nofollow"),
         ],
         Html(page(title, body)),
     )
         .into_response()
-}
-
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 #[cfg(test)]
@@ -869,7 +869,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_callback_escapes_untrusted_html_and_sets_csp() {
+    async fn oauth_callback_never_displays_request_text_and_prevents_caching() {
         let app = router(AppState {
             rooms: Default::default(),
             auth: crate::auth::Auth::new(None),
@@ -877,7 +877,7 @@ mod tests {
         });
         let response = app
             .oneshot(
-                Request::get("/auth/callback?error=%3Cscript%3Ealert%281%29%3C%2Fscript%3E")
+                Request::get("/auth/callback?error=unexpected-request-text&code=sample-code&state=sample-state")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -885,13 +885,37 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(response
-            .headers()
-            .contains_key(header::CONTENT_SECURITY_POLICY));
+        let headers = response.headers();
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers["x-robots-tag"], "noindex, nofollow");
+        assert!(headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("form-action 'none'"));
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(!html.contains("<script>"));
-        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("Discord sign-in cancelled"));
+        for value in ["unexpected-request-text", "sample-code", "sample-state"] {
+            assert!(!html.contains(value));
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_start_and_poll_responses_do_not_allow_caching() {
+        let app = router(AppState {
+            rooms: Default::default(),
+            auth: crate::auth::Auth::new(None),
+            social: crate::social::Social::new(None),
+        });
+        for path in ["/auth/start", "/auth/poll?state=unknown"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
     }
 
     #[tokio::test]
