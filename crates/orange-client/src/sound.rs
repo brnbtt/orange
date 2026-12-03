@@ -393,6 +393,21 @@ mod tests {
     }
 
     #[test]
+    fn every_strike_releases_before_its_internal_cutoff() {
+        // The WAV tail fades to silence, but individual notes used to stop at
+        // 90 ms mid-cycle, producing a step inside overlapping phrases.
+        for (name, score) in every_score() {
+            for note in score.notes {
+                let end = samples_for_ms(note.at_ms) + samples_for_ms(note.end_ms() - note.at_ms);
+                let mut dry = vec![0.0; end + 1];
+                note.mix(&mut dry);
+                let jump = (dry[end] - dry[end - 1]).abs();
+                assert!(jump < 0.00001, "{name} {} Hz jump={jump}", note.hz);
+            }
+        }
+    }
+
+    #[test]
     fn nothing_clips_and_everything_is_heard() {
         for (name, wave) in every_wave() {
             let peak = peak(&samples(wave));
@@ -552,6 +567,128 @@ mod tests {
         assert!(play_wave(Cue::Live.wave(), 1.0));
         std::thread::sleep(Duration::from_millis(1_500));
         assert!(mixer::available(), "the mixer fell back to PlaySound");
+    }
+
+    #[test]
+    #[ignore = "requires GStreamer process loopback and plays cues on the default audio device"]
+    fn rapid_cues_are_captured_from_windows_output() {
+        // Capture the process output, not merely the samples fed to waveOut.
+        // Run alone: cargo test -p orange-client rapid_cues_are_captured -- --ignored --nocapture
+        use std::process::{Command, Stdio};
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("output.raw");
+        assert!(play_wave(UiCue::Select.wave(), 1.0));
+        std::thread::sleep(Duration::from_millis(150));
+        let mut capture = Command::new("gst-launch-1.0.exe")
+            .args([
+                "wasapi2src",
+                "loopback=true",
+                "loopback-mode=include-process-tree",
+                &format!("loopback-target-pid={}", std::process::id()),
+                "!",
+                "audioconvert",
+                "!",
+                "audioresample",
+                "!",
+                "audio/x-raw,format=S16LE,rate=44100,channels=1,layout=interleaved",
+                "!",
+                "filesink",
+                "buffer-mode=unbuffered",
+                "location=output.raw",
+            ])
+            .current_dir(directory.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("gst-launch-1.0 must be on PATH");
+        std::thread::sleep(Duration::from_millis(800));
+        let before = mixer::output_stats();
+        let mut played = true;
+        for _ in 0..5 {
+            played &= play_wave(UiCue::Select.wave(), 1.0);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        played &= play_wave(Cue::Live.wave(), 1.0);
+        std::thread::sleep(Duration::from_millis(1_500));
+        let after = mixer::output_stats();
+        let _ = capture.kill();
+        let result = capture.wait_with_output().unwrap();
+        let bytes = std::fs::read(output).unwrap_or_default();
+        let captured: Vec<i16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
+            .collect();
+        let peak = peak(&captured);
+        let max_step = captured
+            .windows(2)
+            .map(|pair| (i32::from(pair[1]) - i32::from(pair[0])).abs())
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "captured {} samples, peak={peak}, max_step={max_step}, stdout={}, stderr={}",
+            captured.len(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(played);
+        assert!(mixer::available(), "the mixer fell back to PlaySound");
+        eprintln!("waveOut sessions/fully drained queues: {before:?} -> {after:?}");
+        assert!(
+            before.0 > 0 && after.0 == before.0,
+            "device restarted during rapid cues"
+        );
+        assert!(peak > 100, "no audible process output was captured");
+        let reference = samples(Cue::Live.wave());
+        let start = samples_for_ms(140);
+        let end = samples_for_ms(260);
+        let expected_energy: f64 = (start..end)
+            .step_by(13)
+            .map(|index| f64::from(reference[index]).powi(2))
+            .sum();
+        let mut best = (0, 0.0_f64);
+        for offset in 0..captured.len().saturating_sub(reference.len()) {
+            let mut dot = 0.0;
+            let mut energy = 0.0;
+            for index in (start..end).step_by(13) {
+                let expected = f64::from(reference[index]);
+                let heard = f64::from(captured[offset + index]);
+                dot += expected * heard;
+                energy += heard * heard;
+            }
+            if energy > 1_000_000.0 {
+                let correlation = dot / (energy * expected_energy).sqrt();
+                if correlation > best.1 {
+                    best = (offset, correlation);
+                }
+            }
+        }
+        eprintln!(
+            "Live capture alignment={} samples, correlation={:.3}",
+            best.0, best.1
+        );
+        assert!(
+            best.1 > 0.7,
+            "could not identify Live in the output capture"
+        );
+        for ms in [90, 180, 270] {
+            let center = best.0 + samples_for_ms(ms);
+            assert!(center >= 8 && center + 9 <= captured.len());
+            let step = captured[center - 8..center + 9]
+                .windows(2)
+                .map(|pair| (i32::from(pair[1]) - i32::from(pair[0])).abs())
+                .max()
+                .unwrap();
+            eprintln!("Live {ms}ms cutoff neighbourhood max step={step}");
+            if ms == 180 {
+                // This note ends after the last selection has finished. The
+                // original waveform's hard cutoff survived Windows output;
+                // scale the tolerance by captured volume for different devices.
+                let tolerance = (f32::from(peak) * 0.035) as i32 + 3;
+                assert!(step <= tolerance, "output cutoff step {step} > {tolerance}");
+            }
+        }
     }
 
     #[test]

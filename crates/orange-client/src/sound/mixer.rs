@@ -65,6 +65,18 @@ static VOICES: Mutex<Vec<Voice>> = Mutex::new(Vec::new());
 static WAKE: Condvar = Condvar::new();
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static WORKER: OnceLock<bool> = OnceLock::new();
+#[cfg(test)]
+static DEVICE_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static EMPTY_QUEUES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn output_stats() -> (usize, usize) {
+    (
+        DEVICE_SESSIONS.load(Ordering::Relaxed),
+        EMPTY_QUEUES.load(Ordering::Relaxed),
+    )
+}
 
 /// Whether the mixer can play; false once the device has refused to open,
 /// and the caller should fall back to `PlaySound`.
@@ -84,6 +96,12 @@ pub(super) fn play(pcm: &'static [u8], gain: f32) -> bool {
         return false;
     }
     let mut voices = VOICES.lock().unwrap_or_else(|error| error.into_inner());
+    enqueue(&mut voices, pcm, gain);
+    WAKE.notify_one();
+    true
+}
+
+fn enqueue(voices: &mut Vec<Voice>, pcm: &'static [u8], gain: f32) {
     for voice in voices
         .iter_mut()
         .filter(|voice| voice.identity() == pcm.as_ptr())
@@ -96,14 +114,16 @@ pub(super) fn play(pcm: &'static [u8], gain: f32) -> bool {
             oldest.fade();
         }
     }
+    // Requests can arrive faster than the worker opens or refills the device.
+    // A superseded voice that has never been mixed is silent, so discard it
+    // instead of accumulating an unbounded queue of inaudible fade-outs.
+    voices.retain(|voice| voice.position != 0 || voice.fading.is_none());
     voices.push(Voice {
         pcm,
         position: 0,
         gain,
         fading: None,
     });
-    WAKE.notify_one();
-    true
 }
 
 fn run() {
@@ -129,7 +149,15 @@ fn run() {
 /// Returns whether anything was audible.
 fn mix(out: &mut [i16]) -> bool {
     let mut sum = [0.0_f32; BLOCK];
-    let mut voices = VOICES.lock().unwrap_or_else(|error| error.into_inner());
+    let audible = {
+        let mut voices = VOICES.lock().unwrap_or_else(|error| error.into_inner());
+        mix_voices(&mut voices, &mut sum)
+    };
+    write_mix(out, &sum);
+    audible
+}
+
+fn mix_voices(voices: &mut Vec<Voice>, sum: &mut [f32; BLOCK]) -> bool {
     for voice in voices.iter_mut() {
         for slot in sum.iter_mut() {
             let byte = voice.position * 2;
@@ -148,12 +176,13 @@ fn mix(out: &mut [i16]) -> bool {
         }
     }
     voices.retain(|voice| !voice.finished());
-    let audible = !voices.is_empty() || sum.iter().any(|sample| *sample != 0.0);
-    drop(voices);
+    !voices.is_empty() || sum.iter().any(|sample| *sample != 0.0)
+}
+
+fn write_mix(out: &mut [i16], sum: &[f32; BLOCK]) {
     for (out, sample) in out.iter_mut().zip(sum) {
-        *out = (limit(sample) * 32_767.0) as i16;
+        *out = (limit(*sample) * 32_767.0) as i16;
     }
-    audible
 }
 
 /// Transparent below 0.8 of full scale, then bending smoothly toward 1.0, so
@@ -200,6 +229,8 @@ fn stream() -> bool {
             let _ = CloseHandle(event);
             return false;
         }
+        #[cfg(test)]
+        DEVICE_SESSIONS.fetch_add(1, Ordering::Relaxed);
 
         let mut buffers: Vec<Box<[i16; BLOCK]>> =
             (0..BLOCKS).map(|_| Box::new([0; BLOCK])).collect();
@@ -217,6 +248,10 @@ fn stream() -> bool {
         let mut silent = 0;
         while silent < IDLE_BLOCKS {
             let _ = WaitForSingleObject(event, 100);
+            #[cfg(test)]
+            if headers.iter().all(|header| header.dwFlags & WHDR_DONE != 0) {
+                EMPTY_QUEUES.fetch_add(1, Ordering::Relaxed);
+            }
             for (header, buffer) in headers.iter_mut().zip(buffers.iter_mut()) {
                 if header.dwFlags & WHDR_DONE == 0 {
                     continue;
@@ -243,7 +278,14 @@ fn stream() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Cue, UiCue};
     use super::*;
+
+    fn mix_for_test(voices: &mut Vec<Voice>, out: &mut [i16]) {
+        let mut sum = [0.0; BLOCK];
+        mix_voices(voices, &mut sum);
+        write_mix(out, &sum);
+    }
 
     #[test]
     fn the_limiter_is_transparent_for_one_cue_and_never_exceeds_full_scale() {
@@ -270,5 +312,87 @@ mod tests {
         voice.fade();
         assert_eq!(voice.fading, Some(HANDOFF));
         assert!(!voice.finished());
+    }
+
+    #[test]
+    fn rapid_overlaps_keep_internal_strike_transitions_smooth() {
+        // Five fast presses followed by Live exposed note cutoffs inside the
+        // mix even though the beginning and end of every WAV were silent.
+        let select = &UiCue::Select.wave()[44..];
+        let live = &Cue::Live.wave()[44..];
+        let mut voices = Vec::new();
+        let mut mixed = Vec::new();
+        for block_index in 0..85 {
+            if [0, 6, 12, 18, 24].contains(&block_index) {
+                enqueue(&mut voices, select, 1.0);
+            }
+            if block_index == 30 {
+                enqueue(&mut voices, live, 1.0);
+            }
+            let mut block = [0; BLOCK];
+            mix_for_test(&mut voices, &mut block);
+            mixed.extend_from_slice(&block);
+        }
+        // Check the repeated-cue handoffs as well as the internal note ends.
+        for ms in [60, 120, 180, 240, 300, 330, 390, 480, 570] {
+            let index = super::super::synth::samples_for_ms(ms);
+            let step = (i32::from(mixed[index]) - i32::from(mixed[index - 1])).abs();
+            assert!(step < 100, "{ms} ms transition stepped by {step}");
+        }
+        let first_live_block = &mixed[30 * BLOCK..31 * BLOCK];
+        assert!(first_live_block.iter().any(|sample| sample.abs() > 2_000));
+        assert!(mixed.iter().all(|sample| sample.saturating_abs() < 26_000));
+    }
+
+    #[test]
+    fn replacing_an_audible_voice_preserves_continuity_and_starts_the_new_cue() {
+        // A replacement may not hard-stop the sample already being played,
+        // but the new strike must start in the very next block.
+        static STEADY: [u8; 4_000] = [0x20; 4_000];
+        let select = &UiCue::Select.wave()[44..];
+        let mut voices = Vec::new();
+        enqueue(&mut voices, &STEADY, 1.0);
+        let mut previous = [0; BLOCK];
+        mix_for_test(&mut voices, &mut previous);
+        // Fill the active voice slots so the steady voice is faded as oldest.
+        for cue in [
+            UiCue::Open,
+            UiCue::Back,
+            UiCue::Confirm,
+            UiCue::Copied,
+            UiCue::MenuOpen,
+        ] {
+            enqueue(&mut voices, &cue.wave()[44..], 1.0);
+        }
+        enqueue(&mut voices, select, 1.0);
+        let mut next = [0; BLOCK];
+        mix_for_test(&mut voices, &mut next);
+        assert!((i32::from(next[0]) - i32::from(previous[BLOCK - 1])).abs() <= 2);
+        assert!(voices
+            .iter()
+            .any(|voice| voice.identity() == select.as_ptr() && voice.position == BLOCK));
+        assert!(!voices
+            .iter()
+            .any(|voice| voice.identity() == STEADY.as_ptr()));
+    }
+
+    #[test]
+    fn a_flood_before_the_next_refill_keeps_voices_bounded() {
+        // Even when the device is slow to open, superseded voices that have
+        // never sounded must not accumulate indefinitely as fade-outs.
+        let mut voices = Vec::new();
+        for cue in UiCue::ALL.into_iter().take(MAX_VOICES) {
+            enqueue(&mut voices, &cue.wave()[44..], 1.0);
+        }
+        mix_for_test(&mut voices, &mut [0; BLOCK]);
+        for index in 0..10_000 {
+            let cue = UiCue::ALL[index % UiCue::ALL.len()];
+            enqueue(&mut voices, &cue.wave()[44..], 1.0);
+            assert!(voices.len() <= MAX_VOICES * 2);
+        }
+        let newest = &UiCue::ALL[9_999 % UiCue::ALL.len()].wave()[44..];
+        assert_eq!(voices.last().unwrap().identity(), newest.as_ptr());
+        mix_for_test(&mut voices, &mut [0; BLOCK]);
+        assert!(voices.len() <= MAX_VOICES);
     }
 }

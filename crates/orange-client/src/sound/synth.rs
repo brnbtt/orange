@@ -38,6 +38,9 @@ const BEND: f32 = 0.16;
 /// The felt tip: a few milliseconds of soft, low-passed noise at contact.
 const FELT: f32 = 0.18;
 const LENGTH_MS: u32 = 90;
+/// A strike is cut off at 90 ms even though its fundamental is still ringing.
+/// Taper only the end so that cutoff does not introduce a click inside a cue.
+const RELEASE_MS: u32 = 12;
 /// A raised-cosine onset, long enough that no strike starts with a step.
 const ONSET_S: f32 = 0.0012;
 
@@ -49,6 +52,7 @@ impl Knock {
     pub(super) fn mix(&self, out: &mut [f32]) {
         let start = samples_for_ms(self.at_ms);
         let length = samples_for_ms(LENGTH_MS);
+        let release = samples_for_ms(RELEASE_MS);
         let Some(out) = out.get_mut(start..(start + length).min(out.len())) else {
             return;
         };
@@ -69,7 +73,13 @@ impl Knock {
             value += BODY.0 * (-t / BODY.1).exp() * body.sin();
             felt += 0.25 * (white(&mut seed) - felt);
             value += FELT * felt * (-t / 0.0025).exp();
-            *sample += self.level * onset(t) * value;
+            let release_gain = if index < length - release {
+                1.0
+            } else {
+                let remaining = (length - 1 - index) as f32 / (release - 1) as f32;
+                0.5 - 0.5 * (std::f32::consts::PI * remaining).cos()
+            };
+            *sample += self.level * onset(t) * release_gain * value;
         }
     }
 }

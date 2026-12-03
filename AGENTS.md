@@ -21,6 +21,7 @@ Start every session with:
 ```powershell
 $git = Get-ChildItem "$env:LOCALAPPDATA\Temp\opencode" -Filter git.exe -Recurse -Depth 4 |
        Select-Object -First 1 -ExpandProperty FullName
+if (-not $git) { $git = "$env:ProgramFiles\Git\cmd\git.exe" }
 & $git -C C:\Users\brnbt\DEV\orange fetch origin main
 & $git -C C:\Users\brnbt\DEV\orange rev-list --count HEAD..origin/main   # 0, or you are behind
 ```
@@ -29,7 +30,7 @@ $git = Get-ChildItem "$env:LOCALAPPDATA\Temp\opencode" -Filter git.exe -Recurse 
 
 | Tool | Where | Notes |
 | --- | --- | --- |
-| `git` | portable MinGit under `%LOCALAPPDATA%\Temp\opencode\mingit-*\git\cmd\git.exe` | **Not on `PATH`.** `Get-Command git` fails. Discover it with the snippet above rather than hardcoding a version. |
+| `git` | portable MinGit under `%LOCALAPPDATA%\Temp\opencode\mingit-*\git\cmd\git.exe`, or `%ProgramFiles%\Git\cmd\git.exe` | **Not on `PATH`.** The portable copy can be removed; use the discovery and fallback above. |
 | Inno Setup 6 | `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe` | Not on `PATH` and not under Program Files. `package.ps1` finds it itself, so never gate on `Get-Command iscc`. |
 | GStreamer | `%LOCALAPPDATA%\Programs\gstreamer\1.0\msvc_x86_64` | Dot-source `dev.ps1` first or every `cargo` command fails in `gobject-sys`. |
 | `az`, `gh` | on `PATH` | Both already authenticated. |
@@ -44,6 +45,12 @@ Microsoft Store alias. The interpreter at
 `vtracer-env` interpreter earlier notes pointed to no longer exists. Build the
 prepared fixture with its own `CARGO_TARGET_DIR` so the patched entry point
 never lands in your worktree's normal build.
+
+When launching `gst-launch-1.0.exe` from Rust with `filesink location=<absolute
+Windows path>`, the pipeline parser treated the backslashes as escapes and wrote
+the recording into the process working directory under a mangled name, without
+an error. For disposable capture files, set the child's working directory to a
+temporary directory and pass a relative `location=output.raw` instead.
 
 Do not run `git add -A` in the root checkout. `.agents/` and `skills-lock.json`
 are untracked and **not** ignored, so a blanket add sweeps the whole local skill
