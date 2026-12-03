@@ -7,6 +7,101 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
 
+#[tokio::test]
+async fn watching_receives_the_host_portrait_not_the_viewers_profile() {
+    // StreamInfo identifies the authenticated host; a later normalized host
+    // portrait must reach that same room without waiting for media negotiation.
+    let rooms = Rooms::default();
+    let auth = auth::Auth::new(None);
+    for (token, id, name) in [
+        ("host-token", "100", "Host"),
+        ("viewer-token", "200", "Viewer"),
+    ] {
+        auth.insert_session_for_test(
+            token,
+            Identity {
+                id: id.into(),
+                name: name.into(),
+                avatar_url: None,
+            },
+        )
+        .await;
+    }
+    let app = server::router(server::AppState {
+        rooms: rooms.clone(),
+        auth,
+        social: crate::social::Social::new(None),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut host = crate::connect(&url).await.unwrap();
+    host.outgoing
+        .send(Signal::Authenticate {
+            session: "host-token".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::Authenticated { .. }
+    ));
+    host.outgoing
+        .send(Signal::Host { visible_to: vec![] })
+        .unwrap();
+    let Signal::Hosting { code, .. } = receive_client_signal(&mut host).await else {
+        panic!("expected room")
+    };
+
+    let mut viewer = crate::connect(&url).await.unwrap();
+    viewer
+        .outgoing
+        .send(Signal::Authenticate {
+            session: "viewer-token".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        receive_client_signal(&mut viewer).await,
+        Signal::Authenticated { .. }
+    ));
+    viewer
+        .outgoing
+        .send(Signal::Join {
+            code: code.clone(),
+            watch_roster: true,
+        })
+        .unwrap();
+    let Signal::StreamInfo {
+        host_id, host_name, ..
+    } = receive_client_signal(&mut viewer).await
+    else {
+        panic!("expected stream info")
+    };
+    assert_eq!(host_id.as_deref(), Some("100"));
+    assert_eq!(host_name.as_deref(), Some("Host"));
+    let Signal::WatchRoster { roster } = receive_client_signal(&mut viewer).await else {
+        panic!("expected roster")
+    };
+    assert!(roster.host_portrait.is_none());
+
+    {
+        let mut table = rooms.lock().await;
+        let room = table.get_mut(&code).unwrap();
+        let owner = room.host.clone().unwrap();
+        room.set_host_portrait(&owner, "/".repeat(3072));
+    }
+    let Signal::WatchRoster { roster } = receive_client_signal(&mut viewer).await else {
+        panic!("expected portrait update")
+    };
+    assert_eq!(
+        roster.host_portrait.as_deref(),
+        Some("/".repeat(3072).as_str())
+    );
+    assert!(roster.others.is_empty());
+    viewer.close().await;
+    host.close().await;
+    server.abort();
+}
+
 #[test]
 fn hosting_collision_preserves_live_room_and_uses_next_code() {
     let (messages, _rx) = mpsc::channel(1);
@@ -1099,7 +1194,8 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
         WatchRoster {
             others: vec![],
             can_share_profile: false,
-            sharing_profile: false
+            sharing_profile: false,
+            host_portrait: None,
         }
     );
     assert!(matches!(
@@ -1112,7 +1208,8 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
         WatchRoster {
             others: vec![None],
             can_share_profile: true,
-            sharing_profile: false
+            sharing_profile: false,
+            host_portrait: None,
         }
     );
     assert_eq!(roster(&mut guest).await.others, vec![None]);
@@ -1149,7 +1246,8 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
         WatchRoster {
             others: vec![None],
             can_share_profile: true,
-            sharing_profile: true
+            sharing_profile: true,
+            host_portrait: None,
         }
     );
     let signal = receive_client_signal(&mut guest).await;
@@ -1172,6 +1270,7 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
                 })],
                 can_share_profile: true,
                 sharing_profile: true,
+                host_portrait: None,
             },
         },
         Signal::Ice {

@@ -172,6 +172,7 @@ pub struct OverlayState {
     roster_left_at: Option<Instant>,
     share_viewer_profile_requested: Option<bool>,
     pub host: Option<String>,
+    pub(crate) host_portrait: Option<Arc<tiny_skia::Pixmap>>,
     pub fps: Option<f64>,
     pub bitrate_kbps: Option<u32>,
     connection: Arc<crate::connection::ConnectionTracker>,
@@ -199,6 +200,8 @@ pub struct OverlayState {
     /// The joining ring's fill at the native surface's last paint, so the
     /// reveal over the first frames continues it instead of restarting.
     pub(crate) joining_progress: f32,
+    /// The portrait actually painted on the native surface before handoff.
+    pub(crate) joining_portrait: Option<Arc<tiny_skia::Pixmap>>,
     /// Set by the sink's first present; see `watch_presents`.
     presented: Arc<std::sync::atomic::AtomicBool>,
     reveal: Reveal,
@@ -316,6 +319,7 @@ impl OverlayState {
             roster_left_at: None,
             share_viewer_profile_requested: None,
             host: None,
+            host_portrait: None,
             fps: None,
             bitrate_kbps: None,
             connection,
@@ -336,6 +340,7 @@ impl OverlayState {
             cache: None,
             pinned: false,
             joining_progress: 0.0,
+            joining_portrait: None,
             presented: Arc::default(),
             reveal: Reveal::default(),
         }
@@ -615,12 +620,34 @@ impl OverlayState {
         self.shown_at = now;
     }
 
-    pub(crate) fn set_watch_roster(&mut self, mut roster: Option<WatchRoster>) {
+    /// Returns whether the host portrait changed and the joining window needs paint.
+    pub(crate) fn set_watch_roster(&mut self, mut roster: Option<WatchRoster>) -> bool {
         if let Some(roster) = &mut roster {
             roster.others.truncate(MAX_CO_VIEWERS);
         }
         if self.watch_roster == roster {
-            return;
+            return false;
+        }
+        let portrait = roster
+            .as_ref()
+            .and_then(|roster| roster.host_portrait.as_deref());
+        let previous = self
+            .watch_roster
+            .as_ref()
+            .and_then(|roster| roster.host_portrait.as_deref());
+        let portrait_changed = portrait != previous;
+        if portrait_changed {
+            self.host_portrait = portrait
+                .and_then(circular_avatar)
+                .filter(|photo| {
+                    photo
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[3] != 0)
+                })
+                .map(Arc::new);
         }
         self.watch_avatars = roster.as_ref().map_or_else(Vec::new, |roster| {
             roster
@@ -640,6 +667,7 @@ impl OverlayState {
             }
         }
         self.cache = None;
+        portrait_changed
     }
 
     fn displayed_watch_roster(&self) -> Option<&WatchRoster> {
@@ -942,6 +970,37 @@ mod tests {
     use super::*;
     use crate::connection::ConnectionEvent;
 
+    #[test]
+    fn host_portrait_accepts_only_visible_bounded_rgba_and_reuses_it_across_roster_changes() {
+        // The relay sends sanitized pixels, not an image URL. A malformed,
+        // truncated or fully transparent payload must leave the initial visible.
+        let mut state = state();
+        let mut roster = WatchRoster {
+            others: vec![],
+            can_share_profile: false,
+            sharing_profile: false,
+            host_portrait: Some("/".repeat(3072).into()),
+        };
+        assert!(state.set_watch_roster(Some(roster.clone())));
+        let portrait = state.host_portrait.as_ref().unwrap().clone();
+        assert_eq!(portrait.pixel(0, 0).unwrap().alpha(), 0);
+        assert_eq!(portrait.pixel(12, 12).unwrap().alpha(), 255);
+        roster.others.push(None);
+        assert!(!state.set_watch_roster(Some(roster.clone())));
+        assert!(Arc::ptr_eq(
+            &portrait,
+            state.host_portrait.as_ref().unwrap()
+        ));
+        for invalid in ["%".repeat(3072), "/".repeat(3071), "A".repeat(3072)] {
+            roster.host_portrait = Some(invalid.into());
+            assert!(state.set_watch_roster(Some(roster.clone())));
+            assert!(state.host_portrait.is_none());
+        }
+        roster.host_portrait = None;
+        assert!(state.set_watch_roster(Some(roster)));
+        assert!(state.host_portrait.is_none());
+    }
+
     fn state() -> OverlayState {
         let mut state =
             OverlayState::new(crate::window::PlaybackProfile::FriendViewer { cascade: 0 });
@@ -1121,6 +1180,7 @@ mod tests {
             })],
             can_share_profile: false,
             sharing_profile: false,
+            host_portrait: None,
         }));
     }
 

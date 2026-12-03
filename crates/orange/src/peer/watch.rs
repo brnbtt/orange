@@ -479,9 +479,15 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
                 }
 
                 Signal::WatchRoster { roster } if joined => {
+                    let mut portrait_changed = false;
                     if let Some(overlay) = &viewer_overlay {
                         if let Ok(mut state) = overlay.lock() {
-                            state.set_watch_roster(Some(roster));
+                            portrait_changed = state.set_watch_roster(Some(roster));
+                        }
+                    }
+                    if portrait_changed {
+                        if let Some(playback) = &viewer_playback {
+                            playback.refresh_connection_surface();
                         }
                     }
                 }

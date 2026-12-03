@@ -1,4 +1,4 @@
-use super::{avatar, Identity, Room, WatchRoster};
+use super::{avatar, Identity, Room, Tx, WatchRoster};
 use crate::WatchProfile;
 use reqwest::Url;
 use std::sync::Arc;
@@ -52,6 +52,17 @@ impl RosterSubscriber {
 }
 
 impl Room {
+    pub(super) fn set_host_portrait(&mut self, owner: &Tx, portrait: String) {
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.messages.same_channel(&owner.messages))
+        {
+            self.host_portrait = Some(portrait.into());
+            self.update_watch_rosters();
+        }
+    }
+
     pub(super) fn update_watch_rosters(&self) {
         let mut viewers: Vec<_> = self.viewers.iter().collect();
         viewers.sort_unstable_by_key(|(peer, viewer)| (viewer.joined_at, *peer));
@@ -75,6 +86,7 @@ impl Room {
                 others,
                 can_share_profile: subscriber.name.is_some(),
                 sharing_profile: subscriber.sharing_profile,
+                host_portrait: self.host_portrait.clone(),
             });
             subscriber.snapshot.send_if_modified(|previous| {
                 if *previous == roster {
@@ -145,6 +157,50 @@ mod tests {
     use super::*;
     use crate::relay::{Tx, Viewer};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn host_portrait_reaches_current_and_late_roster_subscribers_only_for_its_room() {
+        // A completed host fetch must not update a replacement room, and a
+        // late join must see the same portrait without a second download.
+        let channel = || {
+            let (messages, _) = mpsc::channel(1);
+            let (disconnect, _) = watch::channel(false);
+            Tx {
+                messages,
+                disconnect,
+            }
+        };
+        let host = channel();
+        let stranger = channel();
+        let (snapshot, view) = watch::channel(None);
+        let mut viewer = Viewer::new(channel(), None);
+        viewer.roster = Some(RosterSubscriber::new(snapshot, None));
+        let mut room = Room {
+            host: Some(host.clone()),
+            viewers: [("first".into(), viewer)].into(),
+            ..Room::default()
+        };
+        room.update_watch_rosters();
+        assert!(view.borrow().as_ref().unwrap().host_portrait.is_none());
+        room.set_host_portrait(&stranger, "/".repeat(3072));
+        assert!(view.borrow().as_ref().unwrap().host_portrait.is_none());
+        room.set_host_portrait(&host, "/".repeat(3072));
+        assert_eq!(
+            view.borrow().as_ref().unwrap().host_portrait.as_deref(),
+            Some("/".repeat(3072).as_str())
+        );
+
+        let (late_snapshot, late_view) = watch::channel(None);
+        let mut late = Viewer::new(channel(), None);
+        late.roster = Some(RosterSubscriber::new(late_snapshot, None));
+        room.viewers.insert("late".into(), late);
+        room.update_watch_rosters();
+        assert_eq!(
+            late_view.borrow().as_ref().unwrap().host_portrait,
+            view.borrow().as_ref().unwrap().host_portrait
+        );
+        assert_eq!(late_view.borrow().as_ref().unwrap().others, vec![None]);
+    }
 
     #[test]
     fn a_completed_portrait_is_room_local_and_never_reappears_after_revocation() {

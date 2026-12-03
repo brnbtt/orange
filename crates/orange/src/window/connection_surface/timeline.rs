@@ -4,6 +4,7 @@
 use super::{target_progress, Scene, SETTLED};
 use crate::connection::ConnectionStage;
 use crate::motion::{self, Tween};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long the ring takes to creep most of the way through a slow step.
@@ -30,6 +31,7 @@ pub(crate) struct Timeline {
     previous: Option<ConnectionStage>,
     progress_from: f32,
     host: Option<String>,
+    host_portrait: Option<Arc<tiny_skia::Pixmap>>,
     host_at: Option<Instant>,
     hover: Hover,
     close_hover: Tween,
@@ -47,11 +49,24 @@ impl Timeline {
             previous: None,
             progress_from: 0.0,
             host: None,
+            host_portrait: None,
             host_at: None,
             hover: Hover::None,
             close_hover: Tween::new(0.0),
             action_hover: Tween::new(0.0),
         }
+    }
+
+    pub(crate) fn set_host_portrait(&mut self, portrait: Option<Arc<tiny_skia::Pixmap>>) -> bool {
+        let same = match (&self.host_portrait, &portrait) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.host_portrait = portrait;
+        }
+        !same
     }
 
     /// Take in the latest tracker and overlay state. Returns true when the
@@ -146,6 +161,7 @@ impl Timeline {
             reached: self.reached,
             previous: self.previous,
             host: self.host.clone(),
+            host_portrait: self.host_portrait.clone(),
             since_stage: since(self.stage_at),
             since_host: self.host_at.map_or(SETTLED, since),
             progress: self.progress_at(now),
@@ -249,5 +265,30 @@ mod tests {
         assert_eq!(scene.host.as_deref(), Some("Maya"));
         assert_eq!(scene.since_host, Duration::ZERO);
         assert!(!arriving.observe(joining, joining, Some("Maya"), true, start));
+    }
+
+    #[test]
+    fn a_late_host_portrait_updates_the_scene_even_with_motion_disabled() {
+        // There is no frame timer with reduced motion, so the portrait change
+        // has to be observable independently of a stage or name change.
+        let start = Instant::now();
+        let stage = ConnectionStage::FindingDirectRoute;
+        let mut timeline = Timeline::new(start);
+        timeline.observe(stage, stage, Some("Maya"), false, start);
+        let photo = Arc::new(tiny_skia::Pixmap::new(24, 24).unwrap());
+        assert!(timeline.set_host_portrait(Some(photo.clone())));
+        assert!(!timeline.set_host_portrait(Some(photo.clone())));
+        assert!(Arc::ptr_eq(
+            timeline
+                .scene(start)
+                .unwrap()
+                .host_portrait
+                .as_ref()
+                .unwrap(),
+            &photo
+        ));
+        assert!(!timeline.needs_frames(start));
+        assert!(timeline.set_host_portrait(None));
+        assert!(timeline.scene(start).unwrap().host_portrait.is_none());
     }
 }

@@ -2,9 +2,9 @@
 //!
 //! One composition, centred on the brand mark: the neon ring starts unlit
 //! and draws itself around as the six user-facing stages pass, completing
-//! the mark as video arrives. The host's initial settles inside it once their
-//! name is known; beneath sit a six-segment step bar and the stage in the
-//! client's small-caps machine voice. Failures keep the same frame and burn
+//! the mark as video arrives. The host's portrait, or their initial when no
+//! portrait is available, settles inside it; beneath sit a step bar and the
+//! stage in the client's small-caps machine voice. Failures keep the frame and burn
 //! the tube to danger red, so nothing jumps when an attempt stops.
 //!
 //! Everything here is pure drawing from a [`Scene`]; time lives in
@@ -16,10 +16,11 @@
 use crate::connection::ConnectionStage;
 use crate::motion;
 use crate::text::{self, Weight};
+use std::sync::Arc;
 use std::time::Duration;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, Pixmap,
-    Point, RadialGradient, SpreadMode, Stroke, Transform,
+    PixmapPaint, Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
 mod timeline;
@@ -217,6 +218,7 @@ pub(crate) struct Scene {
     /// The stage whose label is leaving.
     pub(crate) previous: Option<ConnectionStage>,
     pub(crate) host: Option<String>,
+    pub(crate) host_portrait: Option<Arc<Pixmap>>,
     pub(crate) since_stage: Duration,
     pub(crate) since_host: Duration,
     /// How much of the ring is filled, `0..=1`.
@@ -237,6 +239,7 @@ impl Scene {
             reached,
             previous: None,
             host: None,
+            host_portrait: None,
             since_stage: SETTLED,
             since_host: SETTLED,
             progress: target_progress(stage, reached, 0.0),
@@ -801,7 +804,34 @@ fn paint_ring(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene, failed: b
         );
     }
 
-    // The host's initial settles into the middle once their name arrives.
+    // Keep the portrait inside the tube, leaving the progress arc unchanged.
+    if let Some(photo) = &scene.host_portrait {
+        let reveal = rise(scene.since_host, Duration::ZERO);
+        let radius = 28.0 * s * (0.86 + 0.14 * reveal);
+        let scale = radius * 2.0 / photo.width() as f32;
+        canvas.pixmap.draw_pixmap(
+            0,
+            0,
+            photo.as_ref().as_ref(),
+            &PixmapPaint {
+                opacity: reveal,
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..Default::default()
+            },
+            Transform::from_row(
+                scale,
+                0.0,
+                0.0,
+                scale,
+                cx - radius - canvas.ox,
+                cy - radius - canvas.oy,
+            ),
+            None,
+        );
+        return;
+    }
+
+    // Without a safely decoded portrait, retain the host's initial.
     let initial = scene.host.as_deref().and_then(initial);
     let reveal = if initial.is_some() {
         rise(scene.since_host, Duration::ZERO)
@@ -1214,6 +1244,30 @@ pub(super) fn is_lit(red: u8, green: u8, blue: u8) -> bool {
 mod tests {
     use super::*;
     use crate::connection::{ConnectionFailure, ConnectionStage};
+
+    #[test]
+    fn host_portrait_replaces_the_initial_without_changing_the_progress_ring() {
+        // The same composition is used by GDI and by the video reveal; the
+        // portrait must not cover the tube or leak outside the ring.
+        let stage = ConnectionStage::FindingDirectRoute;
+        let mut scene = Scene::settled(stage, stage);
+        scene.host = Some("Maya".into());
+        let initial = render_scene(640, 360, 1.0, &scene).unwrap();
+        let mut photo = Pixmap::new(24, 24).unwrap();
+        photo.fill(Color::from_rgba8(0, 200, 40, 255));
+        scene.host_portrait = Some(Arc::new(photo));
+        let portrait = render_scene(640, 360, 1.0, &scene).unwrap();
+        assert_eq!(portrait.pixel(320, 130).unwrap().green(), 200);
+        assert_ne!(portrait.pixel(320, 130), initial.pixel(320, 130));
+        let (x, y) = accent_probe(640, 360, 1.0);
+        assert_eq!(
+            portrait.pixel(x as u32, y as u32),
+            initial.pixel(x as u32, y as u32)
+        );
+        assert_eq!(portrait.pixel(320, 80), initial.pixel(320, 80));
+        scene.host_portrait = None;
+        assert_eq!(render_scene(640, 360, 1.0, &scene).unwrap(), initial);
+    }
 
     fn is_orange(pixel: &[u8; 4]) -> bool {
         pixel[0] > 240 && pixel[1] > 60 && pixel[1] < 130 && pixel[2] < 70

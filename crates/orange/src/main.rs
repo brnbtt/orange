@@ -542,6 +542,7 @@ fn run(cli: Cli) -> Result<()> {
                     others: vec![profile("Maya"), None, profile("João"), profile("Sam")],
                     can_share_profile: true,
                     sharing_profile: false,
+                    host_portrait: None,
                 }));
             }
 

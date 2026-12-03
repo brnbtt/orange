@@ -10,7 +10,7 @@ use crate::connection::{ConnectionEvent, ConnectionFailure, ConnectionStage};
 use anyhow::anyhow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -374,6 +374,45 @@ fn connected_media_keeps_the_original_playback_hwnd() {
     }
 
     assert_eq!(handle.connection_stage(), Some(ConnectionStage::Connected));
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn a_late_host_portrait_repaints_the_joining_window_with_motion_disabled() {
+    // With no animation timer, a roster update needs a native message even
+    // when no connection stage changes after the portrait arrives.
+    let owner = hidden_window("orange late host portrait test");
+    let handle = owner.handle();
+    let hwnd = handle.hwnd().unwrap();
+    {
+        let mut overlay = handle.overlay().lock().unwrap();
+        overlay.animations_enabled = false;
+        overlay.host = Some("Maya".into());
+    }
+    handle.begin_connection();
+    handle.reveal();
+    assert!(wait_until_visible(hwnd));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while handle.overlay().lock().unwrap().joining_progress == 0.0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(handle.overlay().lock().unwrap().joining_progress > 0.0);
+    {
+        let mut overlay = handle.overlay().lock().unwrap();
+        assert!(overlay.joining_portrait.is_none());
+        assert!(overlay.set_watch_roster(Some(orange_signal::WatchRoster {
+            others: vec![],
+            can_share_profile: false,
+            sharing_profile: false,
+            host_portrait: Some("/".repeat(3072).into()),
+        })));
+    }
+    handle.refresh_connection_surface();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while handle.overlay().lock().unwrap().joining_portrait.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(handle.overlay().lock().unwrap().joining_portrait.is_some());
     shutdown_hidden(owner);
 }
 

@@ -726,16 +726,20 @@ unsafe fn observe_connection(hwnd: HWND) -> bool {
         let (stage, reached) = ctx.connection.progress()?;
         // The host's name arrives with StreamInfo and lands in the overlay,
         // which is also where the animation-effects preference is kept.
-        let (host, animate) = ctx
+        let (host, portrait, animate) = ctx
             .overlay
             .lock()
-            .map(|overlay| (overlay.host.clone(), overlay.animations_enabled))
-            .unwrap_or((None, true));
-        Some(
-            ctx.surface
-                .borrow_mut()
-                .observe(stage, reached, host.as_deref(), animate, now),
-        )
+            .map(|overlay| {
+                (
+                    overlay.host.clone(),
+                    overlay.host_portrait.clone(),
+                    overlay.animations_enabled,
+                )
+            })
+            .unwrap_or((None, None, true));
+        let mut surface = ctx.surface.borrow_mut();
+        let portrait_changed = surface.set_host_portrait(portrait);
+        Some(surface.observe(stage, reached, host.as_deref(), animate, now) || portrait_changed)
     })
     .flatten()
     .unwrap_or(false)
@@ -895,6 +899,7 @@ unsafe fn paint_connection_surface(hwnd: HWND) {
         if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
             if let Ok(mut overlay) = overlay.lock() {
                 overlay.joining_progress = scene.progress;
+                overlay.joining_portrait = scene.host_portrait.clone();
             }
         }
     }

@@ -127,6 +127,8 @@ pub(crate) struct Room {
     /// going live is the one moment the relay legitimately learns it; there is
     /// no lookup to fall back on.
     host_avatar: Option<String>,
+    /// Bounded, normalized pixels from the authenticated host's Discord avatar.
+    host_portrait: Option<Arc<str>>,
     /// Discord ids the host is willing to be discovered by. Not an access
     /// control boundary on the room itself -- anyone holding the code can still
     /// join -- it only decides who is handed the code without being told it.
@@ -720,13 +722,16 @@ pub(crate) async fn handle_peer(
                 photo = async {
                     match avatar_fetch.as_mut() {
                         Some(fetch) => fetch.await,
-                        None => std::future::pending().await,
+                        None => std::future::pending::<Option<String>>().await,
                     }
                 } => {
                     avatar_fetch = None;
-                    if let (Some(photo), Some((code, Role::Viewer(peer)))) = (photo, &joined) {
+                    if let (Some(photo), Some((code, role))) = (photo, &joined) {
                         if let Some(room) = rooms.lock().await.get_mut(code) {
-                            room.set_viewer_avatar(peer, &roster_tx, photo);
+                            match role {
+                                Role::Host => room.set_host_portrait(&tx, photo),
+                                Role::Viewer(peer) => room.set_viewer_avatar(peer, &roster_tx, photo),
+                            }
                         }
                     }
                     continue;
@@ -775,6 +780,7 @@ pub(crate) async fn handle_peer(
                     let name = identity.as_ref().map(|i| i.name.clone());
                     let host_id = identity.as_ref().map(|i| i.id.clone());
                     let host_avatar = identity.as_ref().and_then(|i| i.avatar_url.clone());
+                    let portrait_url = identity.as_ref().and_then(avatar::discord_url);
                     let code = {
                         let mut rooms = rooms.lock().await;
                         let code = insert_room_with_code(
@@ -784,6 +790,7 @@ pub(crate) async fn handle_peer(
                                 host_name: name,
                                 host_id,
                                 host_avatar,
+                                host_portrait: None,
                                 visible_to,
                                 diagnostic_session: diagnostic_session.clone(),
                                 viewers: HashMap::new(),
@@ -796,6 +803,9 @@ pub(crate) async fn handle_peer(
                         code
                     };
                     joined = Some((code.clone(), Role::Host));
+                    if let Some(url) = portrait_url {
+                        avatar_fetch = Some(Box::pin(avatar::fetch(url)));
+                    }
                     tx.try_send(Message::Text(
                         Signal::Hosting {
                             code,

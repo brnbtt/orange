@@ -133,8 +133,10 @@ pub(super) fn compose(
             let mut from = Scene::settled(media, media);
             from.progress = state.joining_progress.clamp(0.0, 1.0);
             from.host = state.host.clone();
+            from.host_portrait = state.joining_portrait.clone();
             let mut to = Scene::settled(ConnectionStage::Connected, ConnectionStage::Connected);
             to.host = state.host.clone();
+            to.host_portrait = state.joining_portrait.clone();
             state.reveal.art = Some(RevealArt {
                 key,
                 bounds: (x, y, w, h),
@@ -267,6 +269,26 @@ mod tests {
             after.n_rectangles(),
             render_controls(&mut state).unwrap().n_rectangles()
         );
+    }
+
+    #[test]
+    fn reveal_carries_the_portrait_last_painted_by_the_native_surface() {
+        // A portrait arriving between the native paint and first video must
+        // not make the dissolve jump to artwork the viewer never saw.
+        gst::init().unwrap();
+        let (mut state, connection) = connected_state();
+        state.host = Some("Maya".into());
+        let mut photo = Pixmap::new(24, 24).unwrap();
+        photo.fill(tiny_skia::Color::from_rgba8(0, 200, 40, 255));
+        state.joining_portrait = Some(Arc::new(photo));
+        connection.begin();
+        connection.advance(ConnectionEvent::FirstVideoFrame);
+        render(&mut state).unwrap();
+        let art = state.reveal.art.as_ref().unwrap();
+        let (x, y, _, _) = art.bounds;
+        let center = ((640 - x) as u32, (310 - y) as u32);
+        assert_eq!(art.from.pixel(center.0, center.1).unwrap().green(), 200);
+        assert_eq!(art.to.pixel(center.0, center.1).unwrap().green(), 200);
     }
 
     #[test]

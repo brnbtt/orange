@@ -459,6 +459,21 @@ impl PlaybackWindowHandle {
         }
     }
 
+    /// A portrait can arrive after the stage has stopped moving, including
+    /// when Windows animations are disabled, so it needs its own repaint.
+    pub(crate) fn refresh_connection_surface(&self) {
+        if self.is_alive() {
+            let _ = self.with_hwnd(|hwnd| unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    CONNECTION_MESSAGE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            });
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn connection_stage(&self) -> Option<crate::connection::ConnectionStage> {
         self.connection.snapshot()

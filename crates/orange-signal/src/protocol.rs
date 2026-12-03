@@ -12,6 +12,9 @@ pub struct WatchRoster {
     pub others: Vec<Option<WatchProfile>>,
     pub can_share_profile: bool,
     pub sharing_profile: bool,
+    /// The host's normalized 24 × 24 RGBA portrait, never an image URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_portrait: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,12 +173,13 @@ mod tests {
                 others: vec![
                     Some(WatchProfile {
                         name: "🌕".repeat(32),
-                        avatar: Some(avatar.into())
+                        avatar: Some(avatar.clone().into())
                     });
                     MAX_CO_VIEWERS
                 ],
                 can_share_profile: true,
                 sharing_profile: true,
+                host_portrait: Some(avatar.into()),
             },
         }
         .to_json();
@@ -184,6 +188,27 @@ mod tests {
             serde_json::from_str::<Signal>(&message).unwrap(),
             Signal::WatchRoster { .. }
         ));
+    }
+
+    #[test]
+    fn host_portrait_is_optional_for_old_roster_clients_and_old_relays() {
+        // Existing roster-aware viewers ignore the new field; new viewers
+        // retain the initial when an older relay omits it.
+        #[derive(Deserialize)]
+        struct LegacyRoster {
+            others: Vec<Option<WatchProfile>>,
+            can_share_profile: bool,
+            sharing_profile: bool,
+        }
+        let old = r#"{"others":[],"can_share_profile":false,"sharing_profile":false}"#;
+        let mut current: WatchRoster = serde_json::from_str(old).unwrap();
+        assert!(current.host_portrait.is_none());
+        current.host_portrait = Some("/".repeat(3072).into());
+        let legacy: LegacyRoster =
+            serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        assert!(legacy.others.is_empty());
+        assert!(!legacy.can_share_profile);
+        assert!(!legacy.sharing_profile);
     }
 
     #[test]

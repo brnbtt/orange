@@ -1228,6 +1228,7 @@ mod tests {
             ],
             can_share_profile: true,
             sharing_profile: false,
+            host_portrait: None,
         }));
         assert!(state.watch_avatars[0].is_some());
         for dpi in [1.0, 1.5, 2.0] {
@@ -1358,6 +1359,7 @@ mod tests {
             })],
             can_share_profile: true,
             sharing_profile: false,
+            host_portrait: None,
         }));
         state.born = Instant::now();
         let initial = render(&mut state).unwrap();
@@ -1784,6 +1786,7 @@ mod tests {
             })],
             can_share_profile: true,
             sharing_profile: false,
+            host_portrait: None,
         }));
         let composition = render(&mut state).unwrap();
         let (dw, dh) = (display.0 as f32, display.1 as f32);

@@ -172,7 +172,7 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/troubleshoot.rs` | Diagnostic command: media component availability, signalling, STUN, isolated ICE gathering and Windows firewall inspection |
 | `crates/orange/src/network_diagnostics.rs` | Bounded metadata-only candidate lifecycle events, selected-route stats correlation, native runtime version and isolated ICE gathering probe |
 | `crates/orange/src/firewall.rs` | Windows application-policy inspection and scoped local repair through a separately elevated process |
-| `crates/orange/src/window/connection_surface.rs` | What the viewer window draws before media arrives: the neon brand ring drawing itself around as the six stages pass, step bar, stage copy, failure state, close hit tests; `connection_surface/timeline.rs` clocks its motion |
+| `crates/orange/src/window/connection_surface.rs` | What the viewer window draws before media arrives: the neon brand ring drawing itself around the host's portrait or initial as the six stages pass, step bar, stage copy, failure state, close hit tests; `connection_surface/timeline.rs` clocks its motion |
 | `crates/orange/src/overlay/raster/reveal.rs` | The joining surface dissolving over the first video frames, started by the sink's first present |
 | `crates/orange/src/motion.rs` | The viewer's shared motion vocabulary: durations, easing curves, retargetable tweens |
 | `crates/orange/src/encoder_characterization.rs` | Developer-only `characterize-bitrate` subcommand. It sits outside `media_diagnostics/` on purpose: that tree instruments live sessions, this one benchmarks encoders in a throwaway process and never runs for a user |
@@ -283,6 +283,12 @@ host client            relay                       viewer client
   Home, Watching, and Streaming until added, dismissed, or the app exits.
   Keeping the offer state on the UI thread lets its before/after digest detect
   arrivals rather than reading an already-updated child mutex twice.
+- The joining surface uses the authenticated host's portrait when available.
+  The relay uses the co-viewer avatar path's canonical Discord URL validation,
+  bounded download and normalization, then includes fixed-size RGBA pixels in
+  opted-in roster snapshots. Fetching does not delay stream negotiation; old
+  relays and unavailable or invalid portraits retain the host initial. The
+  native surface and first-video dissolve use the same last-painted portrait.
 - Accepted relationships authorize discovery even for already-running rooms.
   Pending and closed rows override `visible_to`, including removal tombstones.
   Only pairs with no canonical row use the old room visibility list. Friend
