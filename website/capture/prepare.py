@@ -32,6 +32,10 @@ text = text[:start] + '''    fn code(&self) -> Option<String> {
         if self.screen == Screen::Streaming { vec!["fragbyte".into(), "nightshift".into()] }
         else { Vec::new() }
     }
+
+    fn viewer_count(&self) -> usize {
+        self.viewers().len()
+    }
 ''' + text[end:]
 source.write_text(text, encoding="utf-8")
 shutil.copyfile(here / "fixture.rs", root / "crates/orange-client/src/capture_fixture.rs")
