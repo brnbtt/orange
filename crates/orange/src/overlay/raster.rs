@@ -24,8 +24,12 @@ const PAD: f32 = 13.0;
 const TRACK: f32 = 110.0;
 const LABEL: f32 = 13.0;
 const CONTROL_RADIUS: f32 = 12.0;
-/// The live dot. Small enough to read as an indicator rather than a button.
-const DOT: f32 = 3.5;
+/// The live mark's icon square and the space before it in the status pill.
+const LIVE_MARK: f32 = 17.0;
+const MARK_PAD: f32 = 9.0;
+/// Steps per breath at which the live mark repaints: enough for its ripple
+/// to travel smoothly, at about 25 repaints of one small texture a second.
+const BEAT_STEPS: f32 = 40.0;
 /// Volume track height and knob radius. The knob is deliberately much bigger
 /// than the track is tall: it is the part you aim at.
 const TRACK_HEIGHT: f32 = 6.0;
@@ -45,8 +49,6 @@ const MONO_TRACKING: f32 = 1.2;
 const CREAM: (f32, f32, f32) = (1.0, 0.965, 0.910);
 const ORANGE: (f32, f32, f32) = (1.0, 0.55, 0.32);
 const DANGER: (f32, f32, f32) = (1.0, 0.66, 0.61);
-/// The live dot: the client's own orange (#ff5a1f), not the lighter ink.
-const LIVE: (f32, f32, f32) = (1.0, 0.353, 0.122);
 /// Panels that carry text of their own: near-black, a touch warm, so they
 /// sit with the client's palette without tinting the picture.
 pub(super) const PANEL: (f32, f32, f32) = (0.047, 0.043, 0.039);
@@ -148,11 +150,6 @@ fn status_expanded(hovered: bool) -> bool {
 
 fn status_max_width(logical_width: f32) -> f32 {
     (logical_width - MARGIN * 2.0 - BUTTON - 8.0).max(0.0)
-}
-
-/// The live dot's radius inside a status chip of `chip_height`.
-fn dot_radius(chip_height: f32) -> f32 {
-    (chip_height * 0.12).clamp(3.0, DOT + 1.5)
 }
 
 /// A panel with text of its own: the co-viewer list.
@@ -316,13 +313,67 @@ fn speaker(pixmap: &mut Pixmap, x: f32, y: f32, s: f32, muted: bool, level: f32,
     draw_svg_icon(pixmap, x, y, s, speaker_icon(muted, level), color);
 }
 
-/// The live dot.
+/// The live mark: the brand's neon ring, radiating on the breath.
 ///
-/// A filled circle and nothing else. This was briefly a crescent inside
-/// viewfinder brackets, which at twenty pixels read as a small orange smudge
-/// competing with the one word the chip exists to say.
-fn live_mark(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: Color) {
-    circle(pixmap, cx, cy, radius, color);
+/// Each beat the ring's glow swells and a thin halo leaves it, widening and
+/// fading like a broadcast pulse, launched at the top of the swell. With
+/// animation effects off (`beat` is `None`) the ring simply stays lit.
+///
+/// It replaced a plain dot. An earlier crescent-in-brackets read as a smudge
+/// at this size; the ring holds up because it is one bold shape, with tube
+/// and highlight widths held to whole pixels at 100% scaling.
+fn live_mark(pixmap: &mut Pixmap, (cx, cy): (f32, f32), size: f32, beat: Option<f32>, alpha: f32) {
+    use crate::window::connection_surface::{mark_outer_radius, paint_live_mark, MARK_GLOW};
+    let glow_tone = (
+        f32::from(MARK_GLOW.0) / 255.0,
+        f32::from(MARK_GLOW.1) / 255.0,
+        f32::from(MARK_GLOW.2) / 255.0,
+    );
+    let outer = mark_outer_radius(size);
+    let swell = beat.map_or(0.6, |phase| {
+        0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
+    });
+    // A soft bloom behind the ring, brightest at the top of the swell.
+    if let Some(shader) = tiny_skia::RadialGradient::new(
+        tiny_skia::Point::from_xy(cx, cy),
+        tiny_skia::Point::from_xy(cx, cy),
+        outer * 1.9,
+        vec![
+            tiny_skia::GradientStop::new(0.35, rgba(glow_tone, (0.10 + 0.22 * swell) * alpha)),
+            tiny_skia::GradientStop::new(1.0, rgba(glow_tone, 0.0)),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        if let Some(path) = PathBuilder::from_circle(cx, cy, outer * 1.9) {
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+    if let Some(phase) = beat {
+        let launch = (phase + 0.5).fract();
+        let spread = 1.0 - (1.0 - launch).powi(3);
+        let fade = (1.0 - launch).powf(1.6);
+        if let Some(path) = PathBuilder::from_circle(cx, cy, outer + size * 0.42 * spread) {
+            stroke(
+                pixmap,
+                &path,
+                rgba(glow_tone, 0.55 * fade * alpha),
+                (size * 0.085 * (1.0 - 0.5 * launch)).max(0.8),
+            );
+        }
+    }
+    paint_live_mark(pixmap, (cx, cy), size, 0.7 + 0.8 * swell, alpha);
 }
 
 // --- layout -----------------------------------------------------------------
@@ -389,9 +440,9 @@ impl Layout {
 
 /// The last composition handed to the sink and what it was drawn from.
 pub(in crate::overlay) struct CachedComposition {
-    /// `OverlayState::render_key` for everything except the live dot.
+    /// `OverlayState::render_key` for everything except the live mark.
     pub(in crate::overlay) key: u64,
-    /// The live dot's quantized breath.
+    /// The live mark's quantized beat.
     pulse: u32,
     pub(in crate::overlay) composition: gst_video::VideoOverlayComposition,
     /// Index of the status cluster's rectangle: the only artwork the breath
@@ -427,12 +478,14 @@ fn render_controls(state: &mut OverlayState) -> Option<gst_video::VideoOverlayCo
     // connection stage even if progress advances while we are painting.
     let connection = state.connection_stage();
     let alpha = state.opacity();
-    let pulse = state.live_pulse();
+    let pulse = state.live_phase();
     let key = state.render_key(connection, alpha);
-    // The breath is kept out of `key` because idle redraws compare only the
+    // The beat is kept out of `key` because idle redraws compare only the
     // key: decorative breathing rides on incoming frames without keeping a
-    // stalled source's presentation active forever.
-    let pulse_step = (pulse * 20.0) as u32;
+    // stalled source's presentation active forever. It advances in steps
+    // fine enough for the ripple to travel smoothly, and each step repaints
+    // only the status pill.
+    let pulse_step = pulse.map_or(0, |phase| (phase * BEAT_STEPS) as u32);
     let layout = Layout {
         frame: (vw as f32, vh as f32),
         render_scale: state.scale(),
@@ -512,7 +565,7 @@ fn render_controls(state: &mut OverlayState) -> Option<gst_video::VideoOverlayCo
     Some(composition)
 }
 
-/// Replace only the status cluster when nothing but the live dot's breath
+/// Replace only the status cluster when nothing but the live mark's beat
 /// moved.
 ///
 /// The breath crosses a quantization step about fourteen times a second, and
@@ -523,7 +576,7 @@ fn repaint_status(
     index: usize,
     connection: Option<ConnectionStage>,
     layout: Layout,
-    pulse: f32,
+    pulse: Option<f32>,
     pulse_step: u32,
 ) -> Option<gst_video::VideoOverlayComposition> {
     let cached = state.cache.as_ref()?;
@@ -542,9 +595,10 @@ fn repaint_status(
     Some(composition)
 }
 
-/// Status, top-left, always on screen: a LIVE pill with the breathing dot
-/// and, when known, an eye with how many people are watching. Hovering it
-/// grows it to the right with what is actually being received.
+/// Status, top-left, always on screen: a LIVE pill led by the brand mark,
+/// radiating on the breath, and, when known, an eye with how many people are
+/// watching. Hovering it grows it to the right with what is actually being
+/// received.
 ///
 /// It dims rather than hides when the controls go, and dims further when the
 /// window is not active; a soft shadow and its own backdrop keep it legible
@@ -553,7 +607,7 @@ fn status_cluster(
     state: &OverlayState,
     connection: Option<ConnectionStage>,
     layout: Layout,
-    pulse: f32,
+    beat: Option<f32>,
 ) -> Option<(Panel, Hit)> {
     let Layout {
         render_scale,
@@ -570,8 +624,8 @@ fn status_cluster(
     let h = STATUS_H;
     let mono = MONO * ps;
     let tracking = MONO_TRACKING * ps;
-    let dot = dot_radius(h);
-    let live_x = STATUS_PAD + dot * 2.0 + 7.0;
+    let mark_x = MARK_PAD + LIVE_MARK / 2.0;
+    let live_x = MARK_PAD + LIVE_MARK + 7.0;
     let live_w = if has_text {
         text::width_tracked("LIVE", mono, Weight::Mono, tracking) / ps
     } else {
@@ -649,15 +703,7 @@ fn status_cluster(
                 stroke(pixmap, &path, rgba(CREAM, 0.10 * sa), 1.0);
             }
             let mid = o + ph / 2.0;
-            let dot_x = o + (STATUS_PAD + dot) * ps;
-            circle(
-                pixmap,
-                dot_x,
-                mid,
-                dot * 2.3 * ps,
-                rgba(LIVE, 0.16 * sa * pulse),
-            );
-            live_mark(pixmap, dot_x, mid, dot * ps, rgba(LIVE, sa * pulse));
+            live_mark(pixmap, (o + mark_x * ps, mid), LIVE_MARK * ps, beat, sa);
             if !has_text {
                 return;
             }
@@ -1692,16 +1738,38 @@ mod tests {
     }
 
     #[test]
-    fn the_dot_scales_with_the_chip_it_sits_in() {
-        // Readable in the host's short chip, still an indicator in the
-        // viewer's taller one, and never wider than its leading box.
-        for height in [28.0_f32, 34.0] {
-            let radius = dot_radius(height);
-            assert!(radius >= 3.0, "the dot vanishes in a {height}px chip");
+    fn the_live_mark_is_the_lit_ring_and_radiates_only_while_animating() {
+        // The dot became the brand's neon ring. It must read as a ring (a lit
+        // tube around a clear centre) at every scaling, stay inside the pill
+        // with its ripple, and hold still when animation effects are off.
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let size = LIVE_MARK * scale;
+            let side = ((STATUS_H + STATUS_SHADOW * 2.0) * scale).ceil() as u32;
+            let centre = side as f32 / 2.0;
+            let render = |beat: Option<f32>| {
+                let mut pixmap = Pixmap::new(side, side).unwrap();
+                live_mark(&mut pixmap, (centre, centre), size, beat, 1.0);
+                pixmap
+            };
+            let lit = render(None);
+            let at = |pixmap: &Pixmap, dx: f32| {
+                pixmap.pixel((centre + dx) as u32, centre as u32).unwrap()
+            };
+            // On the tube, between its middle and outer edge.
+            let ring = at(&lit, size * 0.41);
+            assert!(ring.alpha() > 200 && ring.red() > 200, "{scale}: {ring:?}");
             assert!(
-                radius * 2.0 < height / 2.0,
-                "the dot reads as a button in a {height}px chip"
+                at(&lit, 0.0).alpha() < 120,
+                "{scale}: the centre stays clear"
             );
+            // The edges of the texture stay clear: the ripple fits the pill.
+            for beat in [0.0_f32, 0.25, 0.5, 0.75, 0.95] {
+                let frame = render(Some(beat));
+                assert_eq!(frame.pixel(0, 0).unwrap().alpha(), 0, "{scale} {beat}");
+            }
+            // Animating, frames across the beat differ; still, they do not.
+            assert_ne!(render(Some(0.1)).data(), render(Some(0.6)).data());
+            assert_eq!(render(None).data(), lit.data());
         }
     }
 

@@ -456,20 +456,37 @@ impl Canvas<'_> {
     fn neon(
         &mut self,
         path: &Path,
+        square: (f32, f32, f32),
+        widths: (f32, f32),
+        neon: &Neon,
+        glow: f32,
+    ) {
+        self.neon_faded(path, square, widths, neon, glow, 1.0);
+    }
+
+    /// `neon` at an overall opacity, for a mark that dims with its panel.
+    fn neon_faded(
+        &mut self,
+        path: &Path,
         (cx, cy, radius): (f32, f32, f32),
         (tube, core): (f32, f32),
         neon: &Neon,
         glow: f32,
+        alpha: f32,
     ) {
-        for (spread, alpha) in [(2.8, 0.035), (2.2, 0.05), (1.7, 0.08), (1.3, 0.12)] {
-            self.stroke(path, color(neon.glow, alpha * glow), tube * spread);
+        for (spread, strength) in [(2.8, 0.035), (2.2, 0.05), (1.7, 0.08), (1.3, 0.12)] {
+            self.stroke(
+                path,
+                color(neon.glow, strength * glow * alpha),
+                tube * spread,
+            );
         }
         let reach = radius + tube / 2.0;
         let stops = neon
             .gradient
             .iter()
             .zip([0.0, 0.5, 1.0])
-            .map(|(rgb, at)| GradientStop::new(at, color(*rgb, 1.0)))
+            .map(|(rgb, at)| GradientStop::new(at, color(*rgb, alpha)))
             .collect();
         if let Some(shader) = LinearGradient::new(
             Point::from_xy(cx - reach, cy - reach),
@@ -485,7 +502,7 @@ impl Canvas<'_> {
             };
             self.stroke_paint(path, &paint, tube);
         }
-        self.stroke(path, color(neon.core.0, neon.core.1), core);
+        self.stroke(path, color(neon.core.0, neon.core.1 * alpha), core);
     }
 }
 
@@ -497,6 +514,42 @@ fn mark(canvas: &mut Canvas, (cx, cy): (f32, f32), size: f32) {
         canvas.neon(&path, (cx, cy, radius), (tube, core), &NEON, 0.8);
     }
 }
+
+/// The brand mark lit for the overlay's LIVE pill, in that pixmap's own
+/// pixels: `size` is the mark's icon square, `glow` how brightly it is
+/// breathing, `alpha` the pill's opacity.
+///
+/// At the pill's size the tube is two or three pixels thick and its
+/// highlight core would fall below a pixel and smear into the tube; both are
+/// held to widths that still resolve at 100% scaling.
+pub(crate) fn paint_live_mark(
+    pixmap: &mut Pixmap,
+    (cx, cy): (f32, f32),
+    size: f32,
+    glow: f32,
+    alpha: f32,
+) {
+    let (tube, core, radius) = mark_metrics(size);
+    let (tube, core) = (tube.max(2.2), core.max(0.9));
+    if let Some(path) = PathBuilder::from_circle(cx, cy, radius) {
+        Canvas::new(pixmap, (0, 0)).neon_faded(
+            &path,
+            (cx, cy, radius),
+            (tube, core),
+            &NEON,
+            glow,
+            alpha,
+        );
+    }
+}
+
+/// The mark's outer edge, for a square of `size`.
+pub(crate) fn mark_outer_radius(size: f32) -> f32 {
+    size * MARK_OUTER / 2.0
+}
+
+/// The mark's glow colour, for halos drawn around it.
+pub(crate) const MARK_GLOW: (u8, u8, u8) = NEON.glow;
 
 /// The flat backdrop at `alpha`, for the overlay's dissolve.
 pub(crate) fn background(alpha: f32) -> Color {
