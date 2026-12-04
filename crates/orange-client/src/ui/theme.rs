@@ -90,7 +90,10 @@ pub(crate) const PICKER_CARD_WIDTH: f32 = (CONTENT_WIDTH - COLUMN_GAP) / 2.0 - 1
 /// The preview is the card at 16:9, which is the aspect the thumbnails are
 /// captured at, so the image fills the well exactly instead of being clipped.
 pub(crate) const PICKER_PREVIEW_HEIGHT: f32 = PICKER_CARD_WIDTH * 9.0 / 16.0;
-pub(crate) const PICKER_DETAILS_HEIGHT: f32 = 52.0;
+/// The title, process/dimension meta, and cursor checkbox each own a row.
+/// Keep the band tall enough that a long title can ellipsize without compressing
+/// or overlapping the control beneath it.
+pub(crate) const PICKER_DETAILS_HEIGHT: f32 = 64.0;
 pub(crate) const PICKER_CARD_HEIGHT: f32 = PICKER_PREVIEW_HEIGHT + PICKER_DETAILS_HEIGHT;
 
 /// The whole-screen entry sits above the grid as a row rather than a card, so
@@ -336,6 +339,11 @@ pub(crate) fn fade_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const _: () = assert!(
+        PICKER_DETAILS_HEIGHT >= 64.0,
+        "the fixed picker details band must fit title, meta and checkbox"
+    );
 
     #[test]
     fn picker_cards_use_content_height_instead_of_filling_the_viewport() {

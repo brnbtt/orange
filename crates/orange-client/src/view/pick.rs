@@ -450,6 +450,7 @@ impl Orange {
                             .items_center()
                             .gap_2()
                             .w_full()
+                            .min_w(px(0.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -459,6 +460,7 @@ impl Orange {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.0))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
