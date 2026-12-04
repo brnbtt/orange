@@ -89,7 +89,12 @@ try:
         for kind, action, expected in [
             ("screen", "default", "true"), ("screen", "toggle", "false"),
             ("window", "default", "false"), ("window", "toggle", "true"),
-            ("screen", "keyboard", "true"),
+            # Mouse-only checkbox toggles once. A following key must not
+            # activate the source card or toggle the checkbox a second time.
+            ("screen", "space-after-mouse", "false"),
+            ("screen", "enter-after-mouse", "false"),
+            ("window", "space-after-mouse", "true"),
+            ("window", "enter-after-mouse", "true"),
         ]:
             argsfile = temporary / f"args-{kind}-{action}.txt"
             env = os.environ.copy()
@@ -115,11 +120,16 @@ try:
                 if action == "toggle":
                     click(hwnd, checkbox)
                     assert not argsfile.exists(), "Checkbox click started a stream"
-                if action == "keyboard":
+                if action == "space-after-mouse":
                     click(hwnd, checkbox)
                     key(0x20)
                     time.sleep(.25)
-                    assert not argsfile.exists(), "Keyboard activation started a stream"
+                    assert not argsfile.exists(), "Space after checkbox click started a stream"
+                if action == "enter-after-mouse":
+                    click(hwnd, checkbox)
+                    key(0x0D)
+                    time.sleep(.25)
+                    assert not argsfile.exists(), "Enter after checkbox click started a stream"
                 click(hwnd, (70, 165) if kind == "screen" else (30, 300))
                 deadline = time.monotonic() + 5
                 while not argsfile.exists() and time.monotonic() < deadline:

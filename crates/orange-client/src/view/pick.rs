@@ -9,7 +9,7 @@ use crate::{
     Orange, Screen,
 };
 
-use gpui::{div, prelude::*, px, rgb, AnimationExt, Context, SharedString};
+use gpui::{div, prelude::*, px, rgb, AnimationExt, Context, MouseButton, SharedString};
 
 impl Orange {
     fn cursor_checkbox(&self, hwnd: i64, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -22,7 +22,12 @@ impl Orange {
             .py_1()
             .rounded_sm()
             .cursor_pointer()
-            .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
+            // The parent source card transfers keyboard focus on mouse-down.
+            // Keep checkbox clicks from focusing the source, then return focus
+            // to the inert root so a following Space cannot start a stream.
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
             .child(
                 div()
                     .flex()
@@ -39,12 +44,23 @@ impl Orange {
                     .child(if checked { "✓" } else { "" }),
             )
             .child(label(self.copy().pick.show_cursor, TEXT).text_xs())
-            .on_activate(cx, UiCue::Select, move |this, _, _, cx| {
-                // This control sits inside a source card. on_activate stops
-                // propagation so checking it never starts the stream.
-                this.apply_picker_control(crate::PickerControlEvent::ToggleCursor(hwnd));
-                cx.notify();
-            })
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if event.is_keyboard() {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let before = this.screen;
+                    let active = window.is_window_active();
+                    this.apply_picker_control(crate::PickerControlEvent::ToggleCursor(hwnd));
+                    cx.notify();
+                    cx.stop_propagation();
+                    if let Some(root_focus) = this.root_focus.as_ref() {
+                        window.focus(root_focus);
+                    }
+                    this.play_interaction(before, active, Some(UiCue::Select));
+                }),
+            )
     }
 
     pub(super) fn render_pick(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
