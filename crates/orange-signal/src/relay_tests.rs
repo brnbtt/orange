@@ -1538,7 +1538,12 @@ async fn co_viewer_roster_updates_in_room_with_default_visibility_hide_and_reena
     );
     assert!(matches!(
         receive_client_signal(&mut host).await,
-        Signal::ViewerJoined { .. }
+        Signal::ViewerJoined {
+            name: Some(_),
+            id: Some(id),
+            avatar_url: Some(_),
+            ..
+        } if id == "private-account-id"
     ));
 
     let mut legacy = join(&url, &code, Some("legacy-token"), false).await;
@@ -1582,10 +1587,17 @@ async fn co_viewer_roster_updates_in_room_with_default_visibility_hide_and_reena
         Signal::Sdp { .. }
     ));
 
+    // Hide removes Ana only from co-viewer roster snapshots. The host's
+    // ViewerJoined notification for this socket remains unchanged.
     named
         .outgoing
         .send(Signal::ShareViewerProfile { enabled: false })
         .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), receive_client_signal(&mut host))
+            .await
+            .is_err()
+    );
     assert_eq!(
         roster(&mut named).await,
         WatchRoster {

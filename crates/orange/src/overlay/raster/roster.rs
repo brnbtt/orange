@@ -15,9 +15,9 @@ const CHIP_TOP: f32 = MARGIN + BUTTON + GAP;
 
 fn profile_action(sharing_profile: bool) -> (&'static str, &'static str) {
     if sharing_profile {
-        ("Hide my profile", "Visible to everyone in this stream")
+        ("Hide from co-viewers", "Co-viewers see; host sees")
     } else {
-        ("Show my profile", "Hidden from everyone in this stream")
+        ("Show to co-viewers", "Co-viewers hidden; host sees")
     }
 }
 
@@ -371,14 +371,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn profile_action_copy_names_the_everyone_visibility_and_reenable_action() {
+    fn profile_action_copy_names_co_viewer_visibility_and_host_visibility() {
         assert_eq!(
             profile_action(true),
-            ("Hide my profile", "Visible to everyone in this stream")
+            ("Hide from co-viewers", "Co-viewers see; host sees")
         );
         assert_eq!(
             profile_action(false),
-            ("Show my profile", "Hidden from everyone in this stream")
+            ("Show to co-viewers", "Co-viewers hidden; host sees")
         );
     }
 

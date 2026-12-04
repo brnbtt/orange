@@ -290,10 +290,14 @@ host client            relay                       viewer client
   every other roster-capable viewer in the same room by default, regardless of
   friendship. Anonymous connections appear as `Guest`. The account's relay-
   verified identity supplies the name and canonical Discord avatar; peer JSON
-  cannot replace it. A roster-capable viewer has `Hide my profile` and
-  `Show my profile` controls, and hide/re-enable updates the room snapshot
-  immediately. Hiding removes only the relay-verified name and pixels from the
-  room roster; it does not change room access or discovery.
+  cannot replace it. A roster-capable viewer has `Hide from co-viewers` and
+  `Show to co-viewers` controls. The visible detail says `Co-viewers see; host
+  sees`; the hidden detail says `Co-viewers hidden; host sees`. Hide/re-enable
+  updates the room snapshot immediately.
+  Hiding removes only the relay-verified name and pixels from other roster-
+  capable viewers' `WatchRoster`; it does not retract or change the host's
+  existing `ViewerJoined` notification, which carries authenticated name/id/avatar
+  URL at join. It does not change room access or discovery.
 - Legacy/headless joins with `watch_roster=false` can be authenticated and are
   then included by default in roster snapshots sent to current roster-capable
   viewers in that same room. The relay never sends a roster snapshot to a legacy
