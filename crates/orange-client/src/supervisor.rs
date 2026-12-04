@@ -497,7 +497,20 @@ impl Supervisor {
         fps: u32,
         server: &str,
         visible_to: &[String],
+        show_cursor: bool,
     ) -> Result<Self> {
+        let command = Self::host_command(target, quality, fps, server, visible_to, show_cursor)?;
+        Self::spawn(command)
+    }
+
+    fn host_command(
+        target: &WindowTarget,
+        quality: &Quality,
+        fps: u32,
+        server: &str,
+        visible_to: &[String],
+        show_cursor: bool,
+    ) -> Result<Command> {
         let (width, height) = quality.fit(target);
         let mut command = orange_command()?;
         command
@@ -509,13 +522,14 @@ impl Supervisor {
             // Always explicit. Omitting it lets the child fall back to the
             // display's refresh rate, which is what the cap exists to avoid.
             .args(["--fps", &fps.to_string()])
-            .args(["--scale", &format!("{width}x{height}")]);
+            .args(["--scale", &format!("{width}x{height}")])
+            .args(["--show-cursor", if show_cursor { "true" } else { "false" }]);
         // Omitted entirely when empty: clap would read `--visible-to` with no
         // value as the start of the next flag.
         if !visible_to.is_empty() {
             command.args(["--visible-to", &visible_to.join(",")]);
         }
-        Self::spawn(command)
+        Ok(command)
     }
 
     /// Start an ordinary friend-viewer playback session.
@@ -970,6 +984,31 @@ mod tests {
         assert_eq!(QUALITIES[1].fit(&target(2002, 1804)), (1198, 1080));
         assert_eq!(QUALITIES[1].fit(&target(3440, 1440)), (1920, 804));
         assert_eq!(QUALITIES[1].fit(&target(1280, 720)), (1280, 720));
+    }
+
+    #[test]
+    fn host_command_passes_the_explicit_cursor_choice_for_each_source() {
+        // Omitting false would silently restore the whole-screen default in the
+        // child; omitting true would hide the pointer in a shared window.
+        for (hwnd, show_cursor) in [(0, false), (0, true), (12, false), (12, true)] {
+            let mut source = target(1920, 1080);
+            source.hwnd = hwnd;
+            let command = Supervisor::host_command(
+                &source,
+                &QUALITIES[1],
+                60,
+                "ws://127.0.0.1:9000/ws",
+                &[],
+                show_cursor,
+            )
+            .unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let index = args.iter().position(|arg| arg == "--show-cursor").unwrap();
+            assert_eq!(args[index + 1], show_cursor.to_string());
+        }
     }
 
     #[test]

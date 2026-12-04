@@ -12,6 +12,41 @@ use crate::{
 use gpui::{div, prelude::*, px, rgb, AnimationExt, Context, SharedString};
 
 impl Orange {
+    fn cursor_checkbox(&self, hwnd: i64, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let checked = self.cursor_choices.visible(hwnd);
+        div()
+            .id(SharedString::from(format!("cursor-{hwnd}")))
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .size(px(14.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if checked { ORANGE } else { MUTED }))
+                    .bg(rgb(if checked { ORANGE } else { SURFACE }))
+                    .text_color(rgb(INK))
+                    .text_size(px(11.0))
+                    .child(if checked { "✓" } else { "" }),
+            )
+            .child(label(self.copy().pick.show_cursor, TEXT).text_xs())
+            .on_activate(cx, UiCue::Select, move |this, _, _, cx| {
+                // This control sits inside a source card. on_activate stops
+                // propagation so checking it never starts the stream.
+                this.apply_picker_control(crate::PickerControlEvent::ToggleCursor(hwnd));
+                cx.notify();
+            })
+    }
+
     pub(super) fn render_pick(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let copy = self.copy();
         let selected = self.quality;
@@ -269,7 +304,8 @@ impl Orange {
                             .group_hover(group.clone(), |s| s.text_color(rgb(ORANGE)))
                             .child(target.title.clone()),
                     )
-                    .child(label(meta, FAINT).text_xs()),
+                    .child(label(meta, FAINT).text_xs())
+                    .child(self.cursor_checkbox(target.hwnd, cx)),
             )
             .child(
                 div()
@@ -422,7 +458,8 @@ impl Orange {
                             .text_xs()
                             .text_color(rgb(FAINT))
                             .child(meta),
-                    ),
+                    )
+                    .child(self.cursor_checkbox(hwnd, cx)),
             )
             .on_activate(cx, None, move |this, _, _, cx| {
                 this.start_stream(target.clone());

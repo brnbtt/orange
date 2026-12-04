@@ -192,6 +192,7 @@ pub struct Pick {
     pub sources_available: &'static str,
     pub choose_what: &'static str,
     pub click_preview: &'static str,
+    pub show_cursor: &'static str,
     pub refresh: &'static str,
     pub finding_windows: &'static str,
     pub no_windows: &'static str,

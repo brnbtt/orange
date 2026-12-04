@@ -155,6 +155,30 @@ fn poll_login(
 /// linger until something else happened to trigger a render.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 
+/// Choices belong to the currently enumerated targets, not reusable HWNDs in
+/// a later picker visit. Untouched targets keep their historical capture defaults.
+#[derive(Default)]
+struct PickerCursorChoices(std::collections::HashMap<i64, bool>);
+
+impl PickerCursorChoices {
+    fn visible(&self, hwnd: i64) -> bool {
+        self.0.get(&hwnd).copied().unwrap_or(hwnd == 0)
+    }
+
+    fn toggle(&mut self, hwnd: i64) {
+        self.0.insert(hwnd, !self.visible(hwnd));
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerControlEvent {
+    ToggleCursor(i64),
+}
+
 fn begin_picker_refresh(
     windows: &mut Vec<WindowTarget>,
     thumbnails: &mut std::collections::HashMap<i64, std::sync::Arc<gpui::RenderImage>>,
@@ -226,6 +250,7 @@ struct Orange {
     windows: Vec<WindowTarget>,
     /// Thumbnails keyed by window handle, filled in asynchronously.
     thumbnails: std::collections::HashMap<i64, std::sync::Arc<gpui::RenderImage>>,
+    cursor_choices: PickerCursorChoices,
     /// Results arriving from the capture thread.
     thumbnail_job: PickerJobs,
     /// Discord avatar decoded off the UI thread.
@@ -378,6 +403,12 @@ fn fingerprint(write: impl FnOnce(&mut std::collections::hash_map::DefaultHasher
 }
 
 impl Orange {
+    fn apply_picker_control(&mut self, event: PickerControlEvent) {
+        match event {
+            PickerControlEvent::ToggleCursor(hwnd) => self.cursor_choices.toggle(hwnd),
+        }
+    }
+
     fn play_interaction(&self, before: Screen, active: bool, fallback: Option<sound::UiCue>) {
         // The root focus handle is assigned on the first frame. Check before
         // that and at the time of the change, so restoring the window never
@@ -1022,6 +1053,7 @@ impl Orange {
             session,
             windows: Vec::new(),
             thumbnails: std::collections::HashMap::new(),
+            cursor_choices: PickerCursorChoices::default(),
             thumbnail_job: PickerJobs::default(),
             avatar: None,
             avatar_job,
@@ -1502,6 +1534,7 @@ impl Orange {
     }
 
     fn refresh_windows(&mut self) {
+        self.cursor_choices.clear();
         begin_picker_refresh(
             &mut self.windows,
             &mut self.thumbnails,
@@ -1557,12 +1590,14 @@ impl Orange {
             return;
         }
         let preview = self.thumbnails.get(&target.hwnd).cloned();
+        let show_cursor = self.cursor_choices.visible(target.hwnd);
         match Supervisor::host(
             &target,
             &self.quality(),
             self.fps,
             &self.server,
             &self.visible_to(),
+            show_cursor,
         ) {
             Ok(stream) => {
                 self.active_target = Some(target);
@@ -1571,6 +1606,7 @@ impl Orange {
                 self.copied_code = None;
                 self.copied_at = None;
                 self.screen = Screen::Streaming;
+                self.cursor_choices.clear();
                 self.clear_error();
             }
             Err(err) => self.show_error(err.to_string()),
@@ -2029,6 +2065,7 @@ mod tests {
             session: Some(login_session()),
             windows: Vec::new(),
             thumbnails: Default::default(),
+            cursor_choices: PickerCursorChoices::default(),
             thumbnail_job: Default::default(),
             avatar: None,
             avatar_job: Default::default(),
@@ -2145,6 +2182,37 @@ mod tests {
         let before = app.digest();
         app.friends[0].name = "Renamed".into();
         assert!(app.digest() != before);
+    }
+
+    #[test]
+    fn cursor_choices_start_with_source_defaults_and_do_not_leak_between_targets() {
+        // Desktop cursor was on and window cursor off before the control existed.
+        let mut choices = PickerCursorChoices::default();
+        assert!(choices.visible(0));
+        assert!(!choices.visible(11));
+        assert!(!choices.visible(22));
+        choices.toggle(0);
+        choices.toggle(11);
+        assert!(!choices.visible(0));
+        assert!(choices.visible(11));
+        assert!(!choices.visible(22));
+        choices.toggle(11);
+        assert!(!choices.visible(11));
+        choices.clear();
+        assert!(choices.visible(0));
+        assert!(!choices.visible(11));
+    }
+
+    #[test]
+    fn cursor_checkbox_control_event_only_changes_picker_state() {
+        let mut app = friend_test_app();
+        app.screen = Screen::PickWindow;
+
+        app.apply_picker_control(PickerControlEvent::ToggleCursor(0));
+
+        assert!(!app.cursor_choices.visible(0));
+        assert!(app.active_target.is_none());
+        assert!(app.screen == Screen::PickWindow);
     }
 
     #[test]

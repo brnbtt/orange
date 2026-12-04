@@ -82,6 +82,7 @@ pub const CATALOG: Catalog = Catalog {
         sources_available: "{} FONTES DISPONÍVEIS",
         choose_what: "Escolha o que compartilhar",
         click_preview: "Clique em uma prévia para começar na hora.",
+        show_cursor: "Mostrar cursor",
         refresh: "Atualizar",
         finding_windows: "Procurando janelas…",
         no_windows: "Nenhuma janela encontrada",

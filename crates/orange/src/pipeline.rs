@@ -175,6 +175,8 @@ pub struct CaptureSettings {
     pub fps: u32,
     /// Downscale on the GPU. `None` keeps the window's native size.
     pub scale: Option<(u32, u32)>,
+    /// An explicit cursor choice; absent keeps the source-specific CLI default.
+    pub show_cursor: Option<bool>,
     /// Capture audio from this process only. `None` disables audio.
     pub audio_pid: Option<u32>,
 }
@@ -188,6 +190,7 @@ impl Default for CaptureSettings {
             bitrate: 30_000,
             fps: 60,
             scale: None,
+            show_cursor: None,
             audio_pid: None,
         }
     }
@@ -294,12 +297,13 @@ pub fn build_capture_chain(settings: &CaptureSettings) -> String {
         None => String::new(),
     };
 
+    let show_cursor = settings.show_cursor.unwrap_or(settings.hwnd == 0);
     let source = if settings.hwnd == 0 {
-        "d3d11screencapturesrc capture-api=wgc monitor-index=0 show-cursor=true".to_string()
+        format!("d3d11screencapturesrc name=stream-capture capture-api=wgc monitor-index=0 show-cursor={show_cursor}")
     } else {
         format!(
-            "d3d11screencapturesrc window-handle={} capture-api=wgc \
-             window-capture-mode=client show-cursor=false",
+            "d3d11screencapturesrc name=stream-capture window-handle={} capture-api=wgc \
+             window-capture-mode=client show-cursor={show_cursor}",
             settings.hwnd
         )
     };
@@ -579,6 +583,31 @@ mod tests {
         assert!(chain.contains("nvd3d11h265enc"));
         assert!(chain.contains("h265parse"));
         assert!(!chain.contains("mfh265enc"));
+    }
+
+    #[test]
+    fn cursor_choice_reaches_the_capture_element_for_screens_and_windows() {
+        // A checkbox that changes only the client preview does not change the
+        // WGC frames sent to viewers. Inspect the element built by the real chain.
+        gst::init().unwrap();
+        for (hwnd, choice, expected) in [
+            (0, None, true),
+            (123, None, false),
+            (0, Some(false), false),
+            (0, Some(true), true),
+            (123, Some(false), false),
+            (123, Some(true), true),
+        ] {
+            let settings = CaptureSettings {
+                hwnd,
+                show_cursor: choice,
+                ..CaptureSettings::default()
+            };
+            let bin =
+                gst::parse::bin_from_description(&build_capture_chain(&settings), true).unwrap();
+            let capture = bin.by_name("stream-capture").unwrap();
+            assert_eq!(capture.property::<bool>("show-cursor"), expected);
+        }
     }
 
     #[test]

@@ -329,6 +329,13 @@ d3d11screencapturesrc
 - NACK, periodic keyframes, and redraw requests support recovery and late joins, including windows that are not repainting.
 - `--codec auto` tries `mfh265enc`, `nvd3d11h265enc`, `mfh264enc`, then `nvd3d11h264enc`; explicit CLI codec choices retain their fixed factories without fallback.
 
+- The source picker offers a cursor checkbox on each source. Before a choice,
+  whole-screen capture shows the cursor and window capture hides it, matching
+  the historical behavior. The desktop sends an explicit `--show-cursor true|false`
+  to the initial host child; CLI users that omit the option retain source-specific
+  defaults. This setting is applied only when the host child starts and does not
+  implement a mid-stream source or cursor switch.
+
 Audio construction failure disables optional audio. Once linked into the shared pipeline, a later audio error can end the host session.
 
 ```text
@@ -426,7 +433,7 @@ are named in the test that owns them.
 | --- | --- |
 | Signal JSON tags, fields, defaults, and peer stamping | `crates/orange-signal/src/protocol.rs` |
 | Client window discovery JSON from `orange list --json` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
-| Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --visible-to`; `watch --code --server --cascade --profile` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
+| Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --show-cursor --visible-to`; `watch --code --server --cascade --profile` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
 | `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; `wait`/`since` opt into bounded waiting and a response `revision`, `watching=true` opts into the `watching` state | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |

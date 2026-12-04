@@ -257,6 +257,9 @@ struct QualityArgs {
     /// Downscale on the GPU, e.g. 1920x1080.
     #[arg(long)]
     scale: Option<String>,
+    /// Show the cursor in captured video; omitted uses the source default.
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+    show_cursor: Option<bool>,
 }
 
 impl QualityArgs {
@@ -308,6 +311,7 @@ impl QualityArgs {
             bitrate,
             fps,
             scale,
+            show_cursor: self.show_cursor,
             // Scope audio to the captured window's process, so voice chat and
             // music stay out of the stream. Whole-screen sharing captures
             // everything, which is the expected behaviour there.
@@ -943,6 +947,61 @@ mod tests {
 
         assert_eq!(automatic.bitrate, None);
         assert_eq!(overridden.bitrate, Some(100_001));
+    }
+
+    #[test]
+    fn host_cursor_flag_accepts_both_values_and_preserves_omitted_default() {
+        // The desktop must be able to send false as well as true, while older
+        // CLI callers that omit the option retain their source-specific defaults.
+        assert_eq!(
+            host_quality(&["orange", "host", "--hwnd", "0"]).show_cursor,
+            None
+        );
+        for value in [false, true] {
+            let flag = value.to_string();
+            let parsed = host_quality(&["orange", "host", "--hwnd", "1", "--show-cursor", &flag]);
+            assert_eq!(parsed.show_cursor, Some(value));
+        }
+        assert!(Cli::try_parse_from(["orange", "host", "--hwnd", "1", "--show-cursor"]).is_err());
+    }
+
+    #[test]
+    fn host_cursor_argument_reaches_the_wgc_element() {
+        // Exercise the same argument-to-settings-to-element path as the host,
+        // rather than proving only that clap parsed a value.
+        gst::init().unwrap();
+        for (hwnd, choice, expected) in [
+            (0, None, true),
+            (1, None, false),
+            (0, Some(false), false),
+            (0, Some(true), true),
+            (1, Some(false), false),
+            (1, Some(true), true),
+        ] {
+            let handle = hwnd.to_string();
+            let value = choice.map(|value| if value { "true" } else { "false" });
+            let mut args = vec![
+                "orange",
+                "host",
+                "--hwnd",
+                &handle,
+                "--fps",
+                "60",
+                "--scale",
+                "640x360",
+                "--no-audio",
+            ];
+            if let Some(value) = value {
+                args.extend(["--show-cursor", value]);
+            }
+            let settings = host_quality(&args).settings(hwnd).unwrap();
+            let capture =
+                gst::parse::bin_from_description(&pipeline::build_capture_chain(&settings), true)
+                    .unwrap()
+                    .by_name("stream-capture")
+                    .unwrap();
+            assert_eq!(capture.property::<bool>("show-cursor"), expected);
+        }
     }
 
     /// The client joins the roster with commas and omits the flag entirely for an

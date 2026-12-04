@@ -128,3 +128,11 @@ keyboard menu and drag handle. It also checks that holding a drag at the edge
 continues scrolling a long roster.
 Run native input checks separately from the workspace tests, which also open
 Windows and can take focus.
+
+## Cursor control regression
+
+Against a current prepared fixture, run `test-cursor-controls.py` with the same
+worktree and optional `--binary` arguments. It checks the screen and window
+defaults and both overrides with native mouse input, and verifies that clicking
+the checkbox does not start sharing. A temporary stub records the child command;
+it does not capture the desktop or open a room. The script restores the pointer.

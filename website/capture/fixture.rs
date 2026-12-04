@@ -107,6 +107,7 @@ fn state() -> Orange {
         }),
         windows,
         thumbnails,
+        cursor_choices: PickerCursorChoices::default(),
         thumbnail_job: PickerJobs::default(),
         avatar: None,
         avatar_job: AvatarJobs::default(),
