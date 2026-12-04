@@ -88,7 +88,7 @@ try:
         subprocess.run(["rustc", str(temporary / "stub.rs"), "-o", str(temporary / "orange.exe")], check=True)
         for kind, action, expected in [
             ("screen", "default", "true"), ("screen", "toggle", "false"),
-            ("window", "default", "false"),
+            ("window", "default", "false"), ("window", "toggle", "true"),
             ("screen", "keyboard", "true"),
         ]:
             argsfile = temporary / f"args-{kind}-{action}.txt"
@@ -111,7 +111,7 @@ try:
                 hwnd = found[0]
                 bring_forward(hwnd)
                 time.sleep(1)
-                checkbox = (138, 192) if kind == "screen" else (58, 420)
+                checkbox = (138, 192) if kind == "screen" else (58, 392)
                 if action == "toggle":
                     click(hwnd, checkbox)
                     assert not argsfile.exists(), "Checkbox click started a stream"
