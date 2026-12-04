@@ -545,7 +545,7 @@ fn run(cli: Cli) -> Result<()> {
                 state.set_watch_roster(Some(orange_signal::WatchRoster {
                     others: vec![profile("Maya"), None, profile("João"), profile("Sam")],
                     can_share_profile: true,
-                    sharing_profile: false,
+                    sharing_profile: true,
                     host_portrait: None,
                 }));
             }

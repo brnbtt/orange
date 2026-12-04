@@ -6,11 +6,13 @@ pub const MAX_CO_VIEWERS: usize = 15;
 pub const WATCH_AVATAR_SIDE: usize = 24;
 pub(crate) const WATCH_AVATAR_BYTES: usize = WATCH_AVATAR_SIDE * WATCH_AVATAR_SIDE * 4;
 
-/// A room-only view of other viewers. Null entries are guests.
+/// A room-only view of other viewers. Null entries are anonymous guests.
+/// Authenticated identities default to visible regardless of friendship.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchRoster {
     pub others: Vec<Option<WatchProfile>>,
     pub can_share_profile: bool,
+    /// Whether this roster-capable viewer is currently publishing its profile.
     pub sharing_profile: bool,
     /// The host's normalized 24 × 24 RGBA portrait, never an image URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +70,9 @@ pub enum Signal {
     /// Viewer -> server: join a room.
     Join {
         code: String,
+        /// True for current roster-capable clients. False means a legacy or
+        /// headless client; the relay may include its authenticated identity
+        /// in snapshots for current viewers, but sends it no roster control.
         #[serde(default, skip_serializing_if = "is_false")]
         watch_roster: bool,
     },

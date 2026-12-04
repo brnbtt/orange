@@ -286,11 +286,29 @@ host client            relay                       viewer client
 - The joining surface uses the authenticated host's portrait when available.
   The relay uses the co-viewer avatar path's canonical Discord URL validation,
   bounded download and normalization, then includes fixed-size RGBA pixels in
-  opted-in roster snapshots. Fetching does not delay stream negotiation; old
-  relays and unavailable or invalid portraits retain the host initial. The
-  first-video dissolve uses the portrait last painted on the native surface,
-  or the initial if none was painted. A later portrait does not change that
-  handoff or appear over the video once the dissolve has finished.
+  opted-in roster snapshots. Authenticated names and avatars are visible to
+  every other roster-capable viewer in the same room by default, regardless of
+  friendship. Anonymous connections appear as `Guest`. The account's relay-
+  verified identity supplies the name and canonical Discord avatar; peer JSON
+  cannot replace it. A roster-capable viewer has `Hide my profile` and
+  `Show my profile` controls, and hide/re-enable updates the room snapshot
+  immediately. Hiding removes only the relay-verified name and pixels from the
+  room roster; it does not change room access or discovery.
+- Legacy/headless joins with `watch_roster=false` can be authenticated and are
+  then included by default in roster snapshots sent to current roster-capable
+  viewers in that same room. The relay never sends a roster snapshot to a legacy
+  client and the legacy protocol has no hide/re-enable message, so legacy and
+  headless users cannot hide through Orange and the UI never offers or claims
+  that control for them. This is a limitation of the legacy client protocol,
+  not a silent opt-out: current clients display the authenticated legacy
+  identity in the room, no identity is synthesized or supplied by peer JSON,
+  and unrelated rooms receive no profile state. If authentication is expired or
+  failed, legacy/headless joins remain anonymous and render as `Guest`.
+- Co-viewer portrait fetching does not delay stream negotiation. Failures,
+  unavailable or invalid portraits and old relays retain the name or host
+  initial. The first-video dissolve uses the portrait last painted on the native
+  surface, or the initial if none was painted. A later portrait does not change
+  that handoff or appear over the video once the dissolve has finished.
 - Accepted relationships authorize discovery even for already-running rooms.
   Pending and closed rows override `visible_to`, including removal tombstones.
   Only pairs with no canonical row use the old room visibility list. Friend
@@ -432,6 +450,7 @@ are named in the test that owns them.
 | Contract | Authority |
 | --- | --- |
 | Signal JSON tags, fields, defaults, and peer stamping | `crates/orange-signal/src/protocol.rs` |
+| `WatchRoster` and `ShareViewerProfile`: authenticated roster identities default visible, names/avatars are relay-verified, `watch_roster=false` is an older/headless client that receives no snapshot and has no hide control | `crates/orange-signal/src/protocol.rs`, `crates/orange-signal/src/relay/roster.rs` |
 | Client window discovery JSON from `orange list --json` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --show-cursor --visible-to`; `watch --code --server --cascade --profile` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
 | `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; `wait`/`since` opt into bounded waiting and a response `revision`, `watching=true` opts into the `watching` state | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |

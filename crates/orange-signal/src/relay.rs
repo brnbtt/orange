@@ -21,7 +21,7 @@ const ROOM_VIEWER_CAPACITY: usize = MAX_CO_VIEWERS + 1;
 
 mod avatar;
 mod roster;
-use roster::RosterSubscriber;
+use roster::{RosterSubscriber, ViewerProfile};
 
 /// Human-friendly room code. Avoids characters that are easy to misread aloud
 /// (0/O, 1/I), because these get shared over voice chat.
@@ -98,6 +98,7 @@ struct Viewer {
     /// Authenticated Discord id at the time this socket joined the room.
     id: Option<String>,
     joined_at: Instant,
+    profile: Option<ViewerProfile>,
     roster: Option<RosterSubscriber>,
 }
 
@@ -107,6 +108,7 @@ impl Viewer {
             tx,
             id,
             joined_at: Instant::now(),
+            profile: None,
             roster: None,
         }
     }
@@ -773,6 +775,9 @@ where
 
             match signal {
                 Signal::Authenticate { session } => {
+                    // A later failed/revoked authentication must not leave an
+                    // earlier successful identity attached to this socket.
+                    identity = None;
                     match auth.identify(&session).await {
                         Some(found) => {
                             let _ = tx.try_send(Message::Text(
@@ -868,6 +873,12 @@ where
                             // cannot route its first reply before we attach.
                             let first = room.viewers.is_empty();
                             let mut viewer = Viewer::new(tx.clone(), id);
+                            let viewer_profile = identity
+                                .as_ref()
+                                .and_then(|identity| ViewerProfile::new(identity, watch_roster));
+                            if let Some(profile) = &viewer_profile {
+                                viewer.profile = Some(profile.clone());
+                            }
                             if watch_roster {
                                 viewer.roster = Some(RosterSubscriber::new(
                                     roster_tx.clone(),
@@ -875,6 +886,7 @@ where
                                 ));
                             }
                             room.viewers.insert(peer.clone(), viewer);
+                            let viewer_avatar_url = room.begin_viewer_avatar_fetch(&peer);
                             if let Some(usage) = &usage {
                                 usage.record(Change::ViewerJoined { first });
                             }
@@ -889,6 +901,9 @@ where
                                 .to_json(),
                             ))?;
                             room.update_watch_rosters();
+                            if let Some(url) = viewer_avatar_url {
+                                avatar_fetch = Some(Box::pin(fetch_avatar(url)));
+                            }
                         }
                         Some(room) if room.host.is_some() => {
                             tx.try_send(Message::Text(

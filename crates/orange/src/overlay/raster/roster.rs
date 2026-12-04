@@ -13,6 +13,14 @@ const NAME_ACTION: f32 = 52.0;
 const GAP: f32 = 8.0;
 const CHIP_TOP: f32 = MARGIN + BUTTON + GAP;
 
+fn profile_action(sharing_profile: bool) -> (&'static str, &'static str) {
+    if sharing_profile {
+        ("Hide my profile", "Visible to everyone in this stream")
+    } else {
+        ("Show my profile", "Hidden from everyone in this stream")
+    }
+}
+
 pub(super) fn render(
     state: &OverlayState,
     panels: &mut Vec<Panel>,
@@ -228,11 +236,7 @@ pub(super) fn render(
                     8.0 * raster_scale,
                     rgba(ORANGE, alpha * (0.10 + 0.12 * share_hover)),
                 );
-                let (action, visibility) = if roster.sharing_profile {
-                    ("Hide my profile", "Visible to anyone in this stream")
-                } else {
-                    ("Share my profile", "With anyone in this stream")
-                };
+                let (action, visibility) = profile_action(roster.sharing_profile);
                 draw_label(
                     pixmap,
                     16.0,
@@ -365,6 +369,18 @@ fn ellipsize(name: &str, max_width: f32, size: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_action_copy_names_the_everyone_visibility_and_reenable_action() {
+        assert_eq!(
+            profile_action(true),
+            ("Hide my profile", "Visible to everyone in this stream")
+        );
+        assert_eq!(
+            profile_action(false),
+            ("Show my profile", "Hidden from everyone in this stream")
+        );
+    }
 
     #[test]
     fn normalized_portraits_paint_in_a_circle_and_respect_overlay_opacity() {

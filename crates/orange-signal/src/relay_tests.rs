@@ -144,7 +144,9 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
     assert_eq!(requested_host.as_str(), host_url);
 
     let mut viewer = join(&url, &code, Some("viewer-token"), true).await;
-    assert!(roster(&mut viewer).await.host_portrait.is_none());
+    let initial_viewer_roster = roster(&mut viewer).await;
+    assert!(initial_viewer_roster.host_portrait.is_none());
+    assert!(initial_viewer_roster.sharing_profile);
     assert!(matches!(
         receive_client_signal(&mut host).await,
         Signal::ViewerJoined { .. }
@@ -161,19 +163,8 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
         .is_none());
     assert_eq!(roster(&mut viewer).await.others.len(), 1);
     let mut observer = join(&url, &code, None, true).await;
-    assert_eq!(roster(&mut observer).await.others.len(), 2);
-    assert_eq!(roster(&mut viewer).await.others.len(), 2);
-    assert!(matches!(
-        receive_client_signal(&mut host).await,
-        Signal::ViewerJoined { .. }
-    ));
-
-    viewer
-        .outgoing
-        .send(Signal::ShareViewerProfile { enabled: true })
-        .unwrap();
-    assert!(roster(&mut viewer).await.sharing_profile);
     let before = roster(&mut observer).await;
+    assert_eq!(before.others.len(), 2);
     let profile = before
         .others
         .iter()
@@ -181,6 +172,11 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
         .find(|profile| profile.name == "Viewer")
         .unwrap();
     assert!(profile.avatar.is_none());
+    assert_eq!(roster(&mut viewer).await.others.len(), 2);
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerJoined { .. }
+    ));
     let (requested_viewer, complete_viewer) =
         tokio::time::timeout(Duration::from_secs(2), fetches.recv())
             .await
@@ -1237,6 +1233,84 @@ async fn expired_authentication_still_allows_anonymous_hosting() {
 }
 
 #[tokio::test]
+async fn expired_or_failed_authentication_keeps_legacy_and_roster_viewers_anonymous() {
+    let auth = auth::Auth::new(None);
+    let app = server::router(server::AppState {
+        rooms: Rooms::default(),
+        auth,
+        social: crate::social::Social::new(None),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut host = crate::connect(&url).await.unwrap();
+    host.outgoing
+        .send(Signal::Authenticate {
+            session: "expired".into(),
+        })
+        .unwrap();
+    host.outgoing
+        .send(Signal::Host { visible_to: vec![] })
+        .unwrap();
+    let Signal::Hosting { code, .. } = receive_client_signal(&mut host).await else {
+        panic!("expected room")
+    };
+
+    async fn join(url: &str, code: &str, roster: bool) -> crate::SignalClient {
+        let mut client = crate::connect(url).await.unwrap();
+        client
+            .outgoing
+            .send(Signal::Authenticate {
+                session: "expired".into(),
+            })
+            .unwrap();
+        client
+            .outgoing
+            .send(Signal::Join {
+                code: code.into(),
+                watch_roster: roster,
+            })
+            .unwrap();
+        assert!(matches!(
+            receive_client_signal(&mut client).await,
+            Signal::StreamInfo { .. }
+        ));
+        client
+    }
+
+    let legacy = join(&url, &code, false).await;
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerJoined {
+            id: None,
+            name: None,
+            ..
+        }
+    ));
+    let mut current = join(&url, &code, true).await;
+    assert!(matches!(
+        receive_client_signal(&mut host).await,
+        Signal::ViewerJoined {
+            id: None,
+            name: None,
+            ..
+        }
+    ));
+    let Signal::WatchRoster { roster } = receive_client_signal(&mut current).await else {
+        panic!("expected roster")
+    };
+    assert_eq!(roster.others, vec![None]);
+    assert!(!roster.can_share_profile);
+    assert!(!roster.sharing_profile);
+
+    current.close().await;
+    legacy.close().await;
+    host.close().await;
+    relay.abort();
+}
+
+#[tokio::test]
 async fn host_and_viewer_receive_same_opaque_diagnostic_session() {
     let rooms = Rooms::default();
     let app = server::router(server::AppState {
@@ -1352,7 +1426,7 @@ async fn receive_client_signal(client: &mut crate::SignalClient) -> Signal {
 }
 
 #[tokio::test]
-async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent() {
+async fn co_viewer_roster_updates_in_room_with_default_visibility_hide_and_reenable() {
     let auth = auth::Auth::new(None);
     auth.insert_session_for_test(
         "viewer-token",
@@ -1361,6 +1435,17 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
             name: "Ana\u{202e}".into(),
             avatar_url: Some(
                 "https://cdn.discordapp.com/avatars/private-account-id/avatar.png".into(),
+            ),
+        },
+    )
+    .await;
+    auth.insert_session_for_test(
+        "legacy-token",
+        Identity {
+            id: "legacy-account-id".into(),
+            name: "Legacy\u{061c} User".into(),
+            avatar_url: Some(
+                "https://cdn.discordapp.com/avatars/legacy-account-id/avatar.png".into(),
             ),
         },
     )
@@ -1440,18 +1525,46 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
         WatchRoster {
             others: vec![None],
             can_share_profile: true,
-            sharing_profile: false,
+            sharing_profile: true,
             host_portrait: None,
         }
     );
-    assert_eq!(roster(&mut guest).await.others, vec![None]);
+    assert_eq!(
+        roster(&mut guest).await.others,
+        vec![Some(crate::WatchProfile {
+            name: "Ana".into(),
+            avatar: None,
+        })]
+    );
     assert!(matches!(
         receive_client_signal(&mut host).await,
         Signal::ViewerJoined { .. }
     ));
 
-    let mut legacy = join(&url, &code, Some("viewer-token"), false).await;
-    assert_eq!(roster(&mut guest).await.others, vec![None, None]);
+    let mut legacy = join(&url, &code, Some("legacy-token"), false).await;
+    assert_eq!(
+        roster(&mut guest).await.others,
+        vec![
+            Some(crate::WatchProfile {
+                name: "Ana".into(),
+                avatar: None,
+            }),
+            Some(crate::WatchProfile {
+                name: "Legacy User".into(),
+                avatar: None,
+            }),
+        ]
+    );
+    assert_eq!(
+        roster(&mut named).await.others,
+        vec![
+            None,
+            Some(crate::WatchProfile {
+                name: "Legacy User".into(),
+                avatar: None,
+            })
+        ]
+    );
     let Signal::ViewerJoined { peer, .. } = receive_client_signal(&mut host).await else {
         panic!("expected legacy viewer to join")
     };
@@ -1462,8 +1575,8 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
             sdp: "fixture".into(),
         })
         .unwrap();
-    // The old viewer gets only existing wire messages. Its sibling using the
-    // same account won't count it as another person in its own roster.
+    // The old viewer gets only existing wire messages. It receives no
+    // WatchRoster snapshot or hide control, while current viewers above do.
     assert!(matches!(
         receive_client_signal(&mut legacy).await,
         Signal::Sdp { .. }
@@ -1471,23 +1584,51 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
 
     named
         .outgoing
-        .send(Signal::ShareViewerProfile { enabled: true })
+        .send(Signal::ShareViewerProfile { enabled: false })
         .unwrap();
     assert_eq!(
         roster(&mut named).await,
         WatchRoster {
-            others: vec![None],
+            others: vec![
+                None,
+                Some(crate::WatchProfile {
+                    name: "Legacy User".into(),
+                    avatar: None,
+                })
+            ],
             can_share_profile: true,
-            sharing_profile: true,
+            sharing_profile: false,
             host_portrait: None,
         }
     );
-    let signal = receive_client_signal(&mut guest).await;
     assert_eq!(
-        serde_json::to_value(signal).unwrap(),
-        serde_json::json!({
-            "type": "watchroster", "roster": { "others": [{"name": "Ana"}, null], "can_share_profile": false, "sharing_profile": false }
-        })
+        roster(&mut guest).await.others,
+        vec![
+            None,
+            Some(crate::WatchProfile {
+                name: "Legacy User".into(),
+                avatar: None,
+            }),
+        ]
+    );
+
+    named
+        .outgoing
+        .send(Signal::ShareViewerProfile { enabled: true })
+        .unwrap();
+    assert!(roster(&mut named).await.sharing_profile);
+    assert_eq!(
+        roster(&mut guest).await.others,
+        vec![
+            Some(crate::WatchProfile {
+                name: "Ana".into(),
+                avatar: None,
+            }),
+            Some(crate::WatchProfile {
+                name: "Legacy User".into(),
+                avatar: None,
+            }),
+        ]
     );
 
     // A client cannot publish a roster or give itself a name. The host still
@@ -1522,9 +1663,26 @@ async fn co_viewer_roster_updates_in_room_and_profiles_require_explicit_consent(
         .outgoing
         .send(Signal::ShareViewerProfile { enabled: false })
         .unwrap();
-    assert_eq!(roster(&mut guest).await.others, vec![None, None]);
+    assert_eq!(
+        roster(&mut guest).await.others,
+        vec![
+            None,
+            Some(crate::WatchProfile {
+                name: "Legacy User".into(),
+                avatar: None,
+            }),
+        ]
+    );
+    // Consume the named viewer's own roster update after hide as well.
+    assert!(!roster(&mut named).await.sharing_profile);
     named.close().await;
-    assert_eq!(roster(&mut guest).await.others, vec![None]);
+    assert_eq!(
+        roster(&mut guest).await.others,
+        vec![Some(crate::WatchProfile {
+            name: "Legacy User".into(),
+            avatar: None,
+        })]
+    );
     drop(legacy);
     assert!(roster(&mut guest).await.others.is_empty());
     relay.abort();
