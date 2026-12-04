@@ -241,7 +241,11 @@ fn stream() -> bool {
             header.lpData = PSTR(buffer.as_mut_ptr().cast());
             header.dwBufferLength = (BLOCK * 2) as u32;
             waveOutPrepareHeader(device, header, header_size);
-            mix(&mut buffer[..]);
+            // Opening an idle endpoint at the same instant its first cue
+            // arrives can make device activation sound like a pop. Let one
+            // full ring of silence reach the endpoint first; voices stay at
+            // position zero until the first completed block is refilled.
+            buffer.fill(0);
             waveOutWrite(device, header, header_size);
         }
 

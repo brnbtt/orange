@@ -706,3 +706,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sound/idle_output_tests.rs"]
+mod idle_output_tests;
