@@ -291,8 +291,8 @@ host client            relay                       viewer client
   friendship. Anonymous connections appear as `Guest`. The account's relay-
   verified identity supplies the name and canonical Discord avatar; peer JSON
   cannot replace it. A roster-capable viewer has `Hide from co-viewers` and
-  `Show to co-viewers` controls. The visible detail says `Co-viewers see; host
-  sees`; the hidden detail says `Co-viewers hidden; host sees`. Hide/re-enable
+  `Show to co-viewers` controls. Both actions use the detail `Host still sees
+  your profile`. Hide/re-enable
   updates the room snapshot immediately.
   Hiding removes only the relay-verified name and pixels from other roster-
   capable viewers' `WatchRoster`; it does not retract or change the host's

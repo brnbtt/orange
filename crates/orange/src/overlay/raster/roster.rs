@@ -15,9 +15,9 @@ const CHIP_TOP: f32 = MARGIN + BUTTON + GAP;
 
 fn profile_action(sharing_profile: bool) -> (&'static str, &'static str) {
     if sharing_profile {
-        ("Hide from co-viewers", "Co-viewers see; host sees")
+        ("Hide from co-viewers", "Host still sees your profile")
     } else {
-        ("Show to co-viewers", "Co-viewers hidden; host sees")
+        ("Show to co-viewers", "Host still sees your profile")
     }
 }
 
@@ -374,12 +374,53 @@ mod tests {
     fn profile_action_copy_names_co_viewer_visibility_and_host_visibility() {
         assert_eq!(
             profile_action(true),
-            ("Hide from co-viewers", "Co-viewers see; host sees")
+            ("Hide from co-viewers", "Host still sees your profile")
         );
         assert_eq!(
             profile_action(false),
-            ("Show to co-viewers", "Co-viewers hidden; host sees")
+            ("Show to co-viewers", "Host still sees your profile")
         );
+    }
+
+    #[test]
+    fn smallest_profile_panel_text_fits_at_real_font_sizes_and_scale() {
+        gst::init().unwrap();
+        assert!(text::available());
+
+        const PANEL_WIDTH: f32 = 186.0;
+        const INNER_WIDTH: f32 = PANEL_WIDTH - 32.0;
+
+        for dpi in [1.0, 1.5, 2.0] {
+            let mut state =
+                OverlayState::new(crate::window::PlaybackProfile::FriendViewer { cascade: 0 });
+            state.dpi = dpi;
+            let raster_scale = state.ui_scale();
+            for (action, detail) in [profile_action(true), profile_action(false)] {
+                let action_width = text::width(action, LABEL, Weight::Semibold);
+                let detail_width = text::width(detail, 11.0, Weight::Regular);
+
+                assert!(
+                    action_width <= INNER_WIDTH,
+                    "{action:?} is {action_width}px logical at DPI scale {dpi}; panel inner width is {INNER_WIDTH}px"
+                );
+                assert!(
+                    detail_width <= INNER_WIDTH,
+                    "{detail:?} is {detail_width}px logical at DPI scale {dpi}; panel inner width is {INNER_WIDTH}px"
+                );
+
+                let action_raster_width =
+                    text::width(action, LABEL * raster_scale, Weight::Semibold);
+                let detail_raster_width = text::width(detail, 11.0 * raster_scale, Weight::Regular);
+                assert!(
+                    action_raster_width <= INNER_WIDTH * raster_scale,
+                    "{action:?} raster width {action_raster_width}px exceeds smallest panel"
+                );
+                assert!(
+                    detail_raster_width <= INNER_WIDTH * raster_scale,
+                    "{detail:?} raster width {detail_raster_width}px exceeds smallest panel"
+                );
+            }
+        }
     }
 
     #[test]
