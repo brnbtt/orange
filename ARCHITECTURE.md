@@ -586,6 +586,7 @@ Direct PowerShell contract tests do not publish or deploy:
 
 ```powershell
 .\deploy\test-azure-script.ps1
+.\packaging\windows\test-build-environment.ps1
 .\packaging\windows\test-installer.ps1
 .\packaging\windows\test-package-provenance.ps1
 .\packaging\windows\test-beta-publish.ps1

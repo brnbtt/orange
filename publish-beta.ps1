@@ -262,6 +262,7 @@ function Invoke-BetaPublish {
             }
         }
 
+        & (Join-Path $root "packaging\windows\test-build-environment.ps1")
         & (Join-Path $root "packaging\windows\test-installer.ps1")
         & (Join-Path $root "packaging\windows\test-beta-publish.ps1")
         $version = Get-WorkspaceVersion

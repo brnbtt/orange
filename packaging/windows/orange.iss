@@ -37,15 +37,15 @@ RestartApplications=no
 ChangesAssociations=yes
 
 [Files]
-Source: "..\..\target\release\orange.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\target\release\orange-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\target\release\orange-updater.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\package-build\release\orange.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\package-build\release\orange-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\package-build\release\orange-updater.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\target\package\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\package-build\package\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; The media runtime travels with us. package.ps1 stages the slice orange loads
 ; and proves every element resolves from it. GStreamer locates its own plugins
 ; relative to bin\gstreamer-1.0-0.dll, so this layout needs no environment.
-Source: "..\..\target\package\gstreamer\*"; DestDir: "{app}\gstreamer"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\target\package-build\package\gstreamer\*"; DestDir: "{app}\gstreamer"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\orange"; Filename: "{app}\orange-tray.exe"; AppUserModelID: "brnbtt.orange"
