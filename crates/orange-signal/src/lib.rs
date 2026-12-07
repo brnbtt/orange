@@ -21,6 +21,7 @@ mod usage;
 
 pub use client::{connect, SignalClient};
 pub use protocol::{
-    decode_watch_avatar, Signal, WatchProfile, WatchRoster, MAX_CO_VIEWERS, WATCH_AVATAR_SIDE,
+    decode_host_portrait, decode_watch_avatar, Signal, WatchProfile, WatchRoster,
+    HOST_PORTRAIT_SIDE, MAX_CO_VIEWERS, WATCH_AVATAR_SIDE,
 };
 pub use server::serve;

@@ -100,13 +100,14 @@ impl RosterSubscriber {
 }
 
 impl Room {
-    pub(super) fn set_host_portrait(&mut self, owner: &Tx, portrait: String) {
+    pub(super) fn set_host_portrait(&mut self, owner: &Tx, portrait: avatar::Portrait) {
         if self
             .host
             .as_ref()
             .is_some_and(|host| host.messages.same_channel(&owner.messages))
         {
-            self.host_portrait = Some(portrait.into());
+            self.host_portrait = Some(portrait.small.into());
+            self.host_portrait_large = portrait.large.map(Into::into);
             self.update_watch_rosters();
         }
     }
@@ -146,6 +147,7 @@ impl Room {
                 can_share_profile: can_hide,
                 sharing_profile,
                 host_portrait: self.host_portrait.clone(),
+                host_portrait_large: self.host_portrait_large.clone(),
             });
             subscriber.snapshot.send_if_modified(|previous| {
                 if *previous == roster {
@@ -290,12 +292,24 @@ mod tests {
         };
         room.update_watch_rosters();
         assert!(view.borrow().as_ref().unwrap().host_portrait.is_none());
-        room.set_host_portrait(&stranger, "/".repeat(3072));
+        let portrait = avatar::Portrait {
+            small: "/".repeat(3072),
+            large: Some("+".repeat(49_152)),
+        };
+        room.set_host_portrait(&stranger, portrait.clone());
         assert!(view.borrow().as_ref().unwrap().host_portrait.is_none());
-        room.set_host_portrait(&host, "/".repeat(3072));
+        room.set_host_portrait(&host, portrait);
         assert_eq!(
             view.borrow().as_ref().unwrap().host_portrait.as_deref(),
             Some("/".repeat(3072).as_str())
+        );
+        assert_eq!(
+            view.borrow()
+                .as_ref()
+                .unwrap()
+                .host_portrait_large
+                .as_deref(),
+            Some("+".repeat(49_152).as_str())
         );
 
         let (late_snapshot, late_view) = watch::channel(None);
@@ -304,10 +318,12 @@ mod tests {
         room.viewers.insert("late".into(), late);
         room.update_watch_rosters();
         assert_eq!(
-            late_view.borrow().as_ref().unwrap().host_portrait,
-            view.borrow().as_ref().unwrap().host_portrait
+            *late_view.borrow().as_ref().unwrap(),
+            WatchRoster {
+                others: vec![None],
+                ..view.borrow().as_ref().unwrap().clone()
+            }
         );
-        assert_eq!(late_view.borrow().as_ref().unwrap().others, vec![None]);
     }
 
     #[test]

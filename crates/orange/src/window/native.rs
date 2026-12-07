@@ -236,18 +236,48 @@ fn aspect_locked_size(
     }
 }
 
+/// The window size for a stream that changed shape mid-session: the same area
+/// on screen as `current`, in the new shape, shrunk to fit `bounds` if needed.
+///
+/// Fitting into the opening envelope instead threw away any size the viewer
+/// had chosen, and once they had resized a tall stream to suit it, a later
+/// wide one was squeezed into that tall box.
+fn reshape_keeping_area(current: (i32, i32), source: (u32, u32), bounds: (i32, i32)) -> (i32, i32) {
+    let (width, height) = (current.0.max(1) as f64, current.1.max(1) as f64);
+    let ratio = f64::from(source.0.max(1)) / f64::from(source.1.max(1));
+    let new_width = (width * height * ratio).sqrt();
+    let new_height = new_width / ratio;
+    if new_width > f64::from(bounds.0) || new_height > f64::from(bounds.1) {
+        return fit_aspect(bounds.0, bounds.1, source.0, source.1);
+    }
+    (new_width.round() as i32, new_height.round() as i32)
+}
+
+unsafe fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+        .as_bool()
+        .then_some(info.rcWork)
+}
+
 unsafe fn resize_to_video_aspect(hwnd: HWND, width: u32, height: u32) {
     if width == 0 || height == 0 {
         return;
     }
-    let Some((previous, fullscreen)) = with_context(hwnd, |ctx| {
+    let Some((previous, fullscreen, envelope, profile)) = with_context(hwnd, |ctx| {
         (
             ctx.source.replace((width, height)),
             ctx.restore.get().is_some(),
+            ctx.envelope.get(),
+            ctx.profile,
         )
     }) else {
         return;
     };
+    // Fullscreen keeps the monitor; leaving it calls back here.
     if fullscreen {
         return;
     }
@@ -255,22 +285,34 @@ unsafe fn resize_to_video_aspect(hwnd: HWND, width: u32, height: u32) {
     if GetWindowRect(hwnd, &mut rect).is_err() {
         return;
     }
-    let Some((bounds, profile)) = with_context(hwnd, |ctx| (ctx.envelope.get(), ctx.profile))
-    else {
-        return;
-    };
-    let old_w = rect.right - rect.left;
-    let old_h = rect.bottom - rect.top;
+    let old = (rect.right - rect.left, rect.bottom - rect.top);
+    let work = monitor_work_area(hwnd).unwrap_or(rect);
+    let bounds = (work.right - work.left, work.bottom - work.top);
     let first_size = previous == (0, 0);
-    let (new_w, new_h) = fit_aspect(bounds.0, bounds.1, width, height);
+    let (new_w, new_h) = if first_size {
+        fit_aspect(envelope.0, envelope.1, width, height)
+    } else {
+        reshape_keeping_area(old, (width, height), bounds)
+    };
+    // The same shape at another resolution: the window already fits it, and
+    // re-centering a rounded size would only nudge it about.
+    if !first_size && (new_w - old.0).abs() <= 2 && (new_h - old.1).abs() <= 2 {
+        return;
+    }
     let (x, y) = if first_size {
         playback_position(profile, new_w, new_h)
-    } else if profile == PlaybackProfile::LiveMonitor {
-        (rect.right - new_w, rect.bottom - new_h)
     } else {
+        let (x, y) = if profile == PlaybackProfile::LiveMonitor {
+            (rect.right - new_w, rect.bottom - new_h)
+        } else {
+            (
+                rect.left + (old.0 - new_w) / 2,
+                rect.top + (old.1 - new_h) / 2,
+            )
+        };
         (
-            rect.left + (old_w - new_w) / 2,
-            rect.top + (old_h - new_h) / 2,
+            x.clamp(work.left, (work.right - new_w).max(work.left)),
+            y.clamp(work.top, (work.bottom - new_h).max(work.top)),
         )
     };
     let _ = SetWindowPos(
@@ -738,7 +780,7 @@ unsafe fn observe_connection(hwnd: HWND) -> bool {
             })
             .unwrap_or((None, None, true));
         let mut surface = ctx.surface.borrow_mut();
-        let portrait_changed = surface.set_host_portrait(portrait);
+        let portrait_changed = surface.set_host_portrait(portrait, now);
         Some(surface.observe(stage, reached, host.as_deref(), animate, now) || portrait_changed)
     })
     .flatten()
@@ -899,6 +941,7 @@ unsafe fn paint_connection_surface(hwnd: HWND) {
         if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
             if let Ok(mut overlay) = overlay.lock() {
                 overlay.joining_progress = scene.progress;
+                overlay.joining_label = scene.label;
                 overlay.joining_portrait = scene.host_portrait.clone();
             }
         }
@@ -1603,9 +1646,9 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
 mod tests {
     use super::{
         aspect_locked_size, classify_wait_result, cleanup_decision, complete_destroyed_window,
-        fit_aspect, message_result, should_drain_another_message, CleanupDecision, CompletionAck,
-        MessageResult, NativeWindowState, WaitResult, WindowLoopState, MESSAGE_BATCH_LIMIT,
-        WAIT_FOR_MESSAGES, WINDOW_WAIT_MS,
+        fit_aspect, message_result, reshape_keeping_area, should_drain_another_message,
+        CleanupDecision, CompletionAck, MessageResult, NativeWindowState, WaitResult,
+        WindowLoopState, MESSAGE_BATCH_LIMIT, WAIT_FOR_MESSAGES, WINDOW_WAIT_MS,
     };
     use crate::window::{
         join_after_worker_completion, CleanupFailure, CleanupResult, WorkerFinish,
@@ -1675,6 +1718,31 @@ mod tests {
                 assert!((actual - expected).abs() <= 1.0 / height as f64);
             }
         }
+    }
+
+    #[test]
+    fn a_stream_changing_shape_keeps_the_viewers_window_size() {
+        // A host resizing their window used to snap the viewer back to the
+        // opening envelope, discarding the size the viewer had chosen. The
+        // window now keeps its area and only the shape changes.
+        let bounds = (2560, 1400);
+        let wide = reshape_keeping_area((1600, 900), (1000, 800), bounds);
+        assert!((wide.0 * wide.1 - 1600 * 900).abs() < 1600, "{wide:?}");
+        assert!(
+            (wide.0 as f64 / wide.1 as f64 - 1.25).abs() < 0.01,
+            "{wide:?}"
+        );
+        // There and back returns to the same window.
+        let back = reshape_keeping_area(wide, (1920, 1080), bounds);
+        assert!(
+            (back.0 - 1600).abs() <= 1 && (back.1 - 900).abs() <= 1,
+            "{back:?}"
+        );
+        // A tall stream grows tall but stays on the monitor.
+        assert_eq!(
+            reshape_keeping_area((1280, 720), (1080, 1920), (1920, 1032)),
+            fit_aspect(1920, 1032, 1080, 1920)
+        );
     }
 
     #[test]

@@ -29,7 +29,10 @@
 //! full-frame pixmap: soft corner shading uses separate fixed-size textures
 //! that the sink stretches behind the controls.
 
-use orange_signal::{decode_watch_avatar, WatchRoster, MAX_CO_VIEWERS, WATCH_AVATAR_SIDE};
+use orange_signal::{
+    decode_host_portrait, decode_watch_avatar, WatchRoster, HOST_PORTRAIT_SIDE, MAX_CO_VIEWERS,
+    WATCH_AVATAR_SIDE,
+};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -200,6 +203,8 @@ pub struct OverlayState {
     /// The joining ring's fill at the native surface's last paint, so the
     /// reveal over the first frames continues it instead of restarting.
     pub(crate) joining_progress: f32,
+    /// The stage copy at that paint, which can trail the connection.
+    pub(crate) joining_label: ConnectionStage,
     /// The portrait actually painted on the native surface before handoff.
     pub(crate) joining_portrait: Option<Arc<tiny_skia::Pixmap>>,
     /// Set by the sink's first present; see `watch_presents`.
@@ -340,6 +345,7 @@ impl OverlayState {
             cache: None,
             pinned: false,
             joining_progress: 0.0,
+            joining_label: ConnectionStage::StartingMedia,
             joining_portrait: None,
             presented: Arc::default(),
             reveal: Reveal::default(),
@@ -628,26 +634,17 @@ impl OverlayState {
         if self.watch_roster == roster {
             return false;
         }
-        let portrait = roster
-            .as_ref()
-            .and_then(|roster| roster.host_portrait.as_deref());
-        let previous = self
-            .watch_roster
-            .as_ref()
-            .and_then(|roster| roster.host_portrait.as_deref());
-        let portrait_changed = portrait != previous;
+        let portrait = |roster: &Option<WatchRoster>| {
+            roster.as_ref().map(|roster| {
+                (
+                    roster.host_portrait_large.clone(),
+                    roster.host_portrait.clone(),
+                )
+            })
+        };
+        let portrait_changed = portrait(&roster) != portrait(&self.watch_roster);
         if portrait_changed {
-            self.host_portrait = portrait
-                .and_then(circular_avatar)
-                .filter(|photo| {
-                    photo
-                        .data()
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|pixel| pixel[3] != 0)
-                })
-                .map(Arc::new);
+            self.host_portrait = roster.as_ref().and_then(host_portrait).map(Arc::new);
         }
         self.watch_avatars = roster.as_ref().map_or_else(Vec::new, |roster| {
             roster
@@ -948,6 +945,35 @@ impl OverlayState {
 
 pub type SharedOverlay = Arc<Mutex<OverlayState>>;
 
+/// Premultiply straight RGBA into a square pixmap.
+fn square_pixmap(mut pixels: Vec<u8>, side: usize) -> Option<tiny_skia::Pixmap> {
+    for rgba in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(rgba[3]);
+        for color in &mut rgba[..3] {
+            *color = ((u16::from(*color) * alpha + 127) / 255) as u8;
+        }
+    }
+    let side = side as u32;
+    tiny_skia::Pixmap::from_vec(pixels, tiny_skia::IntSize::from_wh(side, side)?)
+}
+
+/// The host's portrait for the joining screen, square: the surface cuts the
+/// circle where it draws, at the size it draws. The larger copy wins when the
+/// relay sent one. Fully transparent pixels leave the initial in place.
+fn host_portrait(roster: &WatchRoster) -> Option<tiny_skia::Pixmap> {
+    let large = roster
+        .host_portrait_large
+        .as_deref()
+        .and_then(decode_host_portrait)
+        .and_then(|pixels| square_pixmap(pixels, HOST_PORTRAIT_SIDE));
+    large
+        .or_else(|| {
+            let pixels = decode_watch_avatar(roster.host_portrait.as_deref()?)?;
+            square_pixmap(pixels.to_vec(), WATCH_AVATAR_SIDE)
+        })
+        .filter(|photo| photo.pixels().iter().any(|pixel| pixel.alpha() != 0))
+}
+
 fn circular_avatar(encoded: &str) -> Option<tiny_skia::Pixmap> {
     let mut pixels = decode_watch_avatar(encoded)?.to_vec();
     let radius = WATCH_AVATAR_SIDE as f32 / 2.0;
@@ -955,14 +981,9 @@ fn circular_avatar(encoded: &str) -> Option<tiny_skia::Pixmap> {
         let x = (index % WATCH_AVATAR_SIDE) as f32 + 0.5 - radius;
         let y = (index / WATCH_AVATAR_SIDE) as f32 + 0.5 - radius;
         let coverage = (radius + 0.5 - x.hypot(y)).clamp(0.0, 1.0);
-        let alpha = (f32::from(rgba[3]) * coverage).round() as u16;
-        for color in &mut rgba[..3] {
-            *color = ((u16::from(*color) * alpha + 127) / 255) as u8;
-        }
-        rgba[3] = alpha as u8;
+        rgba[3] = (f32::from(rgba[3]) * coverage).round() as u8;
     }
-    let side = WATCH_AVATAR_SIDE as u32;
-    tiny_skia::Pixmap::from_vec(pixels, tiny_skia::IntSize::from_wh(side, side)?)
+    square_pixmap(pixels, WATCH_AVATAR_SIDE)
 }
 
 #[cfg(test)]
@@ -980,17 +1001,28 @@ mod tests {
             can_share_profile: false,
             sharing_profile: false,
             host_portrait: Some("/".repeat(3072).into()),
+            host_portrait_large: None,
         };
         assert!(state.set_watch_roster(Some(roster.clone())));
         let portrait = state.host_portrait.as_ref().unwrap().clone();
-        assert_eq!(portrait.pixel(0, 0).unwrap().alpha(), 0);
-        assert_eq!(portrait.pixel(12, 12).unwrap().alpha(), 255);
+        // Square: the joining surface cuts the circle at the size it draws.
+        assert_eq!(portrait.width(), 24);
+        assert_eq!(portrait.pixel(0, 0).unwrap().alpha(), 255);
         roster.others.push(None);
         assert!(!state.set_watch_roster(Some(roster.clone())));
         assert!(Arc::ptr_eq(
             &portrait,
             state.host_portrait.as_ref().unwrap()
         ));
+        // The large copy wins when the relay sends one; a malformed one falls
+        // back to the small copy rather than to the initial.
+        roster.host_portrait_large = Some("/".repeat(49_152).into());
+        assert!(state.set_watch_roster(Some(roster.clone())));
+        assert_eq!(state.host_portrait.as_ref().unwrap().width(), 96);
+        roster.host_portrait_large = Some("/".repeat(3072).into());
+        assert!(state.set_watch_roster(Some(roster.clone())));
+        assert_eq!(state.host_portrait.as_ref().unwrap().width(), 24);
+        roster.host_portrait_large = None;
         for invalid in ["%".repeat(3072), "/".repeat(3071), "A".repeat(3072)] {
             roster.host_portrait = Some(invalid.into());
             assert!(state.set_watch_roster(Some(roster.clone())));
@@ -1181,6 +1213,7 @@ mod tests {
             can_share_profile: false,
             sharing_profile: false,
             host_portrait: None,
+            host_portrait_large: None,
         }));
     }
 

@@ -107,13 +107,13 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
         };
         roster
     }
-    fn png(pixel: [u8; 4]) -> Vec<u8> {
+    fn png(pixel: [u8; 4], side: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         image::codecs::png::PngEncoder::new(&mut bytes)
             .write_image(
-                &pixel.repeat(64 * 64),
-                64,
-                64,
+                &pixel.repeat((side * side) as usize),
+                side,
+                side,
                 image::ExtendedColorType::Rgba8,
             )
             .unwrap();
@@ -141,7 +141,11 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
             .await
             .unwrap()
             .unwrap();
-    assert_eq!(requested_host.as_str(), host_url);
+    // The joining screen draws the host larger than any co-viewer.
+    assert_eq!(
+        requested_host.as_str(),
+        host_url.replace("size=64", "size=128")
+    );
 
     let mut viewer = join(&url, &code, Some("viewer-token"), true).await;
     let initial_viewer_roster = roster(&mut viewer).await;
@@ -185,7 +189,7 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
     assert_eq!(requested_viewer.as_str(), viewer_url);
     let host_pixel = [201, 30, 17, 255];
     let viewer_pixel = [12, 208, 77, 255];
-    complete_viewer.send(png(viewer_pixel)).unwrap();
+    complete_viewer.send(png(viewer_pixel, 64)).unwrap();
     let observed = roster(&mut observer).await;
     let profile = observed
         .others
@@ -199,11 +203,18 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
     ));
     assert!(observed.host_portrait.is_none());
 
-    complete_host.send(png(host_pixel)).unwrap();
+    complete_host.send(png(host_pixel, 128)).unwrap();
     for received in [roster(&mut viewer).await, roster(&mut observer).await] {
         let portrait = received.host_portrait.as_deref().unwrap();
         assert!(pixels_match(portrait, host_pixel));
         assert!(!pixels_match(portrait, viewer_pixel));
+        let large = crate::decode_host_portrait(received.host_portrait_large.as_deref().unwrap());
+        assert!(large
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|actual| *actual == host_pixel));
     }
     // A non-roster viewer is not sent the portrait update. The SDP marker also
     // confirms its socket is still alive after the host fetch completed.
@@ -315,7 +326,13 @@ async fn watching_receives_the_host_portrait_not_the_viewers_profile() {
         let mut table = rooms.lock().await;
         let room = table.get_mut(&code).unwrap();
         let owner = room.host.clone().unwrap();
-        room.set_host_portrait(&owner, "/".repeat(3072));
+        room.set_host_portrait(
+            &owner,
+            avatar::Portrait {
+                small: "/".repeat(3072),
+                large: None,
+            },
+        );
     }
     let Signal::WatchRoster { roster } = receive_client_signal(&mut viewer).await else {
         panic!("expected portrait update")
@@ -1513,6 +1530,7 @@ async fn co_viewer_roster_updates_in_room_with_default_visibility_hide_and_reena
             can_share_profile: false,
             sharing_profile: false,
             host_portrait: None,
+            host_portrait_large: None,
         }
     );
     assert!(matches!(
@@ -1527,6 +1545,7 @@ async fn co_viewer_roster_updates_in_room_with_default_visibility_hide_and_reena
             can_share_profile: true,
             sharing_profile: true,
             host_portrait: None,
+            host_portrait_large: None,
         }
     );
     assert_eq!(
@@ -1611,6 +1630,7 @@ async fn co_viewer_roster_updates_in_room_with_default_visibility_hide_and_reena
             can_share_profile: true,
             sharing_profile: false,
             host_portrait: None,
+            host_portrait_large: None,
         }
     );
     assert_eq!(
@@ -1656,6 +1676,7 @@ async fn co_viewer_roster_updates_in_room_with_default_visibility_hide_and_reena
                 can_share_profile: true,
                 sharing_profile: true,
                 host_portrait: None,
+                host_portrait_large: None,
             },
         },
         Signal::Ice {

@@ -511,7 +511,6 @@ impl Supervisor {
         visible_to: &[String],
         show_cursor: bool,
     ) -> Result<Command> {
-        let (width, height) = quality.fit(target);
         let mut command = orange_command()?;
         command
             .arg("host")
@@ -522,7 +521,12 @@ impl Supervisor {
             // Always explicit. Omitting it lets the child fall back to the
             // display's refresh rate, which is what the cap exists to avoid.
             .args(["--fps", &fps.to_string()])
-            .args(["--scale", &format!("{width}x{height}")])
+            // The tier is a ceiling. The child fits the window inside it, and
+            // fits it again whenever the window is resized mid-stream.
+            .args([
+                "--scale",
+                &format!("{}x{}", quality.max_width, quality.max_height),
+            ])
             .args(["--show-cursor", if show_cursor { "true" } else { "false" }]);
         // Omitted entirely when empty: clap would read `--visible-to` with no
         // value as the start of the next flag.
@@ -793,23 +797,6 @@ pub struct Quality {
     pub max_height: u32,
 }
 
-impl Quality {
-    /// Fit the source inside this tier without changing its ratio.
-    ///
-    /// The factor is clamped at 1.0, so a tier is a ceiling and never an
-    /// upscale. Choosing 4K on a 1080p window encodes 1080p, because upscaling
-    /// invents no detail and only costs bits.
-    pub fn fit(&self, target: &WindowTarget) -> (u32, u32) {
-        let source_w = target.width.max(2) as f32;
-        let source_h = target.height.max(2) as f32;
-        let factor = (self.max_width as f32 / source_w)
-            .min(self.max_height as f32 / source_h)
-            .min(1.0);
-        let even = |value: f32| ((value.round() as u32).max(2) / 2) * 2;
-        (even(source_w * factor), even(source_h * factor))
-    }
-}
-
 pub const QUALITIES: &[Quality] = &[
     Quality {
         label: "720p",
@@ -980,10 +967,25 @@ mod tests {
     }
 
     #[test]
-    fn quality_bounds_preserve_source_shape() {
-        assert_eq!(QUALITIES[1].fit(&target(2002, 1804)), (1198, 1080));
-        assert_eq!(QUALITIES[1].fit(&target(3440, 1440)), (1920, 804));
-        assert_eq!(QUALITIES[1].fit(&target(1280, 720)), (1280, 720));
+    fn host_command_passes_the_tier_as_a_ceiling_not_the_window_size() {
+        // The child fits the window inside the tier. A size fixed from the
+        // window at start squeezed every frame into the old shape once the
+        // shared window was resized.
+        let command = Supervisor::host_command(
+            &target(1000, 800),
+            &QUALITIES[1],
+            60,
+            "ws://127.0.0.1:9000/ws",
+            &[],
+            false,
+        )
+        .unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let index = args.iter().position(|arg| arg == "--scale").unwrap();
+        assert_eq!(args[index + 1], "1920x1080");
     }
 
     #[test]
@@ -1009,15 +1011,6 @@ mod tests {
             let index = args.iter().position(|arg| arg == "--show-cursor").unwrap();
             assert_eq!(args[index + 1], show_cursor.to_string());
         }
-    }
-
-    #[test]
-    fn a_tier_is_a_ceiling_and_never_upscales() {
-        // A 1080p source under the 4K tier encodes 1080p. Choosing a tier above
-        // your display costs nothing, because upscaling invents no detail.
-        let source = target(1920, 1080);
-        assert_eq!(QUALITIES[3].fit(&source), (1920, 1080));
-        assert_eq!(QUALITIES[1].fit(&source), (1920, 1080));
     }
 
     #[test]

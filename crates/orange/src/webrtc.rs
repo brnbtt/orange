@@ -30,9 +30,7 @@ use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use std::sync::{Arc, Mutex};
 
-use crate::pipeline::{
-    build_capture_chain, check_elements, configure_encoder, CaptureSettings, Codec,
-};
+use crate::pipeline::{build_capture_bin, check_elements, CaptureSettings, Codec};
 
 pub(crate) fn accept_receive_pad(
     registry: &ReceiveWorkerRegistry,
@@ -228,12 +226,7 @@ pub fn run_loopback(settings: &CaptureSettings, output: Output, seconds: u64) ->
     let playout = LivePlayout::new(&pipeline);
 
     // --- sending half -------------------------------------------------------
-    let capture = gst::parse::bin_from_description(&build_capture_chain(settings), true)
-        .context("failed to build capture chain")?;
-    let encoder = capture
-        .by_name("stream-encoder")
-        .context("capture chain has no named encoder")?;
-    configure_encoder(&encoder, settings.encoder, settings.codec, settings.fps);
+    let (capture, _) = build_capture_bin(settings)?;
     let pay = build_video_payloader(settings.codec)?;
     let caps_filter = gst::ElementFactory::make("capsfilter")
         .property("caps", rtp_caps(settings.codec, settings.fps))

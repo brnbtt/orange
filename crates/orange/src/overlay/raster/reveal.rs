@@ -131,6 +131,7 @@ pub(super) fn compose(
             };
             let media = ConnectionStage::StartingMedia;
             let mut from = Scene::settled(media, media);
+            from.label = state.joining_label;
             from.progress = state.joining_progress.clamp(0.0, 1.0);
             from.host = state.host.clone();
             from.host_portrait = state.joining_portrait.clone();
@@ -311,6 +312,7 @@ mod tests {
                 can_share_profile: false,
                 sharing_profile: false,
                 host_portrait: Some("/".repeat(3072).into()),
+                host_portrait_large: None,
             })));
             assert!(state.host_portrait.is_some());
             assert!(state.joining_portrait.is_none());
@@ -350,6 +352,7 @@ mod tests {
                 can_share_profile: false,
                 sharing_profile: false,
                 host_portrait: Some("/".repeat(3072).into()),
+                host_portrait_large: None,
             }));
             assert_eq!(
                 render(&mut state).unwrap().n_rectangles(),

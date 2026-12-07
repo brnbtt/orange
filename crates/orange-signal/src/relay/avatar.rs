@@ -4,13 +4,23 @@ use std::{io::Cursor, sync::OnceLock, time::Duration};
 use tokio::sync::Semaphore;
 
 use super::Identity;
-use crate::protocol::WATCH_AVATAR_SIDE;
+use crate::protocol::{HOST_PORTRAIT_SIDE, WATCH_AVATAR_SIDE};
 
-const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Discord's 128 px PNG of a detailed avatar can pass 64 KiB.
+const MAX_BODY_BYTES: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 static DOWNLOADS: Semaphore = Semaphore::const_new(4);
 static PENDING: Semaphore = Semaphore::const_new(16);
+
+/// Normalized portrait pixels, base64 straight RGBA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Portrait {
+    /// `WATCH_AVATAR_SIDE` square, for every roster entry.
+    pub(crate) small: String,
+    /// `HOST_PORTRAIT_SIDE` square, when the source had that much detail.
+    pub(crate) large: Option<String>,
+}
 
 pub(super) fn discord_url(identity: &Identity) -> Option<Url> {
     let url = Url::parse(identity.avatar_url.as_deref()?).ok()?;
@@ -39,7 +49,15 @@ pub(super) fn discord_url(identity: &Identity) -> Option<Url> {
     (hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(url)
 }
 
-pub(super) async fn fetch(url: Url) -> Option<String> {
+/// The host's portrait is drawn larger than a co-viewer's, so ask Discord for
+/// more pixels than the 64 the session's URL names.
+pub(super) fn host_portrait_url(url: &Url) -> Url {
+    let mut url = url.clone();
+    url.set_query(Some("size=128"));
+    url
+}
+
+pub(super) async fn fetch(url: Url) -> Option<Portrait> {
     fetch_with_download(url, |url| async move {
         let client = CLIENT.get_or_init(|| client(true)).as_ref()?;
         download(client, url).await
@@ -47,7 +65,7 @@ pub(super) async fn fetch(url: Url) -> Option<String> {
     .await
 }
 
-pub(super) async fn fetch_with_download<F, Fut>(url: Url, download: F) -> Option<String>
+pub(super) async fn fetch_with_download<F, Fut>(url: Url, download: F) -> Option<Portrait>
 where
     F: FnOnce(Url) -> Fut,
     Fut: std::future::Future<Output = Option<Vec<u8>>>,
@@ -99,7 +117,7 @@ async fn download(client: &Client, url: Url) -> Option<Vec<u8>> {
     Some(body)
 }
 
-fn normalize(bytes: Vec<u8>) -> Option<String> {
+fn normalize(bytes: Vec<u8>) -> Option<Portrait> {
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(128);
@@ -107,9 +125,15 @@ fn normalize(bytes: Vec<u8>) -> Option<String> {
     limits.max_alloc = Some(1024 * 1024);
     reader.limits(limits);
     let rgba = reader.decode().ok()?.into_rgba8();
-    let side = WATCH_AVATAR_SIDE as u32;
-    let pixels = image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Triangle);
-    Some(STANDARD.encode(pixels.as_raw()))
+    let square = |side: usize, filter| {
+        let side = side as u32;
+        STANDARD.encode(image::imageops::resize(&rgba, side, side, filter).as_raw())
+    };
+    let detailed = rgba.width().min(rgba.height()) as usize >= HOST_PORTRAIT_SIDE;
+    Some(Portrait {
+        small: square(WATCH_AVATAR_SIDE, image::imageops::FilterType::Triangle),
+        large: detailed.then(|| square(HOST_PORTRAIT_SIDE, image::imageops::FilterType::Lanczos3)),
+    })
 }
 
 #[cfg(test)]
@@ -153,14 +177,39 @@ mod tests {
     #[test]
     fn portrait_pixels_are_normalized_and_oversized_or_invalid_pngs_fall_back() {
         let encoded = normalize(portrait(64, 48)).unwrap();
-        let pixels = crate::decode_watch_avatar(&encoded).unwrap();
+        let pixels = crate::decode_watch_avatar(&encoded.small).unwrap();
         assert!(pixels
             .as_chunks::<4>()
             .0
             .iter()
             .all(|pixel| *pixel == [12, 208, 77, 255]));
+        // Discord's 64 px image has no detail to add at 96 px.
+        assert!(encoded.large.is_none());
         assert!(normalize(portrait(129, 64)).is_none());
         assert!(normalize(b"not a png".to_vec()).is_none());
+    }
+
+    #[test]
+    fn a_host_portrait_keeps_enough_pixels_for_a_high_dpi_joining_screen() {
+        // The joining screen drew a 24 px portrait 112 px wide at 200%.
+        let host = discord_url(&Identity {
+            id: "123".into(),
+            name: "Ana".into(),
+            avatar_url: Some(
+                "https://cdn.discordapp.com/avatars/123/0123456789abcdef0123456789abcdef.png?size=64"
+                    .into(),
+            ),
+        })
+        .unwrap();
+        assert_eq!(host_portrait_url(&host).query(), Some("size=128"));
+        let encoded = normalize(portrait(128, 128)).unwrap();
+        assert!(crate::decode_watch_avatar(&encoded.small).is_some());
+        let large = crate::decode_host_portrait(encoded.large.as_deref().unwrap()).unwrap();
+        assert!(large
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [12, 208, 77, 255]));
     }
 
     #[tokio::test]

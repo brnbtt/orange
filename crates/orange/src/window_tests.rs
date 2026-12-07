@@ -405,6 +405,7 @@ fn a_late_host_portrait_repaints_the_joining_window_with_motion_disabled() {
             can_share_profile: false,
             sharing_profile: false,
             host_portrait: Some("/".repeat(3072).into()),
+            host_portrait_large: None,
         })));
     }
     handle.refresh_connection_surface();

@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 use crate::media_diagnostics::emit_diagnostic;
 use crate::network_diagnostics::IceEventTracker;
 use crate::pipeline::{
-    build_audio_chain, build_capture_chain, check_audio_elements, check_elements,
-    configure_encoder, set_encoder_gop, CaptureSettings,
+    build_audio_chain, build_capture_bin, check_audio_elements, check_elements, set_encoder_gop,
+    CaptureSettings,
 };
 use crate::webrtc::audio_rtp_caps;
 use orange_signal::{connect, Signal};
@@ -100,12 +100,7 @@ pub(crate) async fn run_host(
 
     // --- pipeline ---------------------------------------------------------
     let pipeline = gst::Pipeline::new();
-    let capture = gst::parse::bin_from_description(&build_capture_chain(settings), true)
-        .context("failed to build capture chain")?;
-    let encoder = capture
-        .by_name("stream-encoder")
-        .context("capture chain has no named encoder")?;
-    configure_encoder(&encoder, settings.encoder, settings.codec, settings.fps);
+    let (capture, encoder) = build_capture_bin(settings)?;
     let initial_gop_size = initial_host_gop_size(settings.fps);
     set_encoder_gop(&encoder, initial_gop_size);
     let tee = gst::ElementFactory::make("tee")

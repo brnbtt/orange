@@ -616,6 +616,169 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a visible Windows desktop and D3D11 hardware"]
+    fn a_host_resize_reshapes_the_viewer_window_and_keeps_its_size() {
+        // A host resizing the shared window left viewers with a squeezed
+        // picture, and each new shape snapped the viewer's window back to its
+        // opening size. Drive the real host encode chain into the real viewer.
+        use crate::pipeline::{build_encode_chain, configure_capture_bin, CaptureSettings};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        };
+
+        gst::init().unwrap();
+        crate::window::set_dpi_aware();
+        let owner = crate::window::PlaybackWindow::spawn(
+            "orange reshape test",
+            crate::window::PlaybackProfile::FriendViewer { cascade: 0 },
+        )
+        .unwrap();
+        let playback = owner.handle();
+        playback.reveal();
+        let hwnd = HWND(playback.hwnd().unwrap() as *mut _);
+        let pipeline = gst::Pipeline::new();
+        struct Stop(gst::Pipeline);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.set_state(gst::State::Null);
+            }
+        }
+        let _stop = Stop(pipeline.clone());
+        let playout = LivePlayout::new(&pipeline);
+        let settings = CaptureSettings {
+            scale: Some((1920, 1080)),
+            automatic_bitrate: true,
+            ..CaptureSettings::default()
+        };
+        let video = gst::parse::bin_from_description(
+            &format!(
+                "appsrc name=frames is-live=true format=time do-timestamp=true \
+                 caps=\"video/x-raw,format=BGRA,width=1920,height=1080,framerate=60/1\" \
+                 ! d3d11upload {} ! rtph265pay config-interval=-1 \
+                 ! capsfilter caps=\"application/x-rtp,media=video,encoding-name=H265,payload=96,clock-rate=90000\"",
+                build_encode_chain(&settings)
+            ),
+            true,
+        )
+        .unwrap();
+        configure_capture_bin(&video, &settings).unwrap();
+        pipeline.add(&video).unwrap();
+        let video_pad = video.static_pad("src").unwrap();
+        video_pad.set_active(true).unwrap();
+        video_pad
+            .store_sticky_event(&gst::event::StreamStart::new("reshape-test"))
+            .unwrap();
+        video_pad
+            .store_sticky_event(&gst::event::Caps::new(&video_pad.query_caps(None)))
+            .unwrap();
+        build_receive_branch(
+            &pipeline,
+            &video_pad,
+            ReceiveOutput::Window(playback.clone()),
+            None,
+            &playout,
+            "reshape-test",
+        )
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let size = Arc::new(Mutex::new((1920u32, 1080u32)));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let frames = video.by_name("frames").unwrap();
+        let pusher = {
+            let (size, stop) = (size.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut current = (1920, 1080);
+                while !stop.load(Ordering::Relaxed) {
+                    let wanted = *size.lock().unwrap();
+                    if wanted != current {
+                        current = wanted;
+                        frames.set_property(
+                            "caps",
+                            gst::Caps::builder("video/x-raw")
+                                .field("format", "BGRA")
+                                .field("width", current.0 as i32)
+                                .field("height", current.1 as i32)
+                                .field("framerate", gst::Fraction::new(60, 1))
+                                .build(),
+                        );
+                    }
+                    let frame =
+                        gst::Buffer::with_size((current.0 * current.1 * 4) as usize).unwrap();
+                    let _ = frames.emit_by_name::<gst::FlowReturn>("push-buffer", &[&frame]);
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            })
+        };
+        let client = || {
+            let mut rect = RECT::default();
+            // SAFETY: the owner keeps the HWND alive; the pointer is local.
+            unsafe { GetClientRect(hwnd, &mut rect) }.unwrap();
+            (rect.right, rect.bottom)
+        };
+        let wait_for_shape = |display: (u32, u32)| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let shown = playback.overlay().lock().unwrap().display_size();
+                let (width, height) = client();
+                let aspect = width as f64 / height as f64;
+                let expected = display.0 as f64 / display.1 as f64;
+                if shown == display && (aspect - expected).abs() < 0.01 {
+                    return (width, height);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "wanted {display:?}; overlay {shown:?}, window {width}x{height}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        wait_for_shape((1920, 1080));
+        // The first shape is posted to the window thread; let it land before
+        // choosing a size of our own, or it lands afterwards and replaces it.
+        std::thread::sleep(Duration::from_millis(250));
+        // The viewer chooses a larger window; a reshape must keep that size.
+        // SAFETY: as above; programmatic sizing bypasses the drag constraint.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                1600,
+                900,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .unwrap();
+        let chosen = client();
+        for (source, display) in [
+            ((1000, 800), (1000, 800)),
+            ((2560, 1080), (1920, 810)),
+            ((1920, 1080), (1920, 1080)),
+        ] {
+            *size.lock().unwrap() = source;
+            let (width, height) = wait_for_shape(display);
+            let area = f64::from(width * height) / f64::from(chosen.0 * chosen.1);
+            assert!(
+                (area - 1.0).abs() < 0.02,
+                "{width}x{height} after {chosen:?}"
+            );
+        }
+        let (width, height) = client();
+        assert!(
+            (width - chosen.0).abs() <= 2 && (height - chosen.1).abs() <= 2,
+            "the viewer's window drifted from {chosen:?} to {width}x{height}"
+        );
+        stop.store(true, Ordering::Relaxed);
+        pusher.join().unwrap();
+    }
+
+    #[test]
     fn rtp_caps_advertise_the_configured_frame_rate() {
         gst::init().unwrap();
         let caps = rtp_caps(Codec::H264, 120);

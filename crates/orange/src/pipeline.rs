@@ -12,6 +12,8 @@
 use anyhow::{bail, Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const AUTO_ENCODERS: [(Codec, &str); 4] = [
     (Codec::H265, "mfh265enc"),
@@ -172,8 +174,12 @@ pub struct CaptureSettings {
     pub encoder: &'static str,
     /// Kilobits per second.
     pub bitrate: u32,
+    /// Re-derive `bitrate` from the encoded size whenever the source changes
+    /// shape. False keeps an explicit `--bitrate` fixed.
+    pub automatic_bitrate: bool,
     pub fps: u32,
-    /// Downscale on the GPU. `None` keeps the window's native size.
+    /// The largest encoded size. The source keeps its own shape inside it and
+    /// is never upscaled; `None` keeps the window's native size.
     pub scale: Option<(u32, u32)>,
     /// An explicit cursor choice; absent keeps the source-specific CLI default.
     pub show_cursor: Option<bool>,
@@ -188,6 +194,7 @@ impl Default for CaptureSettings {
             codec: Codec::H265,
             encoder: "mfh265enc",
             bitrate: 30_000,
+            automatic_bitrate: false,
             fps: 60,
             scale: None,
             show_cursor: None,
@@ -292,11 +299,6 @@ pub fn check_elements(settings: &CaptureSettings) -> Result<()> {
 /// knows the rate to run at; `d3d11convert` does not do framerate conversion,
 /// so requesting it further downstream would fail to negotiate.
 pub fn build_capture_chain(settings: &CaptureSettings) -> String {
-    let scale_caps = match settings.scale {
-        Some((w, h)) => format!("! video/x-raw(memory:D3D11Memory),width={w},height={h} "),
-        None => String::new(),
-    };
-
     let show_cursor = settings.show_cursor.unwrap_or(settings.hwnd == 0);
     let source = if settings.hwnd == 0 {
         format!("d3d11screencapturesrc name=stream-capture capture-api=wgc monitor-index=0 show-cursor={show_cursor}")
@@ -310,16 +312,211 @@ pub fn build_capture_chain(settings: &CaptureSettings) -> String {
     format!(
         "{source} \
          ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 \
-         ! queue max-size-buffers=3 leaky=downstream \
-         ! d3d11convert \
-         {scale_caps}\
+         {encode}",
+        fps = settings.fps,
+        encode = build_encode_chain(settings),
+    )
+}
+
+/// Everything after the capture caps: GPU scaling into the encoded shape, the
+/// encoder and its parser.
+///
+/// `stream-shape` starts out asking only for square pixels; `follow_source_shape`
+/// fixes its size from the captured size. `add-borders` is what keeps the
+/// picture undistorted while a new size is still settling.
+pub(crate) fn build_encode_chain(settings: &CaptureSettings) -> String {
+    format!(
+        "! queue max-size-buffers=3 leaky=downstream \
+         ! d3d11convert name=stream-convert add-borders=true \
+         ! capsfilter name=stream-shape caps=\"video/x-raw(memory:D3D11Memory),pixel-aspect-ratio=1/1\" \
          ! {encoder} name=stream-encoder bitrate={bitrate} \
          ! {parser}",
-        fps = settings.fps,
         encoder = settings.encoder,
         bitrate = settings.bitrate,
         parser = settings.codec.parser(),
     )
+}
+
+/// Build the capture chain with its encoder configured and its encoded size
+/// following the captured source. Returns the bin and its encoder.
+pub fn build_capture_bin(settings: &CaptureSettings) -> Result<(gst::Bin, gst::Element)> {
+    let capture = gst::parse::bin_from_description(&build_capture_chain(settings), true)
+        .context("failed to build capture chain")?;
+    let encoder = configure_capture_bin(&capture, settings)?;
+    Ok((capture, encoder))
+}
+
+pub(crate) fn configure_capture_bin(
+    capture: &gst::Bin,
+    settings: &CaptureSettings,
+) -> Result<gst::Element> {
+    let encoder = capture
+        .by_name("stream-encoder")
+        .context("capture chain has no named encoder")?;
+    configure_encoder(&encoder, settings.encoder, settings.codec, settings.fps);
+    follow_source_shape(capture, &encoder, settings)?;
+    Ok(encoder)
+}
+
+/// How long a new captured size must hold before the stream changes shape.
+///
+/// WGC reports a new size on nearly every frame of a window drag. Following
+/// each one reinitializes the encoder and sends a keyframe per frame, and the
+/// viewer's window chases the drag. A change after a quiet period, such as
+/// maximizing or a game switching resolution, applies at once; later changes
+/// wait until the size holds this long, and meanwhile `d3d11convert`
+/// letterboxes the picture into the current encoded size.
+const RESHAPE_SETTLE: Duration = Duration::from_millis(250);
+
+/// The encoded size for a captured size: the source's own shape inside the
+/// ceiling, never upscaled, and even, because the encoders take NV12.
+pub(crate) fn output_size(source: (u32, u32), ceiling: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (width, height) = source;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let factor = ceiling
+        .map_or(1.0, |(max_width, max_height)| {
+            (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height))
+        })
+        .min(1.0);
+    let even = |value: u32| ((f64::from(value) * factor).round() as u32).max(2) / 2 * 2;
+    Some((even(width), even(height)))
+}
+
+fn shape_caps((width, height): (u32, u32)) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .features(["memory:D3D11Memory"])
+        .field("width", width as i32)
+        .field("height", height as i32)
+        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+        .build()
+}
+
+/// Decides when the encoded size changes. Kept free of GStreamer so the
+/// settling rule can be tested without a capture device.
+#[derive(Debug)]
+struct ShapeFollower {
+    ceiling: Option<(u32, u32)>,
+    source: (u32, u32),
+    encoded: Option<(u32, u32)>,
+    last_change: Option<Instant>,
+    pending: Option<((u32, u32), Instant)>,
+}
+
+impl ShapeFollower {
+    fn new(ceiling: Option<(u32, u32)>) -> Self {
+        Self {
+            ceiling,
+            source: (0, 0),
+            encoded: None,
+            last_change: None,
+            pending: None,
+        }
+    }
+
+    /// A new captured size. The first one, and any after a quiet period, is
+    /// applied at once, before the converter negotiates; one that arrives
+    /// mid-gesture waits for `RESHAPE_SETTLE`.
+    fn source_changed(&mut self, source: (u32, u32), now: Instant) -> Option<(u32, u32)> {
+        let target = output_size(source, self.ceiling)?;
+        self.source = source;
+        let quiet = self
+            .last_change
+            .is_none_or(|last| now.saturating_duration_since(last) >= RESHAPE_SETTLE);
+        self.last_change = Some(now);
+        if self.encoded == Some(target) {
+            self.pending = None;
+            return None;
+        }
+        if self.encoded.is_none() || quiet {
+            self.pending = None;
+            self.encoded = Some(target);
+            return Some(target);
+        }
+        self.pending = Some((target, now));
+        None
+    }
+
+    /// A captured frame is about to be converted.
+    fn frame(&mut self, now: Instant) -> Option<(u32, u32)> {
+        let (target, since) = self.pending?;
+        if now.saturating_duration_since(since) < RESHAPE_SETTLE {
+            return None;
+        }
+        self.pending = None;
+        self.encoded = Some(target);
+        Some(target)
+    }
+}
+
+/// Keep the encoded picture the same shape as the captured one.
+///
+/// The encoded size used to be fixed when hosting started. Resizing the shared
+/// window then squeezed every frame into the old size and relied on the
+/// pixel aspect ratio surviving the encoder to undo it. Reproduced through
+/// that chain and RTP, a 1001x603 source decoded as 1920x1080 with pixel
+/// aspect 17/48, a third of its real width.
+fn follow_source_shape(
+    capture: &gst::Bin,
+    encoder: &gst::Element,
+    settings: &CaptureSettings,
+) -> Result<()> {
+    let shape = capture
+        .by_name("stream-shape")
+        .context("capture chain has no shape filter")?;
+    let input = capture
+        .by_name("stream-convert")
+        .and_then(|convert| convert.static_pad("sink"))
+        .context("capture chain has no converter input")?;
+    let encoder = encoder.clone();
+    let automatic_bitrate = settings.automatic_bitrate.then_some(settings.fps);
+    let follower = Mutex::new(ShapeFollower::new(settings.scale));
+    input.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |_, probe| {
+            let now = Instant::now();
+            let mut follower = follower.lock().unwrap_or_else(|error| error.into_inner());
+            let reshape = match &probe.data {
+                Some(gst::PadProbeData::Buffer(_)) => follower.frame(now),
+                Some(gst::PadProbeData::Event(event)) => match event.view() {
+                    gst::EventView::Caps(caps) => caps
+                        .caps()
+                        .structure(0)
+                        .and_then(|s| {
+                            Some((s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?))
+                        })
+                        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+                        .and_then(|source| follower.source_changed(source, now)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((width, height)) = reshape {
+                let source = follower.source;
+                drop(follower);
+                // Set before the caps, so an encoder that reinitializes for the
+                // new size starts at the bitrate meant for it.
+                if let Some(fps) = automatic_bitrate {
+                    encoder
+                        .set_property("bitrate", recommended_video_bitrate(width, height, fps).0);
+                }
+                shape.set_property("caps", shape_caps((width, height)));
+                crate::media_diagnostics::emit_diagnostic(
+                    "stream-shape",
+                    "host",
+                    serde_json::json!({
+                        "source_width": source.0,
+                        "source_height": source.1,
+                        "width": width,
+                        "height": height,
+                    }),
+                );
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
+    Ok(())
 }
 
 fn gop_size(fps: u32) -> i32 {
@@ -372,12 +569,7 @@ pub fn build_record_pipeline(settings: &CaptureSettings, output: &str) -> Result
 
     let pipeline = gst::Pipeline::new();
 
-    let capture = gst::parse::bin_from_description(&build_capture_chain(settings), true)
-        .context("failed to build capture chain")?;
-    let encoder = capture
-        .by_name("stream-encoder")
-        .context("capture chain has no named encoder")?;
-    configure_encoder(&encoder, settings.encoder, settings.codec, settings.fps);
+    let (capture, _) = build_capture_bin(settings)?;
     let muxer = gst::ElementFactory::make("matroskamux")
         .build()
         .context("matroskamux missing")?;
@@ -607,6 +799,303 @@ mod tests {
                 gst::parse::bin_from_description(&build_capture_chain(&settings), true).unwrap();
             let capture = bin.by_name("stream-capture").unwrap();
             assert_eq!(capture.property::<bool>("show-cursor"), expected);
+        }
+    }
+
+    #[test]
+    fn encoded_size_keeps_the_source_shape_inside_the_tier() {
+        // The client used to send a size fixed from the window at start; the
+        // child now fits every captured size itself, so these cases moved here.
+        let tier = Some((1920, 1080));
+        for (source, expected) in [
+            ((2002, 1804), (1198, 1080)),
+            ((3440, 1440), (1920, 804)),
+            ((1280, 720), (1280, 720)),
+            // A ceiling, never an upscale.
+            ((1920, 1080), (1920, 1080)),
+            // Window client areas are often odd; NV12 encoders need even.
+            ((1001, 603), (1000, 602)),
+            ((1, 1), (2, 2)),
+        ] {
+            assert_eq!(output_size(source, tier), Some(expected), "{source:?}");
+        }
+        assert_eq!(
+            output_size((3840, 2160), Some((3840, 2160))),
+            Some((3840, 2160))
+        );
+        assert_eq!(output_size((1001, 603), None), Some((1000, 602)));
+        assert_eq!(output_size((0, 1080), tier), None);
+    }
+
+    #[test]
+    fn a_dragged_window_changes_the_stream_shape_once_it_settles() {
+        // WGC reports a new size on nearly every frame of a drag. Reshaping on
+        // each one would reinitialize the encoder per frame and make the
+        // viewer's window chase the host's mouse.
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut follower = ShapeFollower::new(Some((1920, 1080)));
+
+        assert_eq!(
+            follower.source_changed((1920, 1080), at(0)),
+            Some((1920, 1080))
+        );
+        assert_eq!(follower.frame(at(10)), None);
+
+        // The first step of a gesture applies at once, as maximizing would.
+        assert_eq!(
+            follower.source_changed((1000, 800), at(1_000)),
+            Some((1000, 800))
+        );
+        for (step, width) in (1020..1200).step_by(20).enumerate() {
+            let now = at(1_016 + step as u64 * 16);
+            assert_eq!(follower.source_changed((width, 800), now), None);
+            assert_eq!(follower.frame(now), None, "reshaped mid-drag at {width}");
+        }
+        let released = at(1_016 + 8 * 16);
+        assert_eq!(follower.frame(released + RESHAPE_SETTLE / 2), None);
+        assert_eq!(follower.frame(released + RESHAPE_SETTLE), Some((1180, 800)));
+        assert_eq!(follower.frame(released + RESHAPE_SETTLE * 2), None);
+
+        // Returning to the size already being encoded mid-gesture is not a change.
+        assert_eq!(
+            follower.source_changed((1200, 800), at(2_000)),
+            Some((1200, 800))
+        );
+        assert_eq!(follower.source_changed((1180, 800), at(2_010)), None);
+        assert_eq!(follower.source_changed((1200, 800), at(2_020)), None);
+        assert_eq!(follower.frame(at(3_000)), None);
+    }
+
+    #[test]
+    #[ignore = "requires D3D11 hardware encoding and decoding"]
+    fn resizing_the_shared_window_reaches_the_viewer_with_square_pixels() {
+        // Before this, a fixed 1920x1080 output carried resized windows as
+        // anamorphic pixels: 1000x800 arrived as PAR 45/64 and 1001x603 as
+        // 17/48, a third of its real width. Decode after RTP, where only the
+        // bitstream carries the shape, exactly as a viewer does.
+        gst::init().unwrap();
+        let settings = CaptureSettings {
+            scale: Some((1920, 1080)),
+            automatic_bitrate: true,
+            ..CaptureSettings::default()
+        };
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=src is-live=true format=time do-timestamp=true ! d3d11upload \
+             {} ! rtph265pay config-interval=-1 ! rtph265depay ! h265parse \
+             ! d3d11h265dec ! appsink name=out sync=false",
+            build_encode_chain(&settings)
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        struct Stop(gst::Pipeline);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.set_state(gst::State::Null);
+            }
+        }
+        let _stop = Stop(pipeline.clone());
+        let encoder = configure_capture_bin(pipeline.upcast_ref(), &settings).unwrap();
+        let source = pipeline.by_name("src").unwrap();
+        let output = pipeline.by_name("out").unwrap();
+        let decoded = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let decoded_for_probe = decoded.clone();
+        output.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, probe| {
+                if let Some(gst::PadProbeData::Event(event)) = &probe.data {
+                    if let gst::EventView::Caps(caps) = event.view() {
+                        let s = caps.caps().structure(0).unwrap();
+                        decoded_for_probe.lock().unwrap().push((
+                            s.get::<i32>("width").unwrap() as u32,
+                            s.get::<i32>("height").unwrap() as u32,
+                            s.get::<gst::Fraction>("pixel-aspect-ratio")
+                                .unwrap_or_else(|_| gst::Fraction::new(1, 1)),
+                        ));
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        let drain = output.clone();
+        std::thread::spawn(move || {
+            while drain
+                .emit_by_name::<Option<gst::Sample>>("pull-sample", &[])
+                .is_some()
+            {}
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let push = |(width, height): (u32, u32), frames: usize| {
+            source.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("format", "BGRA")
+                    .field("width", width as i32)
+                    .field("height", height as i32)
+                    .field("framerate", gst::Fraction::new(60, 1))
+                    .build(),
+            );
+            for _ in 0..frames {
+                let frame = gst::Buffer::with_size((width * height * 4) as usize).unwrap();
+                let _ = source.emit_by_name::<gst::FlowReturn>("push-buffer", &[&frame]);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        };
+
+        push((1920, 1080), 30);
+        // A drag: a new size every frame. Only its first step, applied at once,
+        // and the size it settles on may reach the viewer.
+        for width in (1000..1400).step_by(40) {
+            push((width, 800), 1);
+        }
+        for (size, expected) in [
+            ((1400, 800), (1400, 800)),
+            ((1001, 603), (1000, 602)),
+            ((2560, 1080), (1920, 810)),
+        ] {
+            push(size, 40);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while decoded.lock().unwrap().last().map(|(w, h, _)| (*w, *h)) != Some(expected) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{size:?} never decoded as {expected:?}: {:?}",
+                    decoded.lock().unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let decoded = decoded.lock().unwrap().clone();
+        assert!(
+            decoded
+                .iter()
+                .all(|(_, _, par)| *par == gst::Fraction::new(1, 1)),
+            "{decoded:?}"
+        );
+        let sizes: Vec<_> = decoded.iter().map(|(w, h, _)| (*w, *h)).collect();
+        assert!(
+            sizes
+                .iter()
+                .all(|(w, h)| *h != 800 || *w == 1000 || *w == 1400),
+            "a mid-drag size reached the viewer: {sizes:?}"
+        );
+        assert_eq!(
+            encoder.property::<u32>("bitrate"),
+            recommended_video_bitrate(1920, 810, 60).0
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a visible Windows desktop and D3D11 hardware"]
+    fn a_captured_window_resized_mid_stream_is_encoded_in_its_new_shape() {
+        // The same check as above through real WGC capture, which is where the
+        // new sizes come from: capture a native window, resize it, decode.
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        };
+
+        gst::init().unwrap();
+        crate::window::set_dpi_aware();
+        let owner = crate::window::PlaybackWindow::spawn_connecting(
+            "orange resize capture",
+            crate::window::PlaybackProfile::FriendViewer { cascade: 0 },
+        )
+        .unwrap();
+        // The joining surface animates, so WGC keeps delivering frames the
+        // way a game would; an idle window may not send one for seconds.
+        let playback = owner.handle();
+        let hwnd = HWND(playback.hwnd().unwrap() as *mut _);
+        std::thread::sleep(Duration::from_millis(300));
+        let settings = CaptureSettings {
+            hwnd: hwnd.0 as isize,
+            scale: Some((1920, 1080)),
+            automatic_bitrate: true,
+            ..CaptureSettings::default()
+        };
+        let pipeline = gst::Pipeline::new();
+        struct Stop(gst::Pipeline);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.set_state(gst::State::Null);
+            }
+        }
+        let _stop = Stop(pipeline.clone());
+        let (capture, _) = build_capture_bin(&settings).unwrap();
+        let receive = gst::parse::bin_from_description(
+            "rtph265pay config-interval=-1 ! rtph265depay ! h265parse ! d3d11h265dec \
+             ! appsink name=out sync=false",
+            true,
+        )
+        .unwrap();
+        pipeline
+            .add_many([capture.upcast_ref::<gst::Element>(), receive.upcast_ref()])
+            .unwrap();
+        capture.link(&receive).unwrap();
+        let decoded = std::sync::Arc::new(Mutex::new(None));
+        let decoded_for_probe = decoded.clone();
+        let output = receive.by_name("out").unwrap();
+        output.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, probe| {
+                if let Some(gst::PadProbeData::Event(event)) = &probe.data {
+                    if let gst::EventView::Caps(caps) = event.view() {
+                        let s = caps.caps().structure(0).unwrap();
+                        *decoded_for_probe.lock().unwrap() = Some((
+                            s.get::<i32>("width").unwrap() as u32,
+                            s.get::<i32>("height").unwrap() as u32,
+                            s.get::<gst::Fraction>("pixel-aspect-ratio")
+                                .unwrap_or_else(|_| gst::Fraction::new(1, 1)),
+                        ));
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        let drain = output.clone();
+        std::thread::spawn(move || {
+            while drain
+                .emit_by_name::<Option<gst::Sample>>("pull-sample", &[])
+                .is_some()
+            {}
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        for size in [None, Some((1201, 499)), Some((640, 900)), Some((1600, 900))] {
+            if let Some((width, height)) = size {
+                // SAFETY: the owner keeps this window alive for the whole test.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                }
+                .unwrap();
+            }
+            let mut client = RECT::default();
+            // SAFETY: the HWND is live and the output pointer is local.
+            unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
+            let expected = output_size((client.right as u32, client.bottom as u32), settings.scale);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                // The window does not repaint on its own; ask, as the host does.
+                crate::targets::request_redraw(settings.hwnd);
+                let current = *decoded.lock().unwrap();
+                if current.map(|(w, h, _)| (w, h)) == expected {
+                    assert_eq!(current.unwrap().2, gst::Fraction::new(1, 1));
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "client {client:?} expected {expected:?}, decoded {current:?}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 

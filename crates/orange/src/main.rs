@@ -254,7 +254,8 @@ struct QualityArgs {
     /// display refresh, capped the same way.
     #[arg(long)]
     fps: Option<u32>,
-    /// Downscale on the GPU, e.g. 1920x1080.
+    /// Largest encoded size on the GPU, e.g. 1920x1080. The window keeps its
+    /// own shape inside it, including after a resize, and is never upscaled.
     #[arg(long)]
     scale: Option<String>,
     /// Show the cursor in captured video; omitted uses the source default.
@@ -277,8 +278,9 @@ impl QualityArgs {
             println!("Encoder auto-selected {codec:?} via {encoder} zero-copy fallback.");
         }
         let scale = self.scale.as_deref().map(parse_scale).transpose()?;
-        let (width, height) = scale
-            .or_else(|| targets::capture_dimensions(hwnd))
+        let (width, height) = targets::capture_dimensions(hwnd)
+            .and_then(|source| pipeline::output_size(source, scale))
+            .or(scale)
             .unwrap_or((1920, 1080));
         let (recommended_bitrate, constrained) =
             pipeline::recommended_video_bitrate(width, height, fps);
@@ -309,6 +311,7 @@ impl QualityArgs {
             codec,
             encoder,
             bitrate,
+            automatic_bitrate: self.bitrate.is_none(),
             fps,
             scale,
             show_cursor: self.show_cursor,
@@ -343,7 +346,11 @@ fn parse_scale(s: &str) -> Result<(u32, u32)> {
     let (w, h) = s
         .split_once(['x', 'X'])
         .context("scale must look like 1920x1080")?;
-    Ok((w.trim().parse()?, h.trim().parse()?))
+    let size: (u32, u32) = (w.trim().parse()?, h.trim().parse()?);
+    if size.0 == 0 || size.1 == 0 {
+        anyhow::bail!("scale must be larger than zero in both dimensions");
+    }
+    Ok(size)
 }
 
 fn format_error_chain(error: &anyhow::Error) -> String {
@@ -547,6 +554,7 @@ fn run(cli: Cli) -> Result<()> {
                     can_share_profile: true,
                     sharing_profile: true,
                     host_portrait: None,
+                    host_portrait_large: None,
                 }));
             }
 

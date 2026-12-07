@@ -131,6 +131,8 @@ pub(crate) struct Room {
     host_avatar: Option<String>,
     /// Bounded, normalized pixels from the authenticated host's Discord avatar.
     host_portrait: Option<Arc<str>>,
+    /// The same, larger, for the joining screen.
+    host_portrait_large: Option<Arc<str>>,
     /// Discord ids the host is willing to be discovered by. Not an access
     /// control boundary on the room itself -- anyone holding the code can still
     /// join -- it only decides who is handed the code without being told it.
@@ -682,7 +684,7 @@ async fn handle_peer_with_avatar_fetch<F, Fut>(
 ) -> Result<()>
 where
     F: Fn(reqwest::Url) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Option<String>> + Send,
+    Fut: std::future::Future<Output = Option<avatar::Portrait>> + Send,
 {
     let (mut sink, mut source) = socket.split();
     let (messages, mut rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAPACITY);
@@ -741,7 +743,7 @@ where
                 photo = async {
                     match avatar_fetch.as_mut() {
                         Some(fetch) => fetch.await,
-                        None => std::future::pending::<Option<String>>().await,
+                        None => std::future::pending::<Option<avatar::Portrait>>().await,
                     }
                 } => {
                     avatar_fetch = None;
@@ -749,7 +751,9 @@ where
                         if let Some(room) = rooms.lock().await.get_mut(code) {
                             match role {
                                 Role::Host => room.set_host_portrait(&tx, photo),
-                                Role::Viewer(peer) => room.set_viewer_avatar(peer, &roster_tx, photo),
+                                Role::Viewer(peer) => {
+                                    room.set_viewer_avatar(peer, &roster_tx, photo.small)
+                                }
                             }
                         }
                     }
@@ -802,7 +806,10 @@ where
                     let name = identity.as_ref().map(|i| i.name.clone());
                     let host_id = identity.as_ref().map(|i| i.id.clone());
                     let host_avatar = identity.as_ref().and_then(|i| i.avatar_url.clone());
-                    let portrait_url = identity.as_ref().and_then(avatar::discord_url);
+                    let portrait_url = identity
+                        .as_ref()
+                        .and_then(avatar::discord_url)
+                        .map(|url| avatar::host_portrait_url(&url));
                     let code = {
                         let mut rooms = rooms.lock().await;
                         let code = insert_room_with_code(
@@ -813,6 +820,7 @@ where
                                 host_id,
                                 host_avatar,
                                 host_portrait: None,
+                                host_portrait_large: None,
                                 visible_to,
                                 diagnostic_session: diagnostic_session.clone(),
                                 viewers: HashMap::new(),

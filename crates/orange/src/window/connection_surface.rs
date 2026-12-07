@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, Pixmap,
-    PixmapPaint, Point, RadialGradient, SpreadMode, Stroke, Transform,
+    Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
 mod timeline;
@@ -215,12 +215,17 @@ pub(crate) struct Scene {
     pub(crate) stage: ConnectionStage,
     /// The furthest progressive stage: where a failure stopped.
     pub(crate) reached: ConnectionStage,
-    /// The stage whose label is leaving.
-    pub(crate) previous: Option<ConnectionStage>,
+    /// The stage the copy and step bar show. It trails `stage` when stages
+    /// land faster than they can be read.
+    pub(crate) label: ConnectionStage,
+    /// The copy on its way out, and how visible it was when it began to go.
+    pub(crate) leaving: Option<(ConnectionStage, f32)>,
     pub(crate) host: Option<String>,
     pub(crate) host_portrait: Option<Arc<Pixmap>>,
     pub(crate) since_stage: Duration,
+    pub(crate) since_label: Duration,
     pub(crate) since_host: Duration,
+    pub(crate) since_portrait: Duration,
     /// How much of the ring is filled, `0..=1`.
     pub(crate) progress: f32,
     /// `0..=1` swell of the breathing elements.
@@ -237,17 +242,30 @@ impl Scene {
         Self {
             stage,
             reached,
-            previous: None,
+            label: stage,
+            leaving: None,
             host: None,
             host_portrait: None,
             since_stage: SETTLED,
+            since_label: SETTLED,
             since_host: SETTLED,
+            since_portrait: SETTLED,
             progress: target_progress(stage, reached, 0.0),
             breath: 1.0,
             comet: None,
             close_hover: 0.0,
             action_hover: 0.0,
         }
+    }
+}
+
+/// How visible a stage's copy is `since` it took over. The first stage is
+/// simply there; a later one rises in just behind the one it replaces.
+pub(super) fn label_alpha(since: Duration, replaced_another: bool) -> f32 {
+    if replaced_another {
+        rise(since, motion::STAGGER)
+    } else {
+        1.0
     }
 }
 
@@ -804,37 +822,16 @@ fn paint_ring(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene, failed: b
         );
     }
 
-    // Keep the portrait inside the tube, leaving the progress arc unchanged.
-    if let Some(photo) = &scene.host_portrait {
-        let reveal = rise(scene.since_host, Duration::ZERO);
-        let radius = 28.0 * s * (0.86 + 0.14 * reveal);
-        let scale = radius * 2.0 / photo.width() as f32;
-        canvas.pixmap.draw_pixmap(
-            0,
-            0,
-            photo.as_ref().as_ref(),
-            &PixmapPaint {
-                opacity: reveal,
-                quality: tiny_skia::FilterQuality::Bilinear,
-                ..Default::default()
-            },
-            Transform::from_row(
-                scale,
-                0.0,
-                0.0,
-                scale,
-                cx - radius - canvas.ox,
-                cy - radius - canvas.oy,
-            ),
-            None,
-        );
-        return;
-    }
-
-    // Without a safely decoded portrait, retain the host's initial.
+    // The host's initial, then their portrait crossfading over it when it
+    // arrives. Both sit inside the tube and leave the progress arc unchanged.
+    let portrait = scene
+        .host_portrait
+        .as_ref()
+        .map(|photo| (photo, rise(scene.since_portrait, Duration::ZERO)));
+    let covered = portrait.map_or(0.0, |(_, shown)| shown);
     let initial = scene.host.as_deref().and_then(initial);
     let reveal = if initial.is_some() {
-        rise(scene.since_host, Duration::ZERO)
+        rise(scene.since_host, Duration::ZERO) * (1.0 - covered)
     } else {
         0.0
     };
@@ -858,6 +855,42 @@ fn paint_ring(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene, failed: b
             0.0,
         );
     }
+    if let Some((photo, shown)) = portrait.filter(|(_, shown)| *shown > 0.0) {
+        let radius = PORTRAIT_R * s * (0.9 + 0.1 * shown);
+        paint_portrait(canvas, photo, (cx, cy), radius, shown);
+    }
+}
+
+/// The portrait's radius inside the joining ring, in logical pixels.
+const PORTRAIT_R: f32 = 28.0;
+
+/// `photo` cut to a circle of `radius` at the size it is drawn, so the edge is
+/// as crisp as the tube around it however many pixels the photo has.
+fn paint_portrait(
+    canvas: &mut Canvas,
+    photo: &Pixmap,
+    (cx, cy): (f32, f32),
+    radius: f32,
+    opacity: f32,
+) {
+    let Some(circle) = PathBuilder::from_circle(cx, cy, radius) else {
+        return;
+    };
+    let scale = radius * 2.0 / photo.width().max(1) as f32;
+    let shader = tiny_skia::Pattern::new(
+        photo.as_ref(),
+        SpreadMode::Pad,
+        // Enlarging, Bicubic keeps a face soft rather than blocky.
+        tiny_skia::FilterQuality::Bicubic,
+        opacity.clamp(0.0, 1.0),
+        Transform::from_row(scale, 0.0, 0.0, scale, cx - radius, cy - radius),
+    );
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Default::default()
+    };
+    canvas.fill(&circle, &paint);
 }
 
 fn initial(name: &str) -> Option<char> {
@@ -959,23 +992,38 @@ fn paint_steps(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene, failed: 
     let height = (3.0 * s).round().max(2.0);
     let total = width * STEPS as f32 + gap * (STEPS - 1) as f32;
     let top = geometry.at(BAR_Y).round();
-    let current = step(if failed { scene.reached } else { scene.stage });
-    let fill = motion::ease_out_quint(motion::progress(scene.since_stage, motion::TRAVEL));
+    let current = step(if failed { scene.reached } else { scene.label });
+    // Every step finished since the last label fills in from the left, one
+    // after another, rather than only the latest.
+    let finished_from = scene
+        .leaving
+        .map_or(current.saturating_sub(1), |(leaving, _)| step(leaving));
     for index in 0..STEPS {
         let x = geometry.cx - total / 2.0 + index as f32 * (width + gap);
         let Some(track) = rounded(x, top, width, height, height / 2.0) else {
             continue;
         };
         canvas.fill_color(&track, color(BORDER, 1.0));
+        let filling = |order: usize| {
+            let delay = motion::STAGGER * order as u32;
+            motion::ease_out_quint(motion::progress(
+                scene.since_label.saturating_sub(delay),
+                motion::TRAVEL,
+            ))
+        };
         let (ink, amount) = if failed {
             match index.cmp(&current) {
                 std::cmp::Ordering::Less => (color(ORANGE, 1.0), 1.0),
                 std::cmp::Ordering::Equal => (color(DANGER, 1.0), 1.0),
                 std::cmp::Ordering::Greater => continue,
             }
-        } else if index + 1 == current || (current == STEPS - 1 && index == current) {
-            // The step that just finished fills in from the left.
-            (color(ORANGE, 1.0), fill)
+        } else if current == STEPS - 1 && index == current {
+            (
+                color(ORANGE, 1.0),
+                filling(index.saturating_sub(finished_from)),
+            )
+        } else if index < current && index >= finished_from {
+            (color(ORANGE, 1.0), filling(index - finished_from))
         } else if index < current {
             (color(ORANGE, 1.0), 1.0)
         } else if index == current {
@@ -1058,15 +1106,16 @@ fn paint_stage_copy(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
             0.0,
         );
     };
-    if let Some(previous) = scene.previous.filter(|previous| *previous != scene.stage) {
-        let leave = motion::ease_out_quint(motion::progress(scene.since_stage, motion::QUICK));
-        if leave < 1.0 {
-            stage_copy(previous, 1.0 - leave, -6.0 * s * leave);
+    match scene.leaving.filter(|(leaving, _)| *leaving != scene.label) {
+        Some((leaving, from)) => {
+            let leave = motion::ease_out_quint(motion::progress(scene.since_label, motion::QUICK));
+            if leave < 1.0 {
+                stage_copy(leaving, from * (1.0 - leave), -6.0 * s * leave);
+            }
+            let t = label_alpha(scene.since_label, true);
+            stage_copy(scene.label, t, 6.0 * s * (1.0 - t));
         }
-        let t = rise(scene.since_stage, motion::STAGGER);
-        stage_copy(scene.stage, t, 6.0 * s * (1.0 - t));
-    } else {
-        stage_copy(scene.stage, 1.0, 0.0);
+        None => stage_copy(scene.label, 1.0, 0.0),
     }
 }
 

@@ -5,6 +5,10 @@ use std::sync::Arc;
 pub const MAX_CO_VIEWERS: usize = 15;
 pub const WATCH_AVATAR_SIDE: usize = 24;
 pub(crate) const WATCH_AVATAR_BYTES: usize = WATCH_AVATAR_SIDE * WATCH_AVATAR_SIDE * 4;
+/// The host's portrait on the joining screen is drawn 56 logical pixels wide,
+/// 112 physical pixels at 200%; enlarged from 24 it was a blur.
+pub const HOST_PORTRAIT_SIDE: usize = 96;
+const HOST_PORTRAIT_BYTES: usize = HOST_PORTRAIT_SIDE * HOST_PORTRAIT_SIDE * 4;
 
 /// A room-only view of other viewers. Null entries are anonymous guests.
 /// Authenticated identities default to visible regardless of friendship.
@@ -17,6 +21,10 @@ pub struct WatchRoster {
     /// The host's normalized 24 × 24 RGBA portrait, never an image URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_portrait: Option<Arc<str>>,
+    /// The same portrait at `HOST_PORTRAIT_SIDE`, when the source was large
+    /// enough. Older viewers ignore it and keep the 24 × 24 one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_portrait_large: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,13 +36,25 @@ pub struct WatchProfile {
 }
 
 pub fn decode_watch_avatar(encoded: &str) -> Option<[u8; WATCH_AVATAR_BYTES]> {
-    // The byte count is a multiple of three, so the fixed encoding has no padding.
-    if encoded.len() != WATCH_AVATAR_BYTES / 3 * 4 {
+    let mut pixels = [0; WATCH_AVATAR_BYTES];
+    decode_exact(encoded, &mut pixels)?;
+    Some(pixels)
+}
+
+/// Straight RGBA pixels, exactly `HOST_PORTRAIT_SIDE` square.
+pub fn decode_host_portrait(encoded: &str) -> Option<Vec<u8>> {
+    let mut pixels = vec![0; HOST_PORTRAIT_BYTES];
+    decode_exact(encoded, &mut pixels)?;
+    Some(pixels)
+}
+
+fn decode_exact(encoded: &str, pixels: &mut [u8]) -> Option<()> {
+    // Both byte counts are multiples of three, so the encoding has no padding.
+    if encoded.len() != pixels.len() / 3 * 4 {
         return None;
     }
-    let mut pixels = [0; WATCH_AVATAR_BYTES];
-    let written = STANDARD.decode_slice(encoded, &mut pixels).ok()?;
-    (written == pixels.len()).then_some(pixels)
+    let written = STANDARD.decode_slice(encoded, pixels).ok()?;
+    (written == pixels.len()).then_some(())
 }
 
 /// Messages exchanged between peers and the relay.
@@ -167,28 +187,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_room_portraits_fit_within_the_existing_websocket_message_limit() {
+    fn full_room_portraits_keep_roster_snapshots_small() {
         let avatar = STANDARD.encode([1; WATCH_AVATAR_BYTES]);
         assert!(decode_watch_avatar(&avatar).is_some());
         assert!(decode_watch_avatar(&format!("{avatar}a")).is_none());
         assert!(decode_watch_avatar(&"%".repeat(avatar.len())).is_none());
+        let large = STANDARD.encode(vec![1; HOST_PORTRAIT_BYTES]);
+        assert!(decode_host_portrait(&large).is_some());
+        assert!(decode_host_portrait(&avatar).is_none());
+        assert!(decode_watch_avatar(&large).is_none());
 
-        let message = Signal::WatchRoster {
-            roster: WatchRoster {
-                others: vec![
-                    Some(WatchProfile {
-                        name: "🌕".repeat(32),
-                        avatar: Some(avatar.clone().into())
-                    });
-                    MAX_CO_VIEWERS
-                ],
-                can_share_profile: true,
-                sharing_profile: true,
-                host_portrait: Some(avatar.into()),
-            },
-        }
-        .to_json();
-        assert!(message.len() < 64 * 1024);
+        let roster = |host_portrait_large: Option<Arc<str>>| {
+            Signal::WatchRoster {
+                roster: WatchRoster {
+                    others: vec![
+                        Some(WatchProfile {
+                            name: "🌕".repeat(32),
+                            avatar: Some(avatar.clone().into())
+                        });
+                        MAX_CO_VIEWERS
+                    ],
+                    can_share_profile: true,
+                    sharing_profile: true,
+                    host_portrait: Some(avatar.clone().into()),
+                    host_portrait_large,
+                },
+            }
+            .to_json()
+        };
+        // A relay that could not fetch a large portrait sends what it always did.
+        assert!(roster(None).len() < 64 * 1024);
+        // The 64 KiB limit is on what the relay accepts (`server.rs`); viewers
+        // connect with tungstenite's default 64 MiB. The large portrait still
+        // keeps a full room's snapshot small.
+        let message = roster(Some(large.into()));
+        assert!(message.len() < 128 * 1024);
         assert!(matches!(
             serde_json::from_str::<Signal>(&message).unwrap(),
             Signal::WatchRoster { .. }

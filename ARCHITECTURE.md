@@ -140,7 +140,7 @@ animation gate as the grid and logo aura.
 | File | Authoritative responsibility |
 | --- | --- |
 | `crates/orange/src/main.rs` | CLI schema and dispatch for list, record, loopback, serve, login/logout, host/watch, preview; timed pipeline shutdown |
-| `crates/orange/src/pipeline.rs` | Codec mapping, zero-copy encoder compatibility selection, capture/audio chains, encoder settings, record pipeline |
+| `crates/orange/src/pipeline.rs` | Codec mapping, zero-copy encoder compatibility selection, capture/audio chains, encoded size following the captured shape, encoder settings, record pipeline |
 | `crates/orange/src/peer.rs` | Peer facade and shared signalling/WebRTC helpers, STUN setting, bus and connection-state reporting |
 | `crates/orange/src/peer/host.rs` | Host session, shared capture/audio tees, viewer map, idle redraw, keyframe cadence, signal loop, final teardown |
 | `crates/orange/src/peer/host_branch.rs` | Per-viewer WebRTC branches, request-pad ownership, offer creation, startup keyframes, blocked branch removal worker |
@@ -172,7 +172,7 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/troubleshoot.rs` | Diagnostic command: media component availability, signalling, STUN, isolated ICE gathering and Windows firewall inspection |
 | `crates/orange/src/network_diagnostics.rs` | Bounded metadata-only candidate lifecycle events, selected-route stats correlation, native runtime version and isolated ICE gathering probe |
 | `crates/orange/src/firewall.rs` | Windows application-policy inspection and scoped local repair through a separately elevated process |
-| `crates/orange/src/window/connection_surface.rs` | What the viewer window draws before media arrives: the neon brand ring drawing itself around the host's portrait or initial as the six stages pass, step bar, stage copy, failure state, close hit tests; `connection_surface/timeline.rs` clocks its motion |
+| `crates/orange/src/window/connection_surface.rs` | What the viewer window draws before media arrives: the neon brand ring drawing itself around the host's portrait or initial as the six stages pass, step bar, stage copy, failure state, close hit tests; `connection_surface/timeline.rs` clocks its motion and paces the stage copy so fast joins do not flicker through labels |
 | `crates/orange/src/overlay/raster/reveal.rs` | The joining surface dissolving over the first video frames, started by the sink's first present |
 | `crates/orange/src/motion.rs` | The viewer's shared motion vocabulary: durations, easing curves, retargetable tweens |
 | `crates/orange/src/encoder_characterization.rs` | Developer-only `characterize-bitrate` subcommand. It sits outside `media_diagnostics/` on purpose: that tree instruments live sessions, this one benchmarks encoders in a throwaway process and never runs for a user |
@@ -286,7 +286,10 @@ host client            relay                       viewer client
 - The joining surface uses the authenticated host's portrait when available.
   The relay uses the co-viewer avatar path's canonical Discord URL validation,
   bounded download and normalization, then includes fixed-size RGBA pixels in
-  opted-in roster snapshots. Authenticated names and avatars are visible to
+  opted-in roster snapshots. For the host it asks Discord for 128 px and also
+  sends a 96 × 96 copy (`host_portrait_large`), because the 24 × 24 one was
+  enlarged up to 4.7× on high-DPI screens; older viewers ignore it. The surface
+  cuts the circle at the size it draws. Authenticated names and avatars are visible to
   every other roster-capable viewer in the same room by default, regardless of
   friendship. Anonymous connections appear as `Guest`. The account's relay-
   verified identity supplies the name and canonical Discord avatar; peer JSON
@@ -334,7 +337,7 @@ through capture, GPU conversion, and hardware encoding:
 ```text
 d3d11screencapturesrc
   -> video/x-raw(memory:D3D11Memory),framerate=...
-  -> leaky queue -> d3d11convert -> optional D3D11 scale caps
+  -> leaky queue -> d3d11convert (add-borders) -> stream-shape caps
   -> selected zero-copy encoder:
        mfh265enc (preferred) | nvd3d11h265enc (fallback)
        mfh264enc (fallback)  | nvd3d11h264enc (fallback)
@@ -343,6 +346,15 @@ d3d11screencapturesrc
 ```
 
 - The shared tee is after the parser: capture and hardware encode happen once.
+- `--scale` is a ceiling, and the client passes the quality tier itself. The
+  encoded size is the captured size fitted inside it with square pixels, even
+  dimensions and no upscaling, and it follows the window when it is resized.
+  A one-off change (maximize, a game switching resolution) applies at once;
+  sizes arriving mid-drag wait until one holds for 250 ms, letterboxed into the
+  current size meanwhile, so the encoder is not reinitialized per frame. The
+  automatic bitrate is re-derived for each new size; an explicit `--bitrate`
+  stays fixed. A fixed size used to carry a resized window as anamorphic
+  pixels, which did not survive the encoder intact.
 - With no viewers, capture and encoding keep running. The tee allows unlinked
   pads, so idle hosting drops encoded buffers instead of restarting WGC, the
   encoder, and WASAPI. A barrier on the serial teardown worker finishes the
@@ -406,7 +418,11 @@ webrtcbin OPUS pad
   rectangle, so D3D11 keeps their textures.
 - Overlay rectangles, hit testing and window aspect use D3D11's pixel-aspect-
   corrected display dimensions. Encoded dimensions are kept separately for the
-  quality label; GPU-scaled streams can have non-square pixels.
+  quality label. Orange's own host sends square pixels, but other senders and
+  the overlay harness can use non-square ones.
+- When the stream changes shape mid-session the viewer window keeps its area
+  on screen and takes the new shape, staying on its monitor; only the first
+  shape fits the opening envelope.
 
 ## Ownership And Teardown
 
