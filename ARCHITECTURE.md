@@ -166,7 +166,9 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/media_diagnostics/decode_timeline.rs` | Reports a decoder whose output PTS stalls or falls behind its input, rate-limited |
 | `crates/orange/src/media_diagnostics/webrtc_monitor.rs` | Periodic sanitized WebRTC statistics and UI/media progress worker |
 | `crates/orange/src/auth.rs` | Desktop OAuth polling and atomic `%APPDATA%\orange\session.json` ownership |
-| `crates/orange/src/targets.rs` | Capturable-window enumeration/filtering, HWND-to-PID lookup, late-join redraw request |
+| `crates/orange/src/targets.rs` | Capturable-window enumeration/filtering, HWND-to-PID and executable lookup, late-join redraw request |
+| `crates/orange/src/follow.rs` | Which windows count as one game (League's client and its match window), and when the host moves the stream between them |
+| `crates/orange/src/audio_scope.rs` | Which process tree the host's audio keeps or leaves out, including finding Discord's root process for whole-screen sharing |
 | `crates/orange/src/text.rs` | System font loading (Segoe UI, Bahnschrift, Cascadia Mono) and glyph rasterization for the overlay and connection surface |
 | `crates/orange/src/connection.rs` | Privacy-safe connection progress stages and failures shared by signalling, WebRTC and playback |
 | `crates/orange/src/troubleshoot.rs` | Diagnostic command: media component availability, signalling, STUN, isolated ICE gathering and Windows firewall inspection |
@@ -367,8 +369,19 @@ d3d11screencapturesrc
   whole-screen capture shows the cursor and window capture hides it, matching
   the historical behavior. The desktop sends an explicit `--show-cursor true|false`
   to the initial host child; CLI users that omit the option retain source-specific
-  defaults. This setting is applied only when the host child starts and does not
-  implement a mid-stream source or cursor switch.
+  defaults. This setting is applied only when the host child starts; the person
+  hosting cannot switch source or cursor mid-stream.
+- League of Legends is followed as one game. Sharing its client or its match
+  window moves the stream to the match when it loads and back to the client
+  when it closes, with the audio scope moving too (`follow.rs`). The host
+  restarts only `d3d11screencapturesrc`, so the encoder, tees and every
+  viewer's WebRTC branch keep running and the viewer window reshapes as for a
+  resize. A window that is still open is left alone unless a higher-ranked one
+  opens, so alt-tabbing out of a match does not bounce viewers to the lobby.
+  When the shared window closes, the capture source's end-of-stream is dropped
+  and the stream holds its last frame for up to 90 seconds while the family
+  reopens a window; after that, or for any other program, a closed window ends
+  the stream as before.
 
 Audio construction failure disables optional audio. Once linked into the shared pipeline, a later audio error can end the host session.
 
@@ -379,7 +392,15 @@ wasapi2src loopback=true [process-tree scope]
   -> per-viewer leaky queue -> webrtcbin
 ```
 
-Window capture supplies its process PID and excludes other applications; whole-screen capture uses PID zero and includes system output audio.
+Window capture keeps only its process tree, so other applications stay out.
+Whole-screen capture records everything the machine plays except one process
+tree, because Windows process loopback can leave out only one: Discord's,
+whenever it is running, so friends in the host's call do not hear themselves
+echoed back; otherwise the client's own cues (`ORANGE_UI_PID`). While Discord
+holds that slot the client's cues do reach viewers. The host rechecks every
+second and restarts only `wasapi2src` when the answer changes. The host
+pipeline runs on the system clock, not the audio source's, so that restart
+does not take the pipeline clock with it.
 
 ## Watch Media Flow
 
@@ -452,7 +473,7 @@ are named in the test that owns them.
 | --- | --- | --- |
 | `ORANGE_SERVER` | `crates/orange/src/main.rs`, `crates/orange-client/src/main.rs` | Override the relay URL. The desktop defaults to `wss://relay.brnbtt.com/ws`; standalone CLI commands default to loopback. An explicit CLI `--server` wins |
 | `GSTREAMER_1_0_ROOT_MSVC_X86_64` | `crates/orange-client/src/supervisor.rs` | Development GStreamer root. The bundled runtime wins when present; this is the next lookup before installed locations |
-| `ORANGE_UI_PID` | `crates/orange/src/peer/host.rs` | Client PID, so whole-screen capture can exclude the client's own cues. Set by the supervisor |
+| `ORANGE_UI_PID` | `crates/orange/src/peer/host.rs` | Client PID, so whole-screen capture can exclude the client's own cues when Discord is not running. Set by the supervisor |
 | `ORANGE_MEDIA_DIAGNOSTICS` | `crates/orange-client/src/supervisor.rs`, `crates/orange/src/media_diagnostics/writer.rs` | Directory for the JSONL diagnostic log. The client supplies its default to media children; absent in a media child disables the log |
 | `ORANGE_BUILD_ID` | `crates/orange-client/src/update.rs` and `crates/orange-client/src/supervisor.rs` (compile time), `crates/orange/src/media_diagnostics/writer.rs` | Release commit baked into the client and stamped on diagnostic records. It is what a log should be read against |
 | `ORANGE_RUN_ID`, `ORANGE_DEVICE_ID`, `ORANGE_TEST_PROFILE` | `crates/orange/src/media_diagnostics/writer.rs` | Optional run, machine and test-profile metadata stamped on diagnostic records |
@@ -478,7 +499,7 @@ are named in the test that owns them.
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Watch stdout markers `[watch-status] ended`, `[watch-host] <json>` and exact `[watch] ice: Failed/Connected/Completed` lines; normal exit 1 qualifies initial ICE failure for one client retry | producer: `crates/orange/src/peer.rs`, `peer/watch.rs`; consumer: `crates/orange-client/src/supervisor.rs` and `main.rs` |
 | `ORANGE_TABLE_ACCOUNT`, `ORANGE_TABLE_KEY`, `ORANGE_TABLE_NAME`, and the session row schema | producer: `deploy/azure.ps1`; consumer: `crates/orange-signal/src/store.rs` |
-| `ORANGE_UI_PID`, so whole-screen capture can exclude the client's own cues | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/peer/host.rs` |
+| `ORANGE_UI_PID`, so whole-screen capture can exclude the client's own cues when Discord is not running | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/peer/host.rs` |
 | Session file `%APPDATA%\orange\session.json` | writer: `crates/orange/src/auth.rs`; reader: `crates/orange-client/src/session.rs` |
 | Preferences `%APPDATA%\orange\preferences.json` | `crates/orange-client/src/session.rs` |
 | Beta manifest schema/host/name/hash | producer: `publish-beta.ps1`; consumer: `crates/orange-client/src/update.rs` |

@@ -1,9 +1,11 @@
 //! orange - low-overhead window streaming for friends.
 
+mod audio_scope;
 mod auth;
 mod connection;
 mod encoder_characterization;
 mod firewall;
+mod follow;
 mod media_diagnostics;
 mod motion;
 mod network_diagnostics;
@@ -317,7 +319,7 @@ impl QualityArgs {
             show_cursor: self.show_cursor,
             // Scope audio to the captured window's process, so voice chat and
             // music stay out of the stream. Whole-screen sharing captures
-            // everything, which is the expected behaviour there.
+            // everything except one process tree; see `audio_scope`.
             audio_pid: if self.no_audio {
                 None
             } else if hwnd == 0 {

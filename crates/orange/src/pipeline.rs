@@ -15,6 +15,8 @@ use gstreamer as gst;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::audio_scope::AudioScope;
+
 const AUTO_ENCODERS: [(Codec, &str); 4] = [
     (Codec::H265, "mfh265enc"),
     (Codec::H265, "nvd3d11h265enc"),
@@ -203,29 +205,24 @@ impl Default for CaptureSettings {
     }
 }
 
-/// Audio capture, scoped to one process.
+/// Audio capture, scoped by `AudioScope`.
 ///
-/// `loopback-target-pid` with `include-process-tree` records only the game and
-/// its children, so voice chat, music and notification sounds never reach the
-/// stream. Capturing the whole output device would pick all of that up.
+/// `include-process-tree` records only the game and its children, so voice
+/// chat, music and notification sounds never reach the stream. Capturing the
+/// whole output device would pick all of that up. Whole-screen sharing records
+/// everything except one process tree; `audio_scope` decides which.
 ///
-/// A pid of zero means whole-screen sharing, where capturing everything the
-/// machine plays is the expected behaviour - with one exception. The client plays
-/// short cues when a viewer arrives or leaves, and those are meant for the
-/// person hosting, not for the people watching them. `exclude_pid` carries the
-/// client's own process id so that one tree can be left out while everything else
-/// is still captured.
+/// `stream-audio` is named so the host can rescope it mid-stream.
 ///
 /// Opus at 128 kbps stereo is transparent enough for games and is a rounding
 /// error next to the video bitrate.
-pub fn build_audio_chain(pid: u32, exclude_pid: Option<u32>) -> String {
-    let scope = match (pid, exclude_pid) {
-        (0, Some(ui)) => format!("loopback-mode=exclude-process-tree loopback-target-pid={ui} "),
-        (0, None) => String::new(),
-        (pid, _) => format!("loopback-mode=include-process-tree loopback-target-pid={pid} "),
-    };
+pub(crate) fn build_audio_chain(scope: AudioScope) -> String {
+    let scope = scope
+        .loopback()
+        .map(|(mode, pid)| format!("loopback-mode={mode} loopback-target-pid={pid} "))
+        .unwrap_or_default();
     format!(
-        "wasapi2src loopback=true {scope}\
+        "wasapi2src name=stream-audio loopback=true {scope}\
          loopback-silence-on-device-mute=true buffer-time=100000 latency-time=20000 \
          ! queue max-size-buffers=10 leaky=downstream \
          ! audioconvert ! audioresample \
@@ -233,6 +230,77 @@ pub fn build_audio_chain(pid: u32, exclude_pid: Option<u32>) -> String {
          ! opusenc bitrate=128000 frame-size=10 \
          ! rtpopuspay"
     )
+}
+
+/// Restart one source element of a running pipeline with new settings.
+///
+/// Both capture sources only accept a new target while stopped. Stopping the
+/// source alone keeps the encoder, the tees and every viewer's WebRTC branch
+/// running, so viewers see the new picture without rejoining. The source keeps
+/// stamping buffers with pipeline running time, so the restart continues the
+/// timeline instead of starting a new one.
+fn restart_source(source: &gst::Element, configure: impl FnOnce(&gst::Element)) -> Result<()> {
+    let clock = source.clock();
+    let base_time = source.base_time();
+    source
+        .set_state(gst::State::Null)
+        .context("could not stop the capture source")?;
+    configure(source);
+    if let Some(clock) = clock {
+        let _ = source.set_clock(Some(&clock));
+    }
+    if let Some(base_time) = base_time {
+        source.set_base_time(base_time);
+    }
+    source
+        .sync_state_with_parent()
+        .context("could not restart the capture source")?;
+    Ok(())
+}
+
+/// Keep the stream open when the captured window closes.
+///
+/// A closed window fails the capture source, and the source then sends
+/// end-of-stream downstream. That would drain the encoder and end every
+/// viewer's RTP stream, when the host means to restart the source on the next
+/// window of the same game.
+pub(crate) fn hold_capture_through_window_loss(pipeline: &gst::Bin) -> Result<()> {
+    let output = pipeline
+        .by_name("stream-capture")
+        .and_then(|source| source.static_pad("src"))
+        .context("pipeline has no capture source")?;
+    output.add_probe(
+        gst::PadProbeType::EVENT_DOWNSTREAM,
+        |_, probe| match &probe.data {
+            Some(gst::PadProbeData::Event(event)) if event.type_() == gst::EventType::Eos => {
+                gst::PadProbeReturn::Drop
+            }
+            _ => gst::PadProbeReturn::Ok,
+        },
+    );
+    Ok(())
+}
+
+/// Point the running window capture at another window.
+pub(crate) fn retarget_capture(pipeline: &gst::Bin, hwnd: isize) -> Result<()> {
+    let source = pipeline
+        .by_name("stream-capture")
+        .context("pipeline has no capture source")?;
+    restart_source(&source, |source| {
+        source.set_property("window-handle", hwnd as u64)
+    })
+}
+
+/// Change which processes the running audio capture records.
+pub(crate) fn rescope_audio(pipeline: &gst::Bin, scope: AudioScope) -> Result<()> {
+    let source = pipeline
+        .by_name("stream-audio")
+        .context("pipeline has no audio source")?;
+    restart_source(&source, |source| {
+        let (mode, pid) = scope.loopback().unwrap_or(("default", 0));
+        source.set_property_from_str("loopback-mode", mode);
+        source.set_property("loopback-target-pid", pid);
+    })
 }
 
 /// Verify the audio elements exist before trying to build the chain.
@@ -1100,8 +1168,242 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a visible Windows desktop and D3D11 hardware"]
+    fn a_running_capture_moves_to_another_window_and_survives_its_window_closing() {
+        // League's game window opens and closes mid-stream. Moving the capture
+        // used to be impossible without restarting the host, and a closed
+        // window failed the source and sent end-of-stream through the encoder.
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        };
+
+        gst::init().unwrap();
+        crate::window::set_dpi_aware();
+        let open = |cascade, (width, height)| {
+            let owner = crate::window::PlaybackWindow::spawn_connecting(
+                "orange follow capture",
+                crate::window::PlaybackProfile::FriendViewer { cascade },
+            )
+            .unwrap();
+            let hwnd = owner.handle().hwnd().unwrap();
+            // SAFETY: the owner keeps this window alive until it is dropped.
+            unsafe {
+                SetWindowPos(
+                    HWND(hwnd as *mut _),
+                    None,
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            }
+            .unwrap();
+            (owner, hwnd)
+        };
+        let (client_owner, client) = open(0, (1201, 499));
+        let (game_owner, game) = open(1, (640, 900));
+        std::thread::sleep(Duration::from_millis(300));
+
+        let settings = CaptureSettings {
+            hwnd: client,
+            scale: Some((1920, 1080)),
+            ..CaptureSettings::default()
+        };
+        let pipeline = gst::Pipeline::new();
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        struct Stop(gst::Pipeline);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.set_state(gst::State::Null);
+            }
+        }
+        let _stop = Stop(pipeline.clone());
+        let (capture, _) = build_capture_bin(&settings).unwrap();
+        let receive = gst::parse::bin_from_description(
+            "rtph265pay config-interval=-1 ! rtph265depay ! h265parse ! d3d11h265dec \
+             ! appsink name=out sync=false",
+            true,
+        )
+        .unwrap();
+        pipeline
+            .add_many([capture.upcast_ref::<gst::Element>(), receive.upcast_ref()])
+            .unwrap();
+        capture.link(&receive).unwrap();
+        hold_capture_through_window_loss(pipeline.upcast_ref()).unwrap();
+
+        #[derive(Default)]
+        struct Seen {
+            size: Option<(u32, u32)>,
+            frames: u64,
+            last_pts: Option<gst::ClockTime>,
+            ended: bool,
+        }
+        let seen = std::sync::Arc::new(Mutex::new(Seen::default()));
+        let seen_for_probe = seen.clone();
+        let output = receive.by_name("out").unwrap();
+        output.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER,
+            move |_, probe| {
+                let mut seen = seen_for_probe.lock().unwrap();
+                match &probe.data {
+                    Some(gst::PadProbeData::Buffer(buffer)) => {
+                        seen.frames += 1;
+                        seen.last_pts = buffer.pts();
+                    }
+                    Some(gst::PadProbeData::Event(event)) => match event.view() {
+                        gst::EventView::Caps(caps) => {
+                            let s = caps.caps().structure(0).unwrap();
+                            seen.size = Some((
+                                s.get::<i32>("width").unwrap() as u32,
+                                s.get::<i32>("height").unwrap() as u32,
+                            ));
+                        }
+                        gst::EventView::Eos(_) => seen.ended = true,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        let drain = output.clone();
+        std::thread::spawn(move || {
+            while drain
+                .emit_by_name::<Option<gst::Sample>>("pull-sample", &[])
+                .is_some()
+            {}
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let shows = |hwnd: isize| {
+            let expected = crate::targets::capture_dimensions(hwnd)
+                .and_then(|source| output_size(source, settings.scale));
+            let (frames, pts) = {
+                let seen = seen.lock().unwrap();
+                (seen.frames, seen.last_pts)
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                crate::targets::request_redraw(hwnd);
+                {
+                    let seen = seen.lock().unwrap();
+                    if seen.size == expected && seen.frames > frames + 3 {
+                        assert!(seen.last_pts > pts, "the timeline went backwards");
+                        assert!(!seen.ended, "end-of-stream reached the viewer");
+                        return;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "expected {expected:?} from {hwnd:#x}, decoding {:?} after {} frames",
+                        seen.size,
+                        seen.frames - frames
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        shows(client);
+        retarget_capture(pipeline.upcast_ref(), game).unwrap();
+        shows(game);
+
+        // The match ends: its window closes under the running capture.
+        drop(game_owner);
+        let bus = pipeline.bus().unwrap();
+        let error = bus
+            .timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Error])
+            .expect("a closed window should fail the capture source");
+        assert!(error
+            .src()
+            .is_some_and(|source| source.path_string().contains("stream-capture")));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !seen.lock().unwrap().ended,
+            "end-of-stream reached the viewer"
+        );
+
+        retarget_capture(pipeline.upcast_ref(), client).unwrap();
+        shows(client);
+        drop(client_owner);
+    }
+
+    #[test]
+    #[ignore = "requires Windows audio loopback"]
+    fn rescoping_running_audio_keeps_its_timeline() {
+        // Discord starting or quitting during a whole-screen share changes
+        // which process tree the capture leaves out, without a new stream.
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        let chain = gst::parse::bin_from_description(
+            &format!(
+                "{} ! fakesink name=out sync=false",
+                build_audio_chain(AudioScope::Excluding(std::process::id()))
+            ),
+            false,
+        )
+        .unwrap();
+        pipeline.add(&chain).unwrap();
+        let seen = std::sync::Arc::new(Mutex::new((0u64, None::<gst::ClockTime>)));
+        let seen_for_probe = seen.clone();
+        chain
+            .by_name("out")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, probe| {
+                if let Some(gst::PadProbeData::Buffer(buffer)) = &probe.data {
+                    let mut seen = seen_for_probe.lock().unwrap();
+                    seen.0 += 1;
+                    seen.1 = buffer.pts();
+                }
+                gst::PadProbeReturn::Ok
+            });
+        struct Stop(gst::Pipeline);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.set_state(gst::State::Null);
+            }
+        }
+        let _stop = Stop(pipeline.clone());
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let flows = || {
+            let (count, pts) = *seen.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                let (now_count, now_pts) = *seen.lock().unwrap();
+                if now_count > count + 10 {
+                    assert!(now_pts > pts, "the audio timeline went backwards");
+                    return;
+                }
+                assert!(Instant::now() < deadline, "audio stopped flowing");
+            }
+        };
+        flows();
+        for scope in [AudioScope::Everything, AudioScope::Excluding(4)] {
+            rescope_audio(pipeline.upcast_ref(), scope).unwrap();
+            flows();
+            let source = pipeline.by_name("stream-audio").unwrap();
+            let (mode, pid) = scope.loopback().unwrap_or(("default", 0));
+            assert_eq!(source.property::<u32>("loopback-target-pid"), pid);
+            let mode_value = source.property_value("loopback-mode");
+            let (_, current) = gst::glib::EnumValue::from_value(&mode_value).unwrap();
+            assert_eq!(current.nick(), mode);
+        }
+        assert!(pipeline
+            .bus()
+            .unwrap()
+            .pop_filtered(&[gst::MessageType::Error])
+            .is_none());
+    }
+
+    #[test]
     fn audio_payload_is_forced_to_the_advertised_stereo_format() {
-        let chain = build_audio_chain(42, None);
+        let chain = build_audio_chain(AudioScope::Only(42));
 
         assert!(chain.contains("audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved"));
         assert!(!chain.contains("inband-fec=true"));
@@ -1111,32 +1413,30 @@ mod tests {
     #[test]
     fn sharing_one_window_captures_only_that_window() {
         // Scoping to the shared app is what keeps voice chat and music out of
-        // the stream, and it has to win even when a client pid is offered: there
-        // is nothing to exclude from a capture that is already this narrow.
-        let chain = build_audio_chain(42, Some(7));
+        // the stream.
+        let chain = build_audio_chain(AudioScope::Only(42));
         assert!(chain.contains("loopback-mode=include-process-tree loopback-target-pid=42"));
         assert!(!chain.contains("exclude"));
     }
 
     #[test]
-    fn sharing_the_whole_screen_captures_everything_except_our_own_cues() {
+    fn sharing_the_whole_screen_captures_everything_except_one_process_tree() {
         // Whole-screen sharing is meant to pick up everything the machine
-        // plays. The client's cues are the exception: a chime that says "someone
-        // joined" is for the person hosting, and broadcasting it to everyone
-        // already watching is the opposite of feedback.
-        let chain = build_audio_chain(0, Some(7));
+        // plays, minus the one tree `audio_scope` leaves out: Discord, or the
+        // client's own cues.
+        let chain = build_audio_chain(AudioScope::Excluding(7));
         assert!(chain.contains("loopback-mode=exclude-process-tree loopback-target-pid=7"));
 
-        // Run without a client - `orange host` from a shell - and there is no
-        // process making cues, so nothing is excluded.
-        let unattended = build_audio_chain(0, None);
+        // Run without a client - `orange host` from a shell - and with no
+        // Discord, nothing is excluded.
+        let unattended = build_audio_chain(AudioScope::Everything);
         assert!(!unattended.contains("loopback-mode"));
-        assert!(unattended.contains("wasapi2src loopback=true"));
+        assert!(unattended.contains("wasapi2src name=stream-audio loopback=true"));
     }
 
     #[test]
     fn audio_preflight_covers_every_chain_element() {
-        let chain = build_audio_chain(42, None);
+        let chain = build_audio_chain(AudioScope::Only(42));
         for element in [
             "wasapi2src",
             "audioconvert",

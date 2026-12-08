@@ -17,8 +17,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetClientRect, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    GA_ROOTOWNER, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
 };
 
 /// Window classes that are part of the shell or overlays rather than
@@ -35,7 +35,7 @@ const EXCLUDED_CLASSES: &[&str] = &[
     "XamlExplorerHostIslandWindow",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureTarget {
     pub hwnd: isize,
     pub pid: u32,
@@ -88,6 +88,18 @@ unsafe fn pid_of(hwnd: HWND) -> u32 {
 pub fn pid_for_hwnd(hwnd: isize) -> Option<u32> {
     let pid = unsafe { pid_of(HWND(hwnd as *mut _)) };
     (pid != 0).then_some(pid)
+}
+
+/// The executable name behind a window, such as `LeagueClientUx.exe`, or empty
+/// when the process cannot be opened.
+pub fn process_for_hwnd(hwnd: isize) -> String {
+    unsafe { process_name(HWND(hwnd as *mut _)) }
+}
+
+/// Whether a window handle still names a window. A closed window's capture
+/// fails, and this tells that apart from a capture that failed on its own.
+pub fn window_exists(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() }
 }
 
 unsafe fn process_name(hwnd: HWND) -> String {

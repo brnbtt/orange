@@ -7,12 +7,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+use crate::audio_scope::AudioScope;
+use crate::follow::{Follow, WindowFollower, FOLLOW_INTERVAL};
 use crate::media_diagnostics::emit_diagnostic;
 use crate::network_diagnostics::IceEventTracker;
 use crate::pipeline::{
-    build_audio_chain, build_capture_bin, check_audio_elements, check_elements, set_encoder_gop,
+    build_audio_chain, build_capture_bin, check_audio_elements, check_elements,
+    hold_capture_through_window_loss, rescope_audio, retarget_capture, set_encoder_gop,
     CaptureSettings,
 };
+use crate::targets::{self, CaptureTarget};
 use crate::webrtc::audio_rtp_caps;
 use orange_signal::{connect, Signal};
 
@@ -26,6 +30,9 @@ use super::{
 const IDLE_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
 const IDLE_REDRAW_AFTER: Duration = Duration::from_millis(100);
 const RECOVERY_KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
+/// A capture error this soon after moving to another window came from the
+/// source that was just replaced, not from the new one.
+const RETARGET_SETTLE: Duration = Duration::from_secs(2);
 
 fn should_request_idle_redraw(viewer_count: usize, frame_silence: Duration) -> bool {
     viewer_count > 0 && frame_silence >= IDLE_REDRAW_AFTER
@@ -100,6 +107,10 @@ pub(crate) async fn run_host(
 
     // --- pipeline ---------------------------------------------------------
     let pipeline = gst::Pipeline::new();
+    // The audio source restarts mid-stream when its scope changes. As the
+    // pipeline clock, which an audio source otherwise becomes, it would take
+    // the clock every other element times against with it.
+    pipeline.use_clock(Some(&gst::SystemClock::obtain()));
     let (capture, encoder) = build_capture_bin(settings)?;
     let initial_gop_size = initial_host_gop_size(settings.fps);
     set_encoder_gop(&encoder, initial_gop_size);
@@ -130,19 +141,37 @@ pub(crate) async fn run_host(
 
     // Audio is optional: if the process makes no sound, or capture fails, the
     // stream should still work rather than refusing to start.
-    let audio_tee = match settings.audio_pid {
-        Some(pid) => match build_audio_tee(&pipeline, pid) {
+    let mut audio_scope = settings.audio_pid.map(|pid| match pid {
+        0 => AudioScope::desktop(ui_process_id()),
+        pid => AudioScope::Only(pid),
+    });
+    let audio_tee = match audio_scope {
+        Some(scope) => match build_audio_tee(&pipeline, scope) {
             Ok(tee) => {
-                println!("[host] capturing audio from pid {pid}");
+                println!("[host] capturing audio: {scope:?}");
                 Some(tee)
             }
             Err(err) => {
                 eprintln!("[host] audio disabled: {err}");
+                audio_scope = None;
                 None
             }
         },
         None => None,
     };
+    let desktop_audio = settings.hwnd == 0 && audio_scope.is_some();
+
+    let mut follower = (settings.hwnd != 0)
+        .then(|| {
+            WindowFollower::for_window(settings.hwnd, &targets::process_for_hwnd(settings.hwnd))
+        })
+        .flatten();
+    if follower.is_some() {
+        hold_capture_through_window_loss(pipeline.upcast_ref())?;
+        println!("[host] following this game between its client and its matches");
+    }
+    let mut shared_hwnd = settings.hwnd;
+    let mut retargeted_at: Option<Instant> = None;
 
     let (_session_errors, mut bus_errors) = watch_bus(&pipeline, "host", None)?;
     let (viewer_failures, mut failed_viewers) = mpsc::unbounded_channel();
@@ -162,6 +191,8 @@ pub(crate) async fn run_host(
     idle_redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovery_keyframe = tokio::time::interval(RECOVERY_KEYFRAME_INTERVAL);
     recovery_keyframe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut follow_tick = tokio::time::interval(FOLLOW_INTERVAL);
+    follow_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut gop_sampled_at = Instant::now();
 
     // --- signalling loop --------------------------------------------------
@@ -178,8 +209,53 @@ pub(crate) async fn run_host(
                             let _ = viewer_failures.send((peer, error.message));
                             continue;
                         }
+                        if error.source.contains("stream-capture") {
+                            if let Some(follower) = &follower {
+                                // The follower moves the stream on, or ends it
+                                // once nothing in the family comes back.
+                                if !targets::window_exists(follower.current()) {
+                                    println!("[host] the shared window closed; waiting for the game or its client");
+                                    continue;
+                                }
+                                if retargeted_at.is_some_and(|at| at.elapsed() < RETARGET_SETTLE) {
+                                    continue;
+                                }
+                            }
+                        }
                         anyhow::bail!(error.message)
                     },
+                    _ = follow_tick.tick(), if follower.is_some() || desktop_audio => {
+                        if let Some(follower) = follower.as_mut() {
+                            let windows = targets::list_windows().unwrap_or_default();
+                            let alive = targets::window_exists(follower.current());
+                            match follower.poll(&windows, alive, Instant::now()) {
+                                Follow::Stay => {}
+                                Follow::Switch(window) => {
+                                    follow_window(&pipeline, &window, &mut audio_scope)?;
+                                    shared_hwnd = window.hwnd;
+                                    retargeted_at = Some(Instant::now());
+                                    if !viewers.is_empty() {
+                                        targets::request_redraw(shared_hwnd);
+                                    }
+                                }
+                                Follow::GiveUp => anyhow::bail!("the shared window was closed"),
+                            }
+                        }
+                        if desktop_audio {
+                            let wanted = AudioScope::desktop(ui_process_id());
+                            if audio_scope != Some(wanted) {
+                                rescope_audio(pipeline.upcast_ref(), wanted)?;
+                                println!("[host] capturing audio: {wanted:?}");
+                                emit_diagnostic(
+                                    "audio-scope",
+                                    "host",
+                                    serde_json::json!({ "scope": format!("{wanted:?}") }),
+                                );
+                                audio_scope = Some(wanted);
+                            }
+                        }
+                        continue;
+                    }
                     _ = idle_redraw.tick(), if !viewers.is_empty() => {
                         let now = capture_clock
                             .elapsed()
@@ -190,7 +266,7 @@ pub(crate) async fn run_host(
                             viewers.len(),
                             Duration::from_millis(now.saturating_sub(last)),
                         ) {
-                            crate::targets::request_redraw(settings.hwnd);
+                            targets::request_redraw(shared_hwnd);
                         }
                         continue;
                     }
@@ -280,7 +356,7 @@ pub(crate) async fn run_host(
                                     pipeline.set_state(gst::State::Playing)?;
                                     pipeline_started = true;
                                 }
-                                crate::targets::request_redraw(settings.hwnd);
+                                targets::request_redraw(shared_hwnd);
                                 println!("[host] {label} joined ({} watching)", viewers.len());
                                 print_viewer_status("joined", &peer, &label, id, avatar_url);
                             }
@@ -308,12 +384,12 @@ pub(crate) async fn run_host(
                                 }
                             };
                             let viewer_failures = viewer_failures.clone();
-                            let hwnd = settings.hwnd;
+                            let hwnd = shared_hwnd;
                             let peer = peer.clone();
                             let installed = gst::Promise::with_change_func(move |reply| {
                                 match check_promise_reply(reply, "installing remote answer") {
                                     Ok(_) => {
-                                        crate::targets::request_redraw(hwnd);
+                                        targets::request_redraw(hwnd);
                                         println!("[host] streaming to {peer}");
                                     }
                                     Err(error) => {
@@ -374,19 +450,48 @@ pub(crate) async fn run_host(
 /// The client's process id, when the client started us.
 ///
 /// Set by `orange-client` so whole-screen capture can leave the client's own cues
-/// out of the stream. Absent when `orange host` is run straight from a shell,
-/// where there is no client making noise to exclude.
+/// out of the stream when Discord does not need the exclusion more. Absent when
+/// `orange host` is run straight from a shell, where there is no client making
+/// noise to exclude.
 fn ui_process_id() -> Option<u32> {
     std::env::var("ORANGE_UI_PID").ok()?.parse().ok()
+}
+
+/// Move the stream to another window of the shared game, and its audio with it.
+fn follow_window(
+    pipeline: &gst::Pipeline,
+    window: &CaptureTarget,
+    audio_scope: &mut Option<AudioScope>,
+) -> Result<()> {
+    retarget_capture(pipeline.upcast_ref(), window.hwnd)?;
+    println!(
+        "[host] now sharing {} ({}x{})",
+        window.process, window.width, window.height
+    );
+    emit_diagnostic(
+        "capture-follow",
+        "host",
+        serde_json::json!({
+            "process": window.process,
+            "width": window.width,
+            "height": window.height,
+        }),
+    );
+    if matches!(audio_scope, Some(AudioScope::Only(_))) && window.pid != 0 {
+        let scope = AudioScope::Only(window.pid);
+        rescope_audio(pipeline.upcast_ref(), scope)?;
+        *audio_scope = Some(scope);
+    }
+    Ok(())
 }
 
 /// Attach a new viewer branch to the running pipeline and start negotiating.
 /// Build the audio capture chain and return its tee, so each viewer can take
 /// a branch from it.
-fn build_audio_tee(pipeline: &gst::Pipeline, pid: u32) -> Result<gst::Element> {
+fn build_audio_tee(pipeline: &gst::Pipeline, scope: AudioScope) -> Result<gst::Element> {
     check_audio_elements()?;
 
-    let chain = gst::parse::bin_from_description(&build_audio_chain(pid, ui_process_id()), true)
+    let chain = gst::parse::bin_from_description(&build_audio_chain(scope), true)
         .context("failed to build audio chain")?;
     let caps_filter = gst::ElementFactory::make("capsfilter")
         .property("caps", audio_rtp_caps())
