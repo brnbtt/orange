@@ -1,0 +1,101 @@
+# The Windows half of the gate: `orange`, `orange-client` and `orange-updater`
+# need GStreamer, D3D11 and Win32, so ci.yml cannot build them. Without this,
+# the only place they were tested was a developer machine.
+#
+# A manual run with release notes also ships: ship.ps1 bumps, commits, pushes
+# main, packages and publishes, exactly as it does locally. It needs the
+# AZURE_STORAGE_KEY secret for the release storage account. Run it from main.
+
+name: windows
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "Release notes (user-facing, max 500 bytes). Empty runs the tests only."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-${{ github.ref }}-${{ inputs.notes != '' }}
+  cancel-in-progress: ${{ inputs.notes == '' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  GSTREAMER_VERSION: "1.26.7"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install GStreamer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $version = $env:GSTREAMER_VERSION
+          $base = "https://gstreamer.freedesktop.org/data/pkg/windows/$version/msvc"
+          foreach ($name in @(
+              "gstreamer-1.0-msvc-x86_64-$version.msi",
+              "gstreamer-1.0-devel-msvc-x86_64-$version.msi")) {
+            $file = Join-Path $env:RUNNER_TEMP $name
+            Invoke-WebRequest -UseBasicParsing "$base/$name" -OutFile $file
+            $expected = ((Invoke-WebRequest -UseBasicParsing "$base/$name.sha256sum").Content -split '\s+')[0]
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ($actual -ne $expected) { throw "$name checksum mismatch: $actual, expected $expected" }
+            $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+              "/i", "`"$file`"", "/qn", "/norestart", "ADDLOCAL=ALL")
+            if ($process.ExitCode -ne 0) { throw "$name install failed: $($process.ExitCode)" }
+          }
+          $root = "C:\Program Files\gstreamer\1.0\msvc_x86_64"
+          if (-not (Test-Path "$root\bin\gstreamer-1.0-0.dll")) { throw "GStreamer is not at $root" }
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root\" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/worktree-shared"
+
+      - name: Test
+        shell: powershell
+        # Serial: peer::host_branch tests kill child processes on a deadline
+        # and miss it on a loaded machine; a shared runner is always loaded.
+        env:
+          RUST_TEST_THREADS: "1"
+        run: |
+          . .\dev.ps1
+          cargo test --locked --workspace
+          if ($LASTEXITCODE -ne 0) { throw "Workspace tests failed" }
+
+      - name: Install Inno Setup
+        if: github.event_name == 'workflow_dispatch' && inputs.notes != ''
+        shell: powershell
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
+
+      - name: Ship
+        if: github.event_name == 'workflow_dispatch' && inputs.notes != ''
+        shell: powershell
+        env:
+          AZURE_STORAGE_KEY: ${{ secrets.AZURE_STORAGE_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+          RUST_TEST_THREADS: "1"
+        run: |
+          if ($env:GITHUB_REF -ne "refs/heads/main") { throw "Ship from main, not $env:GITHUB_REF" }
+          if (-not $env:AZURE_STORAGE_KEY) { throw "The AZURE_STORAGE_KEY secret is not set" }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          # Not piped: ship.ps1 stops on any stderr record, and cargo writes
+          # its progress there.
+          .\ship.ps1 -Notes $env:NOTES -SkipTests -Confirm:$false
+          if (-not $?) { throw "ship.ps1 failed" }
