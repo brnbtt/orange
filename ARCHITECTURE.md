@@ -124,7 +124,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/update.rs` | Beta checks, fixed-host/manifest validation, SHA-256 download verification, jobs, updater handoff |
 | `crates/orange-client/src/update_tests.rs` | The `update.rs` test module, in a sibling file because it outgrew the module |
 
-The client requests automatic zero-copy encoder selection and leaves bitrate selection to the media child after output resolution and frame rate are known. The measured automatic policy anchors at 18 Mbps for 1080p60, scales sublinearly with pixels and linearly with frame rate, and caps at 80 Mbps with a client-visible quality warning. Selection prefers H.265 (Media Foundation, then NVIDIA) and falls back to H.264 (Media Foundation, then NVIDIA). The CLI defaults to explicit Media Foundation H.265; `--bitrate` remains an advanced override.
+The client requests automatic zero-copy encoder selection and leaves bitrate selection to the media child after output resolution and frame rate are known. The measured automatic policy anchors at 18 Mbps for 1080p60, scales sublinearly with pixels and linearly with frame rate, and caps at 80 Mbps with a client-visible quality warning. A default `--max-bitrate` of 20 Mbps then lowers it silently, because the stream has no congestion control and one encoder feeds every viewer: 1440p, 4K and 120 fps rates exceeded slower viewers' links and arrived as low FPS. 1080p60 is unaffected. Selection prefers H.265 (Media Foundation, then NVIDIA) and falls back to H.264 (Media Foundation, then NVIDIA). The CLI defaults to explicit Media Foundation H.265; `--bitrate` remains an advanced override.
 
 Picker enumeration and capture run off the UI thread. Navigation requests
 cancellation without waiting for an in-flight native capture or avatar request;
@@ -354,7 +354,8 @@ d3d11screencapturesrc
   A one-off change (maximize, a game switching resolution) applies at once;
   sizes arriving mid-drag wait until one holds for 250 ms, letterboxed into the
   current size meanwhile, so the encoder is not reinitialized per frame. The
-  automatic bitrate is re-derived for each new size; an explicit `--bitrate`
+  automatic bitrate is re-derived for each new size, under the same
+  `--max-bitrate` limit; an explicit `--bitrate`
   stays fixed. A fixed size used to carry a resized window as anamorphic
   pixels, which did not survive the encoder intact.
 - With no viewers, capture and encoding keep running. The tee allows unlinked

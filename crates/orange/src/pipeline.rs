@@ -43,6 +43,33 @@ pub(crate) fn recommended_video_bitrate(width: u32, height: u32, fps: u32) -> (u
     )
 }
 
+/// Default upper bound for the automatic bitrate, in kilobits per second.
+///
+/// The stream has no congestion control and one encoder feeds every viewer, so
+/// it sends this rate whatever the slowest viewer's link can carry. A viewer
+/// below it loses frames rather than detail, and reports of low stream FPS
+/// came from exactly that: 1440p60 asked for ~28 Mbps, 4K60 for ~55 and 120
+/// fps doubled either. 20 Mbps leaves 1080p60 (18 Mbps) untouched. This is
+/// static; it does not adapt to a viewer's actual link.
+pub const DEFAULT_MAX_VIDEO_KBPS: u32 = 20_000;
+
+/// The recommended bitrate, lowered to the host's limit.
+///
+/// The returned flag reports only the built-in quality ceiling. Trading detail
+/// for delivery is the limit's purpose, not something to warn about.
+pub(crate) fn automatic_video_bitrate(
+    width: u32,
+    height: u32,
+    fps: u32,
+    max_kbps: Option<u32>,
+) -> (u32, bool) {
+    let (recommended, constrained) = recommended_video_bitrate(width, height, fps);
+    match max_kbps {
+        Some(max) if max < recommended => (max, false),
+        _ => (recommended, constrained),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Av1,
@@ -179,6 +206,8 @@ pub struct CaptureSettings {
     /// Re-derive `bitrate` from the encoded size whenever the source changes
     /// shape. False keeps an explicit `--bitrate` fixed.
     pub automatic_bitrate: bool,
+    /// Upper bound for the automatic bitrate, in kilobits per second.
+    pub max_bitrate: Option<u32>,
     pub fps: u32,
     /// The largest encoded size. The source keeps its own shape inside it and
     /// is never upscaled; `None` keeps the window's native size.
@@ -197,6 +226,7 @@ impl Default for CaptureSettings {
             encoder: "mfh265enc",
             bitrate: 30_000,
             automatic_bitrate: false,
+            max_bitrate: None,
             fps: 60,
             scale: None,
             show_cursor: None,
@@ -538,7 +568,9 @@ fn follow_source_shape(
         .and_then(|convert| convert.static_pad("sink"))
         .context("capture chain has no converter input")?;
     let encoder = encoder.clone();
-    let automatic_bitrate = settings.automatic_bitrate.then_some(settings.fps);
+    let automatic_bitrate = settings
+        .automatic_bitrate
+        .then_some((settings.fps, settings.max_bitrate));
     let follower = Mutex::new(ShapeFollower::new(settings.scale));
     input.add_probe(
         gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
@@ -565,9 +597,11 @@ fn follow_source_shape(
                 drop(follower);
                 // Set before the caps, so an encoder that reinitializes for the
                 // new size starts at the bitrate meant for it.
-                if let Some(fps) = automatic_bitrate {
-                    encoder
-                        .set_property("bitrate", recommended_video_bitrate(width, height, fps).0);
+                if let Some((fps, max)) = automatic_bitrate {
+                    encoder.set_property(
+                        "bitrate",
+                        automatic_video_bitrate(width, height, fps, max).0,
+                    );
                 }
                 shape.set_property("caps", shape_caps((width, height)));
                 crate::media_diagnostics::emit_diagnostic(
@@ -776,6 +810,41 @@ mod tests {
         assert_eq!(recommended_video_bitrate(3840, 2160, 120), (80_000, true));
         assert_eq!(recommended_video_bitrate(3840, 2160, 88), (80_000, false));
         assert_eq!(recommended_video_bitrate(3840, 2160, 89), (80_000, true));
+    }
+
+    #[test]
+    fn the_default_limit_keeps_1080p60_and_caps_heavier_streams_without_a_warning() {
+        // There is no congestion control, so 1440p60 at ~28 Mbps or 4K60 at
+        // ~55 was sent whole to viewers whose links could not carry it, and
+        // they saw low FPS with nothing in the error counters. The same helper
+        // runs on every mid-stream resize, so a resize cannot escape the limit.
+        let max = Some(DEFAULT_MAX_VIDEO_KBPS);
+        assert_eq!(
+            automatic_video_bitrate(1920, 1080, 60, max),
+            (18_000, false)
+        );
+        assert_eq!(
+            automatic_video_bitrate(2560, 1440, 60, max),
+            (20_000, false)
+        );
+        assert_eq!(
+            automatic_video_bitrate(1920, 1080, 120, max),
+            (20_000, false)
+        );
+        // The built-in quality warning is for a ceiling the host did not pick;
+        // a limit below it already decided the trade.
+        assert_eq!(
+            automatic_video_bitrate(3840, 2160, 120, max),
+            (20_000, false)
+        );
+        assert_eq!(
+            automatic_video_bitrate(3840, 2160, 120, Some(80_000)),
+            (80_000, true)
+        );
+        assert_eq!(
+            automatic_video_bitrate(3840, 2160, 120, None),
+            (80_000, true)
+        );
     }
 
     #[test]
