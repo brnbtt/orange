@@ -361,8 +361,9 @@ transport without the network relay.
 The CLI defaults to H.265 and derives a measured video bitrate ceiling from the
 encoded resolution and frame rate. The anchor is 18 Mbps at 1080p60; pixel
 growth is sublinear, frame-rate growth is linear, values are rounded to 500
-kbps, and the automatic ceiling is capped at 80 Mbps. `--bitrate` remains
-available as an advanced override.
+kbps, and the automatic ceiling is capped at 80 Mbps. `--max-bitrate`
+(default 20000 kbps) then limits it, since the stream does not adapt to a
+viewer's connection. `--bitrate` remains available as an advanced override.
 
 ## Relay Limits And Deployment
 

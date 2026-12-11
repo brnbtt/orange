@@ -252,6 +252,14 @@ struct QualityArgs {
     /// Override the resolution/FPS-derived video bitrate, in kilobits per second.
     #[arg(long)]
     bitrate: Option<u32>,
+    /// Upper bound for the automatic video bitrate, in kilobits per second.
+    /// Ignored with `--bitrate`.
+    #[arg(
+        long,
+        default_value_t = pipeline::DEFAULT_MAX_VIDEO_KBPS,
+        value_parser = clap::value_parser!(u32).range(500..)
+    )]
+    max_bitrate: u32,
     /// Frames per second, capped at 120. Defaults to the captured window's
     /// display refresh, capped the same way.
     #[arg(long)]
@@ -285,7 +293,7 @@ impl QualityArgs {
             .or(scale)
             .unwrap_or((1920, 1080));
         let (recommended_bitrate, constrained) =
-            pipeline::recommended_video_bitrate(width, height, fps);
+            pipeline::automatic_video_bitrate(width, height, fps, Some(self.max_bitrate));
         let bitrate = self.bitrate.unwrap_or(recommended_bitrate);
         if self.bitrate.is_none() {
             println!(
@@ -314,6 +322,7 @@ impl QualityArgs {
             encoder,
             bitrate,
             automatic_bitrate: self.bitrate.is_none(),
+            max_bitrate: Some(self.max_bitrate),
             fps,
             scale,
             show_cursor: self.show_cursor,
