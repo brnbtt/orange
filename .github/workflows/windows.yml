@@ -49,7 +49,10 @@ jobs:
               "gstreamer-1.0-devel-msvc-x86_64-$version.msi")) {
             $file = Join-Path $env:RUNNER_TEMP $name
             Invoke-WebRequest -UseBasicParsing "$base/$name" -OutFile $file
-            $expected = ((Invoke-WebRequest -UseBasicParsing "$base/$name.sha256sum").Content -split '\s+')[0]
+            # Saved and read as text: PowerShell 5.1 hands back .Content as
+            # bytes for this file type, which compared against "49".
+            Invoke-WebRequest -UseBasicParsing "$base/$name.sha256sum" -OutFile "$file.sha256sum"
+            $expected = ((Get-Content -Raw "$file.sha256sum").Trim() -split '\s+')[0]
             $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
             if ($actual -ne $expected) { throw "$name checksum mismatch: $actual, expected $expected" }
             $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
