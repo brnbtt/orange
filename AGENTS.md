@@ -52,11 +52,6 @@ the recording into the process working directory under a mangled name, without
 an error. For disposable capture files, set the child's working directory to a
 temporary directory and pass a relative `location=output.raw` instead.
 
-Do not run `git add -A` in the root checkout. `.agents/` and `skills-lock.json`
-are untracked and **not** ignored, so a blanket add sweeps the whole local skill
-library into a commit. Stage paths explicitly there, or work in a worktree,
-where those files do not exist.
-
 ## Worktrees
 
 Worktrees live in `%LOCALAPPDATA%\Temp\opencode\<name>`, not in `.worktrees/`.
