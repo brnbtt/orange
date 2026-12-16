@@ -9,7 +9,7 @@ read a diagnostic log.
 
 ## Orient Before You Touch Anything
 
-`C:\Users\brnbt\DEV\orange` is the main checkout, and **it is regularly stale**.
+The main checkout is **regularly stale**.
 Several agents work in parallel worktrees and land on `main` independently, so
 the tree you open may be several releases behind by the time you read it. One
 session wrote a complete fix against a checkout three releases old, and the
@@ -22,8 +22,8 @@ Start every session with:
 $git = Get-ChildItem "$env:LOCALAPPDATA\Temp\opencode" -Filter git.exe -Recurse -Depth 4 |
        Select-Object -First 1 -ExpandProperty FullName
 if (-not $git) { $git = "$env:ProgramFiles\Git\cmd\git.exe" }
-& $git -C C:\Users\brnbt\DEV\orange fetch origin main
-& $git -C C:\Users\brnbt\DEV\orange rev-list --count HEAD..origin/main   # 0, or you are behind
+& $git fetch origin main
+& $git rev-list --count HEAD..origin/main   # 0, or you are behind
 ```
 
 ## This Machine
@@ -77,7 +77,7 @@ during active builds. Leave the current checkout's build directory alone.
 current checkout happens to be at:
 
 ```powershell
-& $git -C C:\Users\brnbt\DEV\orange worktree add `
+& $git worktree add `
     "$env:LOCALAPPDATA\Temp\opencode\orange-<topic>" -b <type>/<topic> origin/main
 ```
 
@@ -170,7 +170,7 @@ file, or wait for the process to exit, before concluding anything is missing.
 that revision's source, not your working tree:
 
 ```powershell
-& $git -C C:\Users\brnbt\DEV\orange show <build>:crates/orange/src/webrtc/receive.rs
+& $git show <build>:crates/orange/src/webrtc/receive.rs
 ```
 
 Skipping this produced a confident, wrong diagnosis of an audio fault: the
