@@ -770,9 +770,9 @@ impl Orange {
                         problems::note("friend change", error);
                         let copy = &self.copy().notice;
                         self.show_error(match error {
-                            presence::PresenceError::Refused(404, _) => copy.friend_not_found,
-                            presence::PresenceError::Refused(409, _) => copy.friend_changed,
-                            presence::PresenceError::Refused(429, _) => copy.friend_limit,
+                            presence::PresenceError::Refused(status, detail) => {
+                                self.copy().friend_change_refused(*status, detail)
+                            }
                             _ => copy.friend_change_failed,
                         });
                     }

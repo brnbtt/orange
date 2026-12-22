@@ -704,9 +704,8 @@ impl Drop for Supervisor {
     }
 }
 
-/// The line a failing child exits with. What follows it is anyhow's list of
-/// causes, ending in something like "4: ... (os error 10061)", and taking the
-/// last line meant showing that instead of what went wrong.
+/// The line a failing child exits with, causes included. Other lines that
+/// mention an error, before or after it, must not replace it.
 fn is_final_error(line: &str) -> bool {
     line.starts_with("Error: ")
 }

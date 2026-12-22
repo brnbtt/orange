@@ -379,6 +379,7 @@ pub struct Notice {
     pub friend_not_found: &'static str,
     pub friend_changed: &'static str,
     pub friend_limit: &'static str,
+    pub friend_throttled: &'static str,
     pub relay_unreachable: &'static str,
     pub load_session: &'static str,
     pub load_preferences: &'static str,
@@ -412,6 +413,8 @@ pub struct Notice {
     pub stream_not_found: &'static str,
     pub stream_full: &'static str,
     pub source_closed: &'static str,
+    pub relay_lost: &'static str,
+    pub host_not_answering: &'static str,
     pub stopped_unexpectedly: &'static str,
     pub quality_limited: &'static str,
     pub update_not_applied: &'static str,
@@ -507,25 +510,55 @@ impl Catalog {
 
     /// Say what a host, watch or login child reported, in the UI's language.
     ///
-    /// The child prints anyhow's `Error: ...` in English, and that line used to
+    /// The child prints one `Error: ...` line in English, and that line used to
     /// be the toast. The outcomes an ordinary session can reach have their own
     /// words; anything else gets `otherwise`, and its text goes to the log.
+    ///
+    /// Matched by how it starts: the causes follow on the same line, as in
+    /// `Error: could not reach the relay: error sending request: ...`.
     pub fn child_error(&self, message: &str, otherwise: &'static str) -> &'static str {
         let message = message.trim();
         let message = message.strip_prefix("Error: ").unwrap_or(message);
-        if message.starts_with("no stream with code") {
-            self.notice.stream_not_found
-        } else if message == "could not reach the relay" || message.starts_with("IO error") {
-            // The second is how the signalling socket words the same thing.
-            self.notice.relay_unreachable
-        } else if message == "stream is full" {
-            self.notice.stream_full
-        } else if message == "the shared window was closed" {
-            self.notice.source_closed
-        } else if message == "login timed out" || message == "login attempt expired" {
-            self.notice.login_timed_out
-        } else {
-            otherwise
+        let notice = &self.notice;
+        [
+            ("no stream with code", notice.stream_not_found),
+            ("stream is full", notice.stream_full),
+            ("the shared window was closed", notice.source_closed),
+            ("could not reach the relay", notice.relay_unreachable),
+            (
+                "could not reach signalling server",
+                notice.relay_unreachable,
+            ),
+            (
+                "the Orange service did not answer in time",
+                notice.relay_unreachable,
+            ),
+            (
+                "lost the connection to the Orange service",
+                notice.relay_lost,
+            ),
+            (
+                "the host did not send the stream details in time",
+                notice.host_not_answering,
+            ),
+            ("login timed out", notice.login_timed_out),
+            ("login attempt expired", notice.login_timed_out),
+            ("Login was cancelled", notice.login_cancelled),
+        ]
+        .into_iter()
+        .find_map(|(start, text)| message.starts_with(start).then_some(text))
+        .unwrap_or(otherwise)
+    }
+
+    /// Why the relay refused a friend change. It answers 429 both for a full
+    /// list and for asking too fast, and only its text tells them apart.
+    pub fn friend_change_refused(&self, status: u16, detail: &str) -> &'static str {
+        match status {
+            404 => self.notice.friend_not_found,
+            409 => self.notice.friend_changed,
+            429 if detail.starts_with("too many requests") => self.notice.friend_throttled,
+            429 => self.notice.friend_limit,
+            _ => self.notice.friend_change_failed,
         }
     }
 
@@ -648,15 +681,79 @@ mod tests {
                 ),
                 ("Error: login timed out", copy.notice.login_timed_out),
                 (
-                    "Error: IO error: No such host is known. (os error 11001)",
+                    "Error: could not reach signalling server at wss://relay.test/ws: \
+                     IO error: No such host is known. (os error 11001)",
                     copy.notice.relay_unreachable,
                 ),
+                (
+                    "Error: could not reach the relay: error sending request: dns error",
+                    copy.notice.relay_unreachable,
+                ),
+                ("Error: Login was cancelled", copy.notice.login_cancelled),
                 // Never the text itself: it is English and may name a file.
                 ("Error: read session C:\\Users\\me", "fallback"),
             ] {
                 assert_eq!(copy.child_error(line, "fallback"), expected, "{locale:?}");
             }
         }
+    }
+
+    /// The crates share no constants, so nothing else notices when one of them
+    /// rewords a message. Offline users were told to open Troubleshooting
+    /// because this looked for a text the child never printed.
+    #[test]
+    fn every_known_child_error_is_still_what_the_child_prints() {
+        const PEER: &str = include_str!("../../orange/src/peer.rs");
+        const HOST: &str = include_str!("../../orange/src/peer/host.rs");
+        const WATCH: &str = include_str!("../../orange/src/peer/watch.rs");
+        const LOGIN: &str = include_str!("../../orange/src/auth.rs");
+        const MAIN: &str = include_str!("../../orange/src/main.rs");
+        const SOCKET: &str = include_str!("../../orange-signal/src/client.rs");
+        const RELAY: &str = include_str!("../../orange-signal/src/relay.rs");
+        const DISCORD: &str = include_str!("../../orange-signal/src/auth.rs");
+        for (source, printed) in [
+            (RELAY, "no stream with code "),
+            (RELAY, "stream is full"),
+            (HOST, "the shared window was closed"),
+            (LOGIN, "could not reach the relay"),
+            (SOCKET, "could not reach signalling server at "),
+            (PEER, "the Orange service did not answer in time; "),
+            (PEER, "lost the connection to the Orange service, "),
+            (WATCH, "the host did not send the stream details in time; "),
+            (LOGIN, "login timed out"),
+            (LOGIN, "login attempt expired"),
+            (DISCORD, "Login was cancelled"),
+        ] {
+            assert!(
+                source.contains(&format!("\"{printed}")),
+                "{printed:?} is no longer printed"
+            );
+            for locale in Locale::ALL {
+                let text = locale.catalog().child_error(printed, "fallback");
+                assert_ne!(text, "fallback", "{locale:?}: {printed:?}");
+            }
+        }
+        // Waiting fixes one kind of 429 and not the other.
+        const SERVER: &str = include_str!("../../orange-signal/src/server.rs");
+        for locale in Locale::ALL {
+            let copy = locale.catalog();
+            for (sent, expected) in [
+                (
+                    "too many requests right now; try again shortly",
+                    copy.notice.friend_throttled,
+                ),
+                ("friend or request limit reached", copy.notice.friend_limit),
+            ] {
+                assert!(SERVER.contains(sent), "{sent:?} is no longer sent");
+                assert_eq!(copy.friend_change_refused(429, sent), expected);
+            }
+        }
+        // Causes are printed on the same line, and the cap notice as a sentence
+        // whose four numbers `quality_limit` takes.
+        assert!(MAIN.contains(r#"format!("Error: {error:#}")"#));
+        assert!(MAIN.contains(
+            r#""Automatic quality is limited to {} Mbps at {width}x{height} and {fps} fps""#
+        ));
     }
 
     #[test]
@@ -678,6 +775,8 @@ mod tests {
                 notice.picker_failed,
                 notice.stream_start_failed,
                 notice.watch_start_failed,
+                notice.relay_lost,
+                notice.host_not_answering,
             ] {
                 assert!(!text.contains("{}"), "{locale:?}: {text}");
             }

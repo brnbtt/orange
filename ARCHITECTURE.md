@@ -117,7 +117,8 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/troubleshoot/history.rs` | Bounded recent JSONL tails, per-connection historical outcomes and sanitized build/timestamp evidence |
 | `crates/orange-client/src/troubleshoot/logs.rs` | Explicit-upload log attachments: bounded tails, preserved session correlation, allowlisted metadata and payloads |
 | `crates/orange-client/src/troubleshoot/upload.rs` | Authenticated support report POST, transport/body/receipt bounds and fixed error classification |
-| `crates/orange-client/src/i18n.rs` | UI language: `Locale`, a compile-checked catalog, English and Brazilian Portuguese copy. Views look up strings here rather than embedding them |
+| `crates/orange-client/src/i18n.rs` | UI language: `Locale`, a compile-checked catalog, English and Brazilian Portuguese copy. Views look up strings here rather than embedding them. Also turns a child's final error line into a translated notice |
+| `crates/orange-client/src/problems.rs` | Technical detail behind a plain-language failure notice, kept in `orange-client.log` beside the session diagnostics. Bounded, repeats dropped for five minutes, never uploaded |
 | `crates/orange-client/src/i18n/en.rs`, `i18n/pt_br.rs` | The two catalogs. Adding a field to `Catalog` is a compile error until both files fill it |
 | `crates/orange-client/src/session.rs` | Reads CLI session JSON including the relay token; atomically reads/writes client preferences and the friend roster |
 | `crates/orange-client/src/client.rs` | Native notification icon, message-only HWND/thread, events, bounded cleanup, fail-fast ownership policy |
@@ -145,7 +146,7 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/peer/host.rs` | Host session, shared capture/audio tees, viewer map, idle redraw, keyframe cadence, signal loop, final teardown |
 | `crates/orange/src/peer/host_branch.rs` | Per-viewer WebRTC branches, request-pad ownership, offer creation, startup keyframes, blocked branch removal worker |
 | `crates/orange/src/peer/host_branch_tests.rs` | The `host_branch.rs` test module, in a sibling file because it outgrew the module |
-| `crates/orange/src/peer/watch.rs` | Viewer join, offer/answer handling, dynamic receive pads, playback ownership, receive teardown |
+| `crates/orange/src/peer/watch.rs` | Viewer join, offer/answer handling, dynamic receive pads, playback ownership, receive teardown. Ends a join after 45 seconds without an answer from the relay, or 30 without an offer from the host |
 | `crates/orange/src/webrtc.rs` | WebRTC facade, loopback graph, payloaders, output ownership split, accepted-pad dispatch |
 | `crates/orange/src/webrtc/receive.rs` | Transactional dynamic video/audio receive branches, decoder/sink construction, rollback |
 | `crates/orange/src/webrtc/playout.rs` | Shared live playout correction, segment-to-running-time deadlines, audio resynchronization and expired-timeline fallback to unsynchronized output |
@@ -508,6 +509,7 @@ when it is set, never in the real profile.
 | `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; `wait`/`since` opt into bounded waiting and a response `revision`, `watching=true` opts into the `watching` state | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |
 | `User-Agent: orange/<version>` on signed-in `/friends` and `/presence` requests, and the `client` table rows made from it | producer: `crates/orange-client/src/presence.rs`; consumers: `crates/orange-signal/src/versions.rs`, `automation/daily-usage-report.mjs` |
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
+| Final stderr line `Error: <cause: cause: ...>` with exit code 1 from host, watch and login children. The client recognises known ones by how they start; a test in `i18n.rs` reads the producers' source so a reworded message is noticed | producer: `crates/orange/src/main.rs` (`format_error_chain`), `peer.rs`, `peer/`, `auth.rs`, and relay errors; consumer: `crates/orange-client/src/i18n.rs` (`child_error`) |
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Watch stdout markers `[watch-status] ended`, `[watch-host] <json>` and exact `[watch] ice: Failed/Connected/Completed` lines; normal exit 1 qualifies initial ICE failure for one client retry | producer: `crates/orange/src/peer.rs`, `peer/watch.rs`; consumer: `crates/orange-client/src/supervisor.rs` and `main.rs` |
 | `ORANGE_TABLE_ACCOUNT`, `ORANGE_TABLE_KEY`, `ORANGE_TABLE_NAME`, and the session row schema | producer: `deploy/azure.ps1`; consumer: `crates/orange-signal/src/store.rs` |
