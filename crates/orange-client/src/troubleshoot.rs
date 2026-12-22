@@ -224,15 +224,47 @@ enum JobOutcome {
     Repair(RepairOutcome),
 }
 
+/// What a repair attempt tells the user. Kept as a value and worded when
+/// drawn: these were English sentences, shown as such in Portuguese.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairNotice {
+    Updated,
+    NoChange,
+    NotLocal,
+    Failed,
+    NotRun,
+    Declined,
+    Cancelled,
+    Unverified,
+}
+
+impl RepairNotice {
+    fn is_success(self) -> bool {
+        matches!(self, Self::Updated | Self::NoChange)
+    }
+
+    fn text(self, copy: &Catalog) -> &'static str {
+        let copy = &copy.troubleshoot;
+        match self {
+            Self::Updated => copy.repair_updated,
+            Self::NoChange => copy.repair_no_change,
+            Self::NotLocal => copy.repair_not_local,
+            Self::Failed => copy.repair_failed,
+            Self::NotRun => copy.repair_not_run,
+            Self::Declined => copy.repair_declined,
+            Self::Cancelled => copy.repair_cancelled,
+            Self::Unverified => copy.repair_unverified,
+        }
+    }
+}
+
 enum RepairOutcome {
     Completed {
         run: CompletedRun,
-        ui: &'static str,
-        success: bool,
+        ui: RepairNotice,
     },
     Message {
-        ui: &'static str,
-        success: bool,
+        ui: RepairNotice,
         note: &'static str,
     },
 }
@@ -361,7 +393,7 @@ pub(super) struct TroubleshootState {
     completed: Option<CompletedRun>,
     upload_state: UploadUiState,
     receipt_id: Option<String>,
-    repair_message: Option<(&'static str, bool)>,
+    repair_message: Option<RepairNotice>,
     repair_note: Option<String>,
     report_revision: u64,
     generation: u64,
@@ -406,8 +438,7 @@ impl TroubleshootState {
         let mut repair_command = match supervisor::orange_command() {
             Ok(command) => command,
             Err(_) => {
-                self.repair_message =
-                    Some(("Could not start the repair. Please try again.", false));
+                self.repair_message = Some(RepairNotice::NotRun);
                 self.generation = self.generation.wrapping_add(1);
                 return false;
             }
@@ -416,10 +447,7 @@ impl TroubleshootState {
         let mut check_command = match supervisor::orange_command() {
             Ok(command) => command,
             Err(_) => {
-                self.repair_message = Some((
-                    "Could not run verification checks. Please try again.",
-                    false,
-                ));
+                self.repair_message = Some(RepairNotice::Unverified);
                 self.generation = self.generation.wrapping_add(1);
                 return false;
             }
@@ -525,31 +553,26 @@ impl TroubleshootState {
                 if worker_cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let (note, ui, success) = match outcome {
+                let (note, ui) = match outcome {
                         RepairCommandOutcome::Updated => (
                             "Repair action: orange repair-network reported Windows settings changed and verified.",
-                            "Windows settings updated. Try your stream again.",
-                            true,
+                            RepairNotice::Updated,
                         ),
                         RepairCommandOutcome::NoChange => (
                             "Repair action: orange repair-network reported no local setting changes were needed.",
-                            "No Windows changes were needed. Try your stream again.",
-                            true,
+                            RepairNotice::NoChange,
                         ),
                         RepairCommandOutcome::NotLocallyRepairable => (
                             "Repair action: orange repair-network reported this device is not locally repairable or is managed by policy; verification checks were rerun.",
-                            "This PC could not apply that Windows setting. You can still try Troubleshoot again.",
-                            false,
+                            RepairNotice::NotLocal,
                         ),
                         RepairCommandOutcome::Failed => (
                             "Repair action: orange repair-network reported an incomplete repair attempt; verification checks were rerun.",
-                            "The repair did not complete. Please try Fix connection again.",
-                            false,
+                            RepairNotice::Failed,
                         ),
                         RepairCommandOutcome::CommandError => (
                             "Repair action: orange repair-network did not complete cleanly; verification checks were rerun.",
-                            "Could not run the repair. Please try again.",
-                            false,
+                            RepairNotice::NotRun,
                         ),
                         RepairCommandOutcome::PermissionDeclined
                         | RepairCommandOutcome::Cancelled => unreachable!(),
@@ -565,20 +588,17 @@ impl TroubleshootState {
                             .unwrap_or_default(),
                     },
                     ui,
-                    success,
                 })
             } else {
                 match outcome {
                     RepairCommandOutcome::PermissionDeclined => {
                         JobOutcome::Repair(RepairOutcome::Message {
-                            ui: "Windows permission was declined. Please try Fix connection again.",
-                            success: false,
+                            ui: RepairNotice::Declined,
                             note: "Repair action: orange repair-network reported Windows permission was declined.",
                         })
                     }
                     RepairCommandOutcome::Cancelled => JobOutcome::Repair(RepairOutcome::Message {
-                        ui: "The repair was cancelled. Please try Fix connection again.",
-                        success: false,
+                        ui: RepairNotice::Cancelled,
                         note: "Repair action: orange repair-network was cancelled before completion; rerun Troubleshoot to verify current settings.",
                     }),
                     _ => unreachable!(),
@@ -624,16 +644,16 @@ impl TroubleshootState {
                     self.repair_message = None;
                     self.repair_note = None;
                 }
-                JobOutcome::Repair(RepairOutcome::Completed { run, ui, success }) => {
+                JobOutcome::Repair(RepairOutcome::Completed { run, ui }) => {
                     let repair_note = run.repair_note.clone();
                     self.completed = Some(run);
                     self.upload_state = UploadUiState::Idle;
                     self.receipt_id = None;
                     self.repair_note = repair_note;
-                    self.repair_message = Some((ui, success));
+                    self.repair_message = Some(ui);
                 }
-                JobOutcome::Repair(RepairOutcome::Message { ui, success, note }) => {
-                    self.repair_message = Some((ui, success));
+                JobOutcome::Repair(RepairOutcome::Message { ui, note }) => {
+                    self.repair_message = Some(ui);
                     self.repair_note = Some(note.to_string());
                 }
             }
@@ -804,14 +824,14 @@ impl TroubleshootState {
             .collect()
     }
 
-    pub(super) fn latest_connection(&self) -> Option<(LastConnectionStatus, String)> {
+    /// The last recorded attempt and how long ago it was. A record from a
+    /// clock since set back counts as just now.
+    pub(super) fn latest_connection(&self) -> Option<(LastConnectionStatus, Duration)> {
         let run = self.completed.as_ref()?;
         let latest = run.history.latest.as_ref()?;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
+        let age = SystemTime::now()
+            .duration_since(UNIX_EPOCH + Duration::from_millis(latest.at_unix_ms))
             .unwrap_or_default();
-        let age = latest.friendly_age(now_ms);
         let status = match latest.outcome {
             history::RecentConnectionOutcome::Connected => LastConnectionStatus::Connected,
             history::RecentConnectionOutcome::Failed => LastConnectionStatus::Failed,
@@ -820,8 +840,15 @@ impl TroubleshootState {
         Some((status, age))
     }
 
+    #[cfg(test)]
     pub(super) fn repair_message(&self) -> Option<(&'static str, bool)> {
+        self.repair_message_for(crate::i18n::Locale::En.catalog())
+    }
+
+    /// How the last repair went, and whether that is good news.
+    pub(super) fn repair_message_for(&self, copy: &Catalog) -> Option<(&'static str, bool)> {
         self.repair_message
+            .map(|notice| (notice.text(copy), notice.is_success()))
     }
 
     pub(super) fn is_repair_running(&self) -> bool {

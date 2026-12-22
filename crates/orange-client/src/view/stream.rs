@@ -1,17 +1,22 @@
 //! The two live-session screens: hosting a stream and watching one.
 
-use super::ActivateControl;
+use super::{list_scroll, ActivateControl};
 use crate::{
     sound::{self, UiCue},
     ui::*,
     Orange, Screen,
 };
 
-use gpui::{div, prelude::*, px, rgb, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, rgb, Context, FontWeight, SharedString, Window};
 use std::time::Instant;
 
 impl Orange {
-    pub(super) fn render_streaming(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_streaming(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let scroll = list_scroll("streaming-scroll", window, cx);
         let copy = self.copy();
         let code = self.code();
         let viewers = self.viewers();
@@ -20,7 +25,9 @@ impl Orange {
             .active_target
             .as_ref()
             .map(|target| {
-                if target.title.is_empty() {
+                if target.hwnd == 0 {
+                    copy.pick.entire_screen.to_string()
+                } else if target.title.is_empty() {
                     target.app_name()
                 } else {
                     target.title.clone()
@@ -42,6 +49,7 @@ impl Orange {
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .children(self.render_friend_offer(cx))
             .child(
                 div()
@@ -116,12 +124,11 @@ impl Orange {
                             .px_3()
                             .py_2()
                             .child(
-                                div()
+                                label(source_name, TEXT)
+                                    .text_xs()
                                     .flex_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(label(source_name, TEXT).text_xs()),
+                                    .min_w(px(0.0))
+                                    .one_line(),
                             )
                             .child(
                                 div()
@@ -231,7 +238,16 @@ impl Orange {
             .gap_3()
             .flex_1()
             .min_h(px(0.0))
-            .child(content)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(content)
+                    .child(scroll_edge_fades(&scroll)),
+            )
             .child(
                 secondary("back-streaming", copy.stream.back)
                     .flex_shrink_0()
@@ -255,7 +271,12 @@ impl Orange {
             )
     }
 
-    pub(super) fn render_watching(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_watching(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let scroll = list_scroll("watching-scroll", window, cx);
         let copy = self.copy();
         let count = self.watches.len();
         let sessions = self
@@ -266,6 +287,7 @@ impl Orange {
                 let code = watch.code.clone();
                 card()
                     .flex_row()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .child(
@@ -300,6 +322,9 @@ impl Orange {
             .flex_col()
             .gap_3()
             .flex_1()
+            // Without this the column grows to fit every session, and with
+            // more than a few open all three buttons below left the window.
+            .min_h(px(0.0))
             .child(micro(
                 crate::i18n::fill(
                     if count == 1 {
@@ -324,39 +349,48 @@ impl Orange {
             )
             .child(
                 div()
-                    .id("watch-list")
+                    .relative()
                     .flex()
                     .flex_col()
-                    .gap_2()
                     .flex_1()
                     .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .children(sessions),
+                    .child(
+                        div()
+                            .id("watch-list")
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .children(sessions),
+                    )
+                    .child(list_scroll_edge_affordances(&scroll)),
             )
             .child(
-                secondary("join-another", copy.stream.watch_another).on_activate(
-                    cx,
-                    None,
-                    |this, _, _, cx| {
+                secondary("join-another", copy.stream.watch_another)
+                    .flex_shrink_0()
+                    .on_activate(cx, None, |this, _, _, cx| {
                         let code = cx
                             .read_from_clipboard()
                             .and_then(|item| item.text())
                             .unwrap_or_default();
                         this.join(code);
                         cx.notify();
-                    },
-                ),
+                    }),
             )
-            .child(secondary("back-watching", copy.stream.back).on_activate(
-                cx,
-                None,
-                |this, _, _, cx| {
-                    this.screen = Screen::Home;
-                    cx.notify();
-                },
-            ))
+            .child(
+                secondary("back-watching", copy.stream.back)
+                    .flex_shrink_0()
+                    .on_activate(cx, None, |this, _, _, cx| {
+                        this.screen = Screen::Home;
+                        cx.notify();
+                    }),
+            )
             .child(
                 secondary("leave-all", copy.stream.close_all)
+                    .flex_shrink_0()
                     .text_color(rgb(DANGER))
                     .on_activate(cx, None, |this, _, _, cx| {
                         this.stop_all_watches();

@@ -44,6 +44,7 @@ fn controller(status: UpdateStatus, job: Option<UpdateJob>) -> UpdateController 
         job,
         next_update_check: Instant::now() + UPDATE_CHECK_INTERVAL,
         last_checked: None,
+        offered: None,
     }
 }
 
@@ -131,6 +132,72 @@ fn controller_failures_use_exact_messages() {
             UpdateStatus::Failed { message } if message == expected
         ));
     }
+}
+
+#[test]
+fn a_failed_recheck_keeps_offering_the_update_already_found() {
+    // A laptop that was offline at the six-hour re-check lost its "Update now"
+    // banner to an error about checking, though the update was still there.
+    let info = update_info();
+    let mut controller = controller_with_event(
+        UpdateStatus::Checking,
+        UpdateEvent::Checked(Err("offline".into())),
+    );
+    controller.offered = Some(info.clone());
+    assert!(controller.poll_event().is_none());
+    assert!(matches!(controller.status(), UpdateStatus::Available(known) if *known == info));
+
+    // A check that succeeds is believed, even when it withdraws the update.
+    let mut controller =
+        controller_with_event(UpdateStatus::Checking, UpdateEvent::Checked(Ok(None)));
+    controller.offered = Some(info);
+    controller.poll_event();
+    assert!(matches!(controller.status(), UpdateStatus::Current));
+    assert!(controller.offered.is_none());
+}
+
+#[test]
+fn an_update_that_did_not_install_is_reported_once_and_kept_for_support() {
+    // The updater wrote this file and nothing read it, so a failed update
+    // looked like the app restarting itself for no reason.
+    let directory = tempfile::tempdir().unwrap();
+    assert!(!take_recent_failure_in(directory.path()));
+    let path = directory.path().join("update-error.txt");
+    std::fs::write(&path, "installer exited with code 5").unwrap();
+    assert!(take_recent_failure_in(directory.path()));
+    assert!(!take_recent_failure_in(directory.path()), "reported twice");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("update-error.previous.txt")).unwrap(),
+        "installer exited with code 5"
+    );
+
+    // One left over from months ago says nothing about this launch.
+    let old = std::fs::File::create(&path).unwrap();
+    old.set_modified(std::time::SystemTime::now() - Duration::from_secs(86_400))
+        .unwrap();
+    drop(old);
+    assert!(!take_recent_failure_in(directory.path()));
+}
+
+#[test]
+fn starting_a_download_clears_installers_that_will_never_be_used() {
+    let directory = tempfile::tempdir().unwrap();
+    for name in [
+        "orange-setup-1.0.0.exe",
+        "orange-setup-2.0.0.exe",
+        ".download-2.0.0-41.tmp",
+        "notes.txt",
+    ] {
+        std::fs::write(directory.path().join(name), b"x").unwrap();
+    }
+    remove_stale_downloads(directory.path(), "orange-setup-2.0.0.exe");
+    let mut left: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    // The matching installer is reused after a failed install.
+    assert_eq!(left, ["notes.txt", "orange-setup-2.0.0.exe"]);
 }
 
 #[test]

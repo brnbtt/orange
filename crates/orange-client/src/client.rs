@@ -59,6 +59,9 @@ pub enum ClientEvent {
 
 static TRAY_CLASS_RESULT: OnceLock<std::result::Result<(), u32>> = OnceLock::new();
 static TRAY_MESSAGE_RESULT: OnceLock<std::result::Result<u32, u32>> = OnceLock::new();
+/// What Explorer broadcasts after it (re)creates the taskbar. Zero, which no
+/// window receives, if the name could not be registered.
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
 
 #[cfg(test)]
 type MenuObserver = Sender<(u32, usize)>;
@@ -67,6 +70,8 @@ struct ClientContext {
     events: RefCell<Option<Sender<ClientEvent>>>,
     locale: Arc<Mutex<Locale>>,
     icon_added: Cell<bool>,
+    /// Borrowed from the worker's OwnedIcon, which outlives the window.
+    icon: Cell<HICON>,
     version_4: Cell<bool>,
     menu_active: Cell<bool>,
     cleaned: Cell<bool>,
@@ -83,6 +88,32 @@ impl ClientContext {
 
     fn disconnect_events(&self) {
         self.events.borrow_mut().take();
+    }
+
+    /// Put the icon in the notification area. False if the shell refused it,
+    /// as it does while the icon is already there.
+    unsafe fn add_icon(&self, hwnd: HWND, callback_message: u32) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: callback_message,
+            // Load the optical small-size entry from the multi-resolution icon;
+            // asking for the system client metric avoids a blurry 32px downscale.
+            hIcon: self.icon.get(),
+            ..Default::default()
+        };
+        let tip: Vec<u16> = "orange".encode_utf16().chain(std::iter::once(0)).collect();
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+
+        if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            return false;
+        }
+        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        self.version_4
+            .set(Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool());
+        true
     }
 
     unsafe fn cleanup(&self, hwnd: HWND) {
@@ -420,6 +451,7 @@ unsafe fn client_worker(
         events: RefCell::new(Some(events)),
         locale,
         icon_added: Cell::new(false),
+        icon: Cell::new(HICON::default()),
         version_4: Cell::new(!add_icon),
         menu_active: Cell::new(false),
         cleaned: Cell::new(false),
@@ -535,35 +567,18 @@ unsafe fn create(
     }
 
     let callback_message = client_message()?;
+    context.icon.set(icon);
     if !add_icon {
         return Ok(());
     }
 
-    let mut data = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: window,
-        uID: 1,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
-        uCallbackMessage: callback_message,
-        // Load the optical small-size entry from the multi-resolution icon;
-        // asking for the system client metric avoids a blurry 32px downscale.
-        hIcon: icon,
-        ..Default::default()
-    };
-
-    let tip: Vec<u16> = "orange".encode_utf16().chain(std::iter::once(0)).collect();
-    data.szTip[..tip.len()].copy_from_slice(&tip);
-
+    TASKBAR_CREATED.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
     // Mark first so even synchronous destruction during the shell call takes
     // the matching delete path. Deleting an icon that was not added is safe.
     context.icon_added.set(true);
-    if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+    if !context.add_icon(window, callback_message) {
         anyhow::bail!("Shell_NotifyIcon refused to add the client icon");
     }
-    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    context
-        .version_4
-        .set(Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool());
     Ok(())
 }
 
@@ -745,6 +760,19 @@ extern "system" fn client_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         _ => {}
                     }
                 }
+                LRESULT(0)
+            }
+            message if message != 0 && TASKBAR_CREATED.get() == Some(&message) => {
+                // Explorer restarted and took every notification icon with it.
+                // The close button hides the window, so without the icon the
+                // app was still running with no way back to it.
+                let _ = with_context(hwnd, |context| {
+                    if context.icon_added.get() && !context.cleaned.get() {
+                        if let Ok(callback_message) = client_message() {
+                            context.add_icon(hwnd, callback_message);
+                        }
+                    }
+                });
                 LRESULT(0)
             }
             WAKE_SHUTDOWN => {
@@ -1429,6 +1457,40 @@ mod tests {
         assert_eq!(retry_error_if_owned(Err("owned"), || true), Some("owned"));
         assert_eq!(retry_error_if_owned(Err("reused"), || false), None);
         assert!(super::SHUTDOWN_TIMEOUT < super::FINAL_SHUTDOWN_TIMEOUT);
+    }
+
+    #[test]
+    #[ignore = "briefly adds a real notification icon; run with --ignored"]
+    fn the_icon_comes_back_after_explorer_restarts() {
+        // Restarting Explorer drops every icon, then broadcasts this message.
+        // Deleting ours stands in for the restart.
+        let mut client = Client::install().unwrap();
+        let hwnd = HWND(client.hwnd as *mut _);
+        let shown = || unsafe {
+            Shell_NotifyIconGetRect(&NOTIFYICONIDENTIFIER {
+                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            })
+            .is_ok()
+        };
+        assert!(shown());
+        unsafe {
+            let data = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            assert!(Shell_NotifyIconW(NIM_DELETE, &data).as_bool());
+        }
+        assert!(!shown());
+        let message = *TASKBAR_CREATED.get().unwrap();
+        unsafe { SendMessageW(hwnd, message, None, None) };
+        assert!(shown(), "the icon did not return");
+        client.shutdown().unwrap();
+        assert!(!shown());
     }
 
     #[test]

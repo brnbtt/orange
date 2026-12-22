@@ -1,13 +1,13 @@
 //! Incoming and outgoing friend requests share the Home list's scroll area.
 
-use super::ActivateControl;
+use super::{list_scroll, ActivateControl};
 use crate::{
     friends::{Action, Contact},
     sound::UiCue,
     ui::*,
     Orange,
 };
-use gpui::{div, prelude::*, px, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, Context, FontWeight, SharedString, Window};
 
 impl Orange {
     /// One request: who, what it is, and the actions on the right. Accept is
@@ -85,9 +85,7 @@ impl Orange {
                             .child(
                                 label(contact.profile.name.clone(), TEXT)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis(),
+                                    .one_line(),
                             )
                             .child(
                                 div()
@@ -171,7 +169,12 @@ impl Orange {
             .child(settings_group(rows))
     }
 
-    pub(super) fn render_requests(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    pub(super) fn render_requests(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let scroll = list_scroll("requests-scroll", window, cx);
         let copy = self.copy();
         let snapshot = &self.friend_sync.snapshot;
         let list = div()
@@ -181,7 +184,8 @@ impl Orange {
             .gap_4()
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&scroll);
 
         if snapshot.incoming.is_empty() && snapshot.outgoing.is_empty() {
             // Nothing in either direction: say what the screen is for and how
@@ -191,21 +195,32 @@ impl Orange {
                 copy.requests.empty_title,
                 copy.requests.empty_body,
                 None,
-            );
+            )
+            .into_any_element();
         }
-        list.child(self.request_section(
-            copy.requests.incoming,
-            &snapshot.incoming,
-            true,
-            copy.requests.waiting_on_you,
-            cx,
-        ))
-        .child(self.request_section(
-            copy.requests.sent,
-            &snapshot.outgoing,
-            false,
-            copy.requests.nothing_sent,
-            cx,
-        ))
+        let list = list
+            .child(self.request_section(
+                copy.requests.incoming,
+                &snapshot.incoming,
+                true,
+                copy.requests.waiting_on_you,
+                cx,
+            ))
+            .child(self.request_section(
+                copy.requests.sent,
+                &snapshot.outgoing,
+                false,
+                copy.requests.nothing_sent,
+                cx,
+            ));
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(list)
+            .child(list_scroll_edge_affordances(&scroll))
+            .into_any_element()
     }
 }

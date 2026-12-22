@@ -516,13 +516,7 @@ pub(crate) fn settings_item(
                 // ellipsises instead of pushing the control off the card.
                 .min_w(px(0.0))
                 .child(settings_title(title))
-                .child(
-                    label(detail, MUTED)
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis(),
-                ),
+                .child(label(detail, MUTED).text_xs().one_line()),
         )
         .children(action)
 }
@@ -794,7 +788,7 @@ pub(crate) fn people_mark(size: f32, color: u32) -> gpui::Div {
 pub(crate) fn identity(
     image: Option<std::sync::Arc<gpui::RenderImage>>,
     name: impl Into<SharedString>,
-    caption: &'static str,
+    caption: impl Into<SharedString>,
 ) -> gpui::Div {
     let name = name.into();
     div()
@@ -826,14 +820,7 @@ pub(crate) fn identity(
                 .gap_0p5()
                 .min_w(px(0.0))
                 .child(micro(caption, FAINT))
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_color(rgb(TEXT))
-                        .child(name),
-                ),
+                .child(label(name, TEXT).one_line()),
         )
 }
 
@@ -899,7 +886,11 @@ pub(crate) fn empty_state(
 }
 /// A small coloured dot, for status.
 pub(crate) fn dot(color: u32) -> gpui::Div {
-    div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(color))
+    div()
+        .size(px(6.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(rgb(color))
 }
 
 /// Fade the edges of a scrolling region into the background wherever rows

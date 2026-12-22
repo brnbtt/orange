@@ -23,6 +23,6 @@ mod theme;
 pub(crate) use controls::*;
 pub(crate) use decor::*;
 pub(crate) use focus_ring::{track_input_modality, FocusRingExt};
-pub(crate) use hover_wash::{HoverWash, RADIUS_MD};
+pub(crate) use hover_wash::{begin_hover_frame, HoverWash, RADIUS_MD};
 pub(crate) use mark::*;
 pub(crate) use theme::*;

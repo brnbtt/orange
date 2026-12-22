@@ -86,6 +86,16 @@ pub(crate) fn remember_friend(offers: &mut Vec<Friend>, friend: Friend) {
     }
 }
 
+/// Remember a room code of ours, so pasting it back is explained rather than
+/// joined. Codes die with their stream; without a bound every stream ever
+/// started stayed in the preferences file.
+pub(crate) fn remember_own_code(codes: &mut Vec<String>, code: String) {
+    const KEPT: usize = 32;
+    codes.retain(|known| *known != code);
+    codes.push(code);
+    codes.drain(..codes.len().saturating_sub(KEPT));
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -101,8 +111,21 @@ pub struct Preferences {
     pub audio_haptics: bool,
     /// Explicit UI language. Absent on older files; the client then follows
     /// the Windows display language and writes the choice on the next save.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "known_locale",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub locale: Option<crate::i18n::Locale>,
+}
+
+/// A language this build does not have means "follow Windows". As a parse
+/// error it would take the whole file with it, friends and mutes included.
+fn known_locale<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::i18n::Locale>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -142,18 +165,33 @@ impl Default for Preferences {
     }
 }
 
-fn path() -> Option<PathBuf> {
-    let dir = std::env::var("APPDATA").ok()?;
-    Some(PathBuf::from(dir).join("orange").join("session.json"))
+#[cfg(not(test))]
+fn data_directory() -> Result<PathBuf> {
+    let dir = std::env::var("APPDATA").context("APPDATA is not set")?;
+    Ok(PathBuf::from(dir).join("orange"))
+}
+
+/// Never the real profile. State-machine tests sign out and save preferences
+/// through the ordinary paths, and running the suite used to delete the
+/// developer's own sign-in and write a test account over their preferences.
+#[cfg(test)]
+pub(crate) fn data_directory() -> Result<PathBuf> {
+    Ok(std::env::var_os("ORANGE_TEST_DATA_DIR").map_or_else(
+        || std::env::temp_dir().join("orange-client-tests"),
+        PathBuf::from,
+    ))
+}
+
+fn path() -> Result<PathBuf> {
+    Ok(data_directory()?.join("session.json"))
 }
 
 fn preferences_path() -> Result<PathBuf> {
-    let dir = std::env::var("APPDATA").context("APPDATA is not set")?;
-    Ok(PathBuf::from(dir).join("orange").join("preferences.json"))
+    Ok(data_directory()?.join("preferences.json"))
 }
 
 pub fn load() -> Result<Option<Session>> {
-    load_from(&path().context("APPDATA is not set")?)
+    load_from(&path()?)
 }
 
 fn load_from(path: &Path) -> Result<Option<Session>> {
@@ -170,7 +208,7 @@ fn load_from(path: &Path) -> Result<Option<Session>> {
 }
 
 pub fn clear() -> Result<()> {
-    clear_path(&path().context("APPDATA is not set")?)
+    clear_path(&path()?)
 }
 
 fn clear_path(path: &Path) -> Result<()> {
@@ -195,7 +233,14 @@ fn load_preferences_from(path: &Path) -> Result<Preferences> {
             return Err(error).with_context(|| format!("read preferences {}", path.display()));
         }
     };
-    serde_json::from_str(&text).with_context(|| format!("parse preferences {}", path.display()))
+    serde_json::from_str(&text)
+        .inspect_err(|_| {
+            // The client carries on with defaults and saves them over this
+            // path within seconds. Set the unreadable file aside first, so
+            // the friend order, mutes and choices in it can be recovered.
+            let _ = std::fs::rename(path, path.with_extension("invalid.json"));
+        })
+        .with_context(|| format!("parse preferences {}", path.display()))
 }
 
 pub fn save_preferences(preferences: &Preferences) -> Result<()> {
@@ -322,6 +367,26 @@ mod tests {
         assert_eq!(offers.len(), 100);
         assert_eq!(offers.first().unwrap().id, "2");
         assert_eq!(offers.last().unwrap().name, "New");
+    }
+
+    #[test]
+    fn own_codes_keep_the_newest_without_growing_forever() {
+        // One was added per stream and none was ever removed.
+        let mut codes: Vec<String> = (0..100).map(|index| index.to_string()).collect();
+        remember_own_code(&mut codes, "new".into());
+        assert_eq!(codes.len(), 32);
+        assert_eq!(codes.last().unwrap(), "new");
+        remember_own_code(&mut codes, "new".into());
+        assert_eq!(codes.iter().filter(|code| *code == "new").count(), 1);
+    }
+
+    #[test]
+    fn tests_never_reach_the_real_profile() {
+        // One run of this suite signed its developer out of the installed app.
+        let real = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("orange");
+        for path in [path().unwrap(), preferences_path().unwrap()] {
+            assert!(!path.starts_with(&real), "{}", path.display());
+        }
     }
 
     #[test]
@@ -499,6 +564,22 @@ mod tests {
         let error = load_preferences_from(&path).unwrap_err();
 
         assert!(error.to_string().contains("parse preferences"));
+        // The defaults that replace it are saved over this path moments later.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("preferences.invalid.json")).unwrap(),
+            "not json"
+        );
+    }
+
+    #[test]
+    fn a_language_from_another_build_does_not_discard_the_rest_of_the_file() {
+        // Going back a version after choosing a language it lacks must cost
+        // the language, not every friend, mute and quality choice.
+        let preferences: Preferences =
+            serde_json::from_str(r#"{"quality":2,"locale":"es","own_codes":["ABC-234"]}"#).unwrap();
+        assert_eq!(preferences.locale, None);
+        assert_eq!(preferences.quality, 2);
+        assert_eq!(preferences.own_codes, ["ABC-234"]);
     }
 
     #[test]

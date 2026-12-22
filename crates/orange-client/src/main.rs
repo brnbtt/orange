@@ -15,6 +15,7 @@ mod friend_order;
 mod friends;
 mod i18n;
 mod presence;
+mod problems;
 mod session;
 mod sound;
 mod supervisor;
@@ -133,6 +134,7 @@ enum NoticeKind {
 fn poll_login(
     mut load: impl FnMut() -> anyhow::Result<Option<session::Session>>,
     mut failure: impl FnMut() -> Option<String>,
+    copy: &i18n::Catalog,
 ) -> Option<Result<session::Session, String>> {
     if let Ok(Some(session)) = load() {
         return Some(Ok(session));
@@ -141,10 +143,10 @@ fn poll_login(
     Some(match load() {
         Ok(Some(session)) => Ok(session),
         Ok(None) => Err(reason),
-        Err(error) => Err(i18n::fill(
-            i18n::Locale::detect().catalog().notice.load_session,
-            error,
-        )),
+        Err(error) => {
+            problems::note("load session", format_args!("{error:#}"));
+            Err(copy.notice.load_session.into())
+        }
     })
 }
 
@@ -187,7 +189,7 @@ fn begin_picker_refresh(
     // Enumeration no longer holds the UI: remove last visit's selectable
     // HWNDs before the new worker can run, not only when it returns a list.
     windows.clear();
-    thumbnails.clear();
+    capture::retire_images(thumbnails.drain().map(|(_, image)| image));
     jobs.request();
 }
 
@@ -361,7 +363,9 @@ struct Digest {
     has_avatar: bool,
     hosting: bool,
     code: Option<String>,
-    viewers: usize,
+    /// Who, not how many: one viewer replacing another inside a tick leaves
+    /// the count alone and used to leave the old name on screen.
+    viewers: u64,
     watches: usize,
     windows: usize,
     thumbnails: usize,
@@ -385,7 +389,8 @@ struct Digest {
     presence_error: Option<presence::PresenceError>,
     /// Friend pictures arrive one at a time from a background worker. Without
     /// this the rows would keep their initials until something else moved.
-    friend_avatars: usize,
+    /// Identifies the pictures, since a changed one replaces the last in place.
+    friend_avatars: u64,
     /// The "keep this person?" offer appears when a child reports who it met,
     /// which is a background event with no click behind it.
     pending_friend: Option<String>,
@@ -438,11 +443,15 @@ impl Orange {
             .iter()
             .cloned()
             .collect();
-        self.friend_avatars.clear();
+        self.clear_friend_avatars();
         self.presence.clear();
         self.presence_error = None;
         self.presence_revision = None;
         self.requests_open = false;
+    }
+
+    fn clear_friend_avatars(&mut self) {
+        capture::retire_images(self.friend_avatars.drain().map(|(_, image)| image));
     }
 
     fn change_friend(&mut self, action: friends::Action, id: &str, revision: Option<String>) {
@@ -708,8 +717,11 @@ impl Orange {
                         .iter()
                         .any(|friend| !self.friends.iter().any(|known| known.id == friend.id));
                 self.friends = friends;
-                self.friend_avatars
-                    .retain(|id, _| self.friends.iter().any(|friend| &friend.id == id));
+                capture::retire_images(
+                    self.friend_avatars
+                        .extract_if(|id, _| !self.friends.iter().any(|friend| &friend.id == id))
+                        .map(|(_, image)| image),
+                );
                 self.presence
                     .retain(|id, _| self.friends.iter().any(|friend| &friend.id == id));
                 self.friend_offers
@@ -755,8 +767,17 @@ impl Orange {
                     self.reject_session();
                 } else if mutation {
                     if let Some(error) = &self.friend_sync.error {
-                        self.show_error(i18n::fill(self.copy().notice.friend_change_failed, error));
+                        problems::note("friend change", error);
+                        let copy = &self.copy().notice;
+                        self.show_error(match error {
+                            presence::PresenceError::Refused(404, _) => copy.friend_not_found,
+                            presence::PresenceError::Refused(409, _) => copy.friend_changed,
+                            presence::PresenceError::Refused(429, _) => copy.friend_limit,
+                            _ => copy.friend_change_failed,
+                        });
                     }
+                } else if let Some(error) = &self.friend_sync.error {
+                    problems::note("friends", error);
                 }
             }
             None => {}
@@ -775,7 +796,7 @@ impl Orange {
             has_avatar: self.avatar.is_some(),
             hosting: self.host.is_some(),
             code: self.code(),
-            viewers: self.viewer_count(),
+            viewers: fingerprint(|hasher| self.viewers().hash(hasher)),
             watches: self.watches.len(),
             windows: self.windows.len(),
             thumbnails: self.thumbnails.len(),
@@ -790,7 +811,14 @@ impl Orange {
                 }
             }),
             presence_error: self.presence_error.clone(),
-            friend_avatars: self.friend_avatars.len(),
+            friend_avatars: fingerprint(|hasher| {
+                for friend in &self.friends {
+                    self.friend_avatars
+                        .get(&friend.id)
+                        .map(std::sync::Arc::as_ptr)
+                        .hash(hasher);
+                }
+            }),
             pending_friend: self.next_pending_friend().map(|friend| friend.id.clone()),
             friend_sync: fingerprint(|hasher| {
                 (
@@ -897,6 +925,7 @@ impl Orange {
                     return;
                 }
                 Some(Err(error)) => {
+                    problems::note("presence", &error);
                     self.presence_error = Some(error);
                     self.presence_due = completed_at + presence::INTERVAL;
                 }
@@ -968,7 +997,10 @@ impl Orange {
         }
     }
 
-    /// Fetch pictures for friends that do not have one decoded yet.
+    /// Fetch pictures for friends that do not have their current one decoded.
+    ///
+    /// Presence delivers a friend's new avatar URL, but only friends with no
+    /// picture at all were fetched, so the old one stayed until a restart.
     ///
     /// Only starts when nothing is in flight, so a roster larger than one poll
     /// interval cannot pile up overlapping workers.
@@ -976,17 +1008,16 @@ impl Orange {
         let wanted: Vec<(String, String)> = self
             .friends
             .iter()
-            .filter(|friend| !self.friend_avatars.contains_key(&friend.id))
             .filter_map(|friend| {
-                friend
-                    .avatar_url
-                    .clone()
-                    .map(|url| (friend.id.clone(), url))
+                let url = friend.avatar_url.as_ref()?;
+                let current = self.friend_avatars.contains_key(&friend.id)
+                    && self.friend_avatar_job.is_loaded(&friend.id, url);
+                (!current).then(|| (friend.id.clone(), url.clone()))
             })
             .collect();
         for (id, _, pixels) in self.friend_avatar_job.poll(&wanted, Instant::now()) {
             if let Some(image) = pixels.and_then(capture::to_image) {
-                self.friend_avatars.insert(id, image);
+                capture::retire_images(self.friend_avatars.insert(id, image));
             }
         }
     }
@@ -1024,15 +1055,17 @@ impl Orange {
         sound::set_interface_sounds(preferences.audio_haptics);
         sound::prepare();
         let copy = locale.catalog();
+        if let Some(error) = &session_error {
+            problems::note("load session", format_args!("{error:#}"));
+        }
+        if let Some(error) = &preference_error {
+            problems::note("load preferences", format_args!("{error:#}"));
+        }
         let startup_error = match (session_error, preference_error) {
-            (Some(session_error), Some(preference_error)) => Some(i18n::fill2(
-                copy.notice.load_both,
-                session_error,
-                preference_error,
-            )),
-            (Some(error), None) => Some(i18n::fill(copy.notice.load_session, error)),
-            (None, Some(error)) => Some(i18n::fill(copy.notice.load_preferences, error)),
-            (None, None) => None,
+            (Some(_), Some(_)) => Some(copy.notice.load_both),
+            (Some(_), None) => Some(copy.notice.load_session),
+            (None, Some(_)) => Some(copy.notice.load_preferences),
+            (None, None) => update::take_recent_failure().then_some(copy.notice.update_not_applied),
         };
         let mut avatar_job = AvatarJobs::default();
         avatar_job.request(session.as_ref().and_then(|s| s.avatar_url.clone()));
@@ -1065,7 +1098,7 @@ impl Orange {
             watches: Vec::new(),
             logging_in: None,
             notice: startup_error.map(|text| Notice {
-                text,
+                text: text.into(),
                 kind: NoticeKind::Failure,
                 expires_at: Instant::now() + Duration::from_secs(4),
             }),
@@ -1118,6 +1151,9 @@ impl Orange {
         let before = self.digest();
         if self.screen != Screen::PickWindow {
             self.thumbnail_job.cancel();
+            // Reopening the picker captures everything again, so these are of
+            // no more use. The digest sees them go, and the repaint frees them.
+            capture::retire_images(self.thumbnails.drain().map(|(_, image)| image));
         }
         let picker_changed = self.drain_thumbnails();
         self.poll_updates(cx);
@@ -1126,13 +1162,14 @@ impl Orange {
         self.poll_friend_avatars();
         self.troubleshoot.poll();
         if let Some(pixels) = self.avatar_job.poll() {
-            self.avatar = capture::to_image(pixels);
+            self.set_avatar(capture::to_image(pixels));
         }
 
         // Login happens in a child process; notice when it lands, and when it
         // dies without producing a session.
+        let copy = self.copy();
         if let Some(attempt) = self.logging_in.as_mut() {
-            match poll_login(session::load, || attempt.failure()) {
+            match poll_login(session::load, || attempt.failure(copy), copy) {
                 Some(Ok(session)) => {
                     if self.session.as_ref().map(|current| current.id.as_str())
                         != Some(session.id.as_str())
@@ -1149,7 +1186,7 @@ impl Orange {
                     self.friend_code_help = false;
                     self.friend_sync.reset();
                     self.load_friend_account(&session.id);
-                    self.avatar = None;
+                    self.set_avatar(None);
                     self.avatar_job.request(session.avatar_url.clone());
                     self.session = Some(session);
                     self.refresh_presence_now();
@@ -1173,7 +1210,7 @@ impl Orange {
             .and_then(|host| host.status.lock().ok())
             .and_then(|mut status| status.notice.take());
         if let Some(notice) = host_notice {
-            self.show_notice(NoticeKind::Ordinary, notice);
+            self.show_notice(NoticeKind::Ordinary, copy.quality_limit(&notice));
         }
         if self.host.as_mut().is_some_and(|host| !host.running()) {
             self.collect_friend_offers();
@@ -1183,16 +1220,13 @@ impl Orange {
                 .and_then(|host| host.status.lock().ok())
                 .and_then(|status| status.error.clone());
             if let Some(error) = host_error {
-                self.show_error(error);
+                problems::note("host", &error);
+                self.show_error(copy.child_error(&error, copy.notice.stopped_unexpectedly));
             }
             self.host = None;
             self.active_target = None;
-            self.active_preview = None;
-            self.screen = if self.watches.is_empty() {
-                Screen::Home
-            } else {
-                Screen::Watching
-            };
+            capture::retire_images(self.active_preview.take());
+            self.leave_finished_session();
         }
 
         self.poll_watch_lifecycle_with(Supervisor::watch);
@@ -1219,7 +1253,7 @@ impl Orange {
             if self.copied_code.as_deref() != Some(&code) {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
                 if !self.own_codes.contains(&code) {
-                    self.own_codes.push(code.clone());
+                    session::remember_own_code(&mut self.own_codes, code.clone());
                     self.save_preferences();
                 }
                 self.copied_code = Some(code);
@@ -1296,10 +1330,8 @@ impl Orange {
             return;
         };
         if let Err(error) = supervisor::open_directory(&directory) {
-            self.show_error(i18n::fill(
-                self.copy().notice.diagnostics_open_failed,
-                error,
-            ));
+            problems::note("open diagnostics", format_args!("{error:#}"));
+            self.show_error(self.copy().notice.diagnostics_open_failed);
         }
     }
 
@@ -1478,7 +1510,8 @@ impl Orange {
             locale: Some(self.locale),
         };
         if let Err(error) = session::save_preferences(&preferences) {
-            self.show_error(i18n::fill(self.copy().notice.save_preferences, error));
+            problems::note("save preferences", format_args!("{error:#}"));
+            self.show_error(self.copy().notice.save_preferences);
             return false;
         }
         true
@@ -1486,7 +1519,8 @@ impl Orange {
 
     fn sign_out(&mut self, destination: Option<Screen>) {
         if let Err(error) = session::clear() {
-            self.show_error(i18n::fill(self.copy().notice.sign_out_failed, error));
+            problems::note("sign out", format_args!("{error:#}"));
+            self.show_error(self.copy().notice.sign_out_failed);
             return;
         }
         // Children authenticate once at startup. Keeping them across signout
@@ -1497,11 +1531,11 @@ impl Orange {
         self.session = None;
         self.friend_sync.reset();
         self.friends.clear();
-        self.friend_avatars.clear();
+        self.clear_friend_avatars();
         self.requests_open = false;
         self.friend_offers.clear();
         self.friend_code_help = false;
-        self.avatar = None;
+        self.set_avatar(None);
         self.avatar_job.request(None);
         self.thumbnail_job.cancel();
         self.refresh_presence_now();
@@ -1551,18 +1585,19 @@ impl Orange {
             match event {
                 PickerEvent::Windows(windows) => {
                     self.windows = windows;
-                    self.thumbnails.clear();
+                    capture::retire_images(self.thumbnails.drain().map(|(_, image)| image));
                     self.clear_error();
                     changed = true;
                 }
                 PickerEvent::Thumbnail(hwnd, thumb) => {
                     if let Some(image) = capture::to_image(thumb) {
-                        self.thumbnails.insert(hwnd, image);
+                        capture::retire_images(self.thumbnails.insert(hwnd, image));
                         changed = true;
                     }
                 }
                 PickerEvent::Failed(error) => {
-                    self.show_error(error);
+                    problems::note("list windows", error);
+                    self.show_error(self.copy().notice.picker_failed);
                     changed = true;
                 }
             }
@@ -1579,8 +1614,47 @@ impl Orange {
         self.clear_error();
         match supervisor::start_login(&self.server) {
             Ok(attempt) => self.logging_in = Some(attempt),
-            Err(err) => self.show_error(err.to_string()),
+            Err(error) => {
+                problems::note("start login", format_args!("{error:#}"));
+                self.show_error(self.copy().notice.login_failed);
+            }
         }
+    }
+
+    /// Sign in from a screen that has nowhere to show the wait. The sign-in
+    /// screen says to finish in the browser and can call it off; the buttons
+    /// on Home just stopped responding until the attempt ended.
+    fn begin_sign_in(&mut self) {
+        self.start_login();
+        if self.logging_in.is_some() {
+            self.screen = Screen::SignedOut;
+        }
+    }
+
+    fn set_avatar(&mut self, image: Option<std::sync::Arc<gpui::RenderImage>>) {
+        capture::retire_images(std::mem::replace(&mut self.avatar, image));
+    }
+
+    /// Leave a live-session screen whose session is over.
+    ///
+    /// Only from those screens. A stream ending used to pull its host out of
+    /// Settings or Requests to Home, and so did signing out from Settings.
+    fn leave_finished_session(&mut self) {
+        if self.screen == Screen::Streaming && self.host.is_none() {
+            self.screen = Screen::Watching;
+        }
+        if self.screen == Screen::Watching && self.watches.is_empty() {
+            self.screen = Screen::Home;
+        }
+    }
+
+    /// Put the window away and keep running in the notification area. Shared
+    /// by the titlebar's close button and Alt+F4 or the taskbar's Close.
+    fn hide_window(&mut self) {
+        if self.screen == Screen::PickWindow {
+            self.leave_picker(Screen::Home);
+        }
+        client::hide_main_window();
     }
 
     fn start_stream(&mut self, target: WindowTarget) {
@@ -1609,7 +1683,10 @@ impl Orange {
                 self.cursor_choices.clear();
                 self.clear_error();
             }
-            Err(err) => self.show_error(err.to_string()),
+            Err(error) => {
+                problems::note("start host", format_args!("{error:#}"));
+                self.show_error(self.copy().notice.stream_start_failed);
+            }
         }
     }
 
@@ -1674,16 +1751,16 @@ impl Orange {
                 watch_ended = true;
                 continue;
             }
-            if status.error.is_some() {
+            if let Some(error) = &status.error {
+                problems::note("watch", error);
                 let error = if watch.retried_after_initial_ice_failure
                     && Self::initial_ice_failure_retry_eligible(&status)
                 {
                     self.copy().notice.watch_retry_failed.to_string()
                 } else {
-                    status
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "watch failed".to_string())
+                    let copy = self.copy();
+                    copy.child_error(error, copy.notice.stopped_unexpectedly)
+                        .to_string()
                 };
                 watch_error = Some(error);
             }
@@ -1700,9 +1777,16 @@ impl Orange {
             sound::play(sound::Cue::Ended);
             self.show_notice(NoticeKind::Ordinary, self.copy().notice.stream_ended);
         }
-        if self.screen == Screen::Watching && self.watches.is_empty() {
-            self.screen = Screen::Home;
-        }
+        self.leave_finished_session();
+    }
+
+    /// The lowest window position nobody is using. Counting the open viewers
+    /// instead reused a taken one once an earlier viewer had been closed, and
+    /// the new window opened exactly on top of another.
+    fn free_cascade(&self) -> usize {
+        (0..=self.watches.len())
+            .find(|slot| self.watches.iter().all(|watch| watch.cascade != *slot))
+            .unwrap_or(0)
     }
 
     fn join(&mut self, code: String) {
@@ -1730,7 +1814,7 @@ impl Orange {
             self.show_error(self.copy().notice.media_runtime_missing);
             return;
         }
-        let cascade = self.watches.len();
+        let cascade = self.free_cascade();
         match Supervisor::watch(&code, &self.server, cascade) {
             Ok(stream) => {
                 self.watches.push(WatchSession {
@@ -1755,7 +1839,10 @@ impl Orange {
                 // media path actually connects.
                 sound::interact(sound::UiCue::Confirm);
             }
-            Err(err) => self.show_error(err.to_string()),
+            Err(error) => {
+                problems::note("start watch", format_args!("{error:#}"));
+                self.show_error(self.copy().notice.watch_start_failed);
+            }
         }
     }
 
@@ -1766,14 +1853,10 @@ impl Orange {
             collect_met_friends(&mut self.friend_offers, &host.status);
         }
         self.active_target = None;
-        self.active_preview = None;
+        capture::retire_images(self.active_preview.take());
         self.copied_code = None;
         self.copied_at = None;
-        self.screen = if self.watches.is_empty() {
-            Screen::Home
-        } else {
-            Screen::Watching
-        };
+        self.leave_finished_session();
     }
 
     fn stop_watch(&mut self, index: usize) {
@@ -1782,10 +1865,7 @@ impl Orange {
             watch.supervisor.stop();
             collect_met_friends(&mut self.friend_offers, &watch.supervisor.status);
         }
-        if self.watches.is_empty() && self.host.is_none() {
-            self.thumbnail_job.cancel();
-            self.screen = Screen::Home;
-        }
+        self.leave_finished_session();
     }
 
     fn stop_all_watches(&mut self) {
@@ -1794,10 +1874,7 @@ impl Orange {
             collect_met_friends(&mut self.friend_offers, &watch.supervisor.status);
         }
         self.watches.clear();
-        if self.host.is_none() {
-            self.thumbnail_job.cancel();
-            self.screen = Screen::Home;
-        }
+        self.leave_finished_session();
     }
 
     fn leave_picker(&mut self, destination: Screen) {
@@ -1949,9 +2026,13 @@ fn main() {
         // keep streaming when its window is dismissed. Quit lives in the client
         // menu.
         let _ = window.update(cx, |_, window, cx| {
-            window.on_window_should_close(cx, move |window, _cx| {
+            let view = cx.entity();
+            window.on_window_should_close(cx, move |_, cx| {
                 if client_available {
-                    window.minimize_window();
+                    view.update(cx, |view, cx| {
+                        view.hide_window();
+                        cx.notify();
+                    });
                     false
                 } else {
                     true
@@ -2291,8 +2372,7 @@ mod tests {
     #[test]
     fn rejected_friend_sessions_sign_out_but_storage_outages_keep_the_login() {
         // Automatic logout must clear the real CLI session file, but tests
-        // must never remove the developer's credentials or change APPDATA for
-        // concurrent tests in this process.
+        // sharing this process's data directory could remove it in between.
         const CHILD: &str = "ORANGE_TEST_FRIEND_AUTH";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
@@ -2303,7 +2383,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("APPDATA", dir.path())
+                .env("ORANGE_TEST_DATA_DIR", dir.path())
                 .spawn()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2320,8 +2400,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        let path = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap())
-            .join("orange/session.json");
+        let path = session::data_directory().unwrap().join("session.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -2589,6 +2668,104 @@ mod tests {
         assert!(app.watches.is_empty());
         assert!(app.screen == Screen::SignedOut);
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_session_ending_only_moves_the_screen_that_was_showing_it() {
+        // Closing a game ended the stream and also threw its host out of
+        // Settings, where they may have been halfway through something.
+        for (case, screen, watching, expected) in [
+            ("settings", Screen::Settings, false, Screen::Settings),
+            ("home", Screen::Home, true, Screen::Home),
+            ("streaming", Screen::Streaming, false, Screen::Home),
+            (
+                "streaming and watching",
+                Screen::Streaming,
+                true,
+                Screen::Watching,
+            ),
+            ("watching", Screen::Watching, true, Screen::Watching),
+        ] {
+            let mut app = friend_test_app();
+            app.host = Some(supervisor::watch_test_child("wait"));
+            if watching {
+                app.watches.push(fixture_watch_session("wait"));
+            }
+            app.screen = screen;
+            app.stop_host();
+            assert!(app.screen == expected, "from {case}");
+            app.stop_all_watches();
+        }
+
+        // Closing the last viewer while also hosting used to leave an empty
+        // "0 VIEWER WINDOWS OPEN" screen up until the next tick.
+        let mut app = friend_test_app();
+        app.host = Some(supervisor::watch_test_child("wait"));
+        app.watches.push(fixture_watch_session("wait"));
+        app.screen = Screen::Watching;
+        app.stop_watch(0);
+        assert!(app.screen == Screen::Home);
+        app.stop_host();
+    }
+
+    #[test]
+    fn a_new_viewer_window_takes_a_free_position_not_an_occupied_one() {
+        let mut app = friend_test_app();
+        for cascade in [0, 1, 2] {
+            app.watches.push(WatchSession {
+                cascade,
+                ..fixture_watch_session("wait")
+            });
+        }
+        assert_eq!(app.free_cascade(), 3);
+        app.stop_watch(0);
+        // Counting the two left gave 2, which the third viewer still held.
+        assert_eq!(app.free_cascade(), 0);
+        app.stop_all_watches();
+        assert_eq!(app.free_cascade(), 0);
+    }
+
+    #[test]
+    fn one_viewer_replacing_another_is_visible_to_the_tick_digest() {
+        // Both changes land between two ticks, so the count never moves.
+        let mut app = friend_test_app();
+        let host = supervisor::watch_test_child("wait");
+        host.status.lock().unwrap().viewers = vec!["First".into()];
+        app.host = Some(host);
+        let before = app.digest();
+        app.host.as_ref().unwrap().status.lock().unwrap().viewers = vec!["Second".into()];
+        assert!(app.digest() != before);
+        app.stop_host();
+    }
+
+    #[test]
+    fn a_friend_who_changes_their_picture_gets_the_new_one() {
+        // Presence brought the new URL, but a friend who already had a picture
+        // was never fetched again, so the old one stayed until a restart.
+        let picture = || {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(1, 1)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let server = background::tests::HttpServer::new(vec![(200, picture()), (200, picture())]);
+        let mut app = friend_test_app();
+        app.friends = vec![friend("42")];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut shown = None;
+        for path in ["/old", "/new"] {
+            app.friends[0].avatar_url = Some(server.url(path));
+            let before = app.digest();
+            while app.friend_avatars.get("42").map(std::sync::Arc::as_ptr) == shown {
+                app.poll_friend_avatars();
+                assert!(Instant::now() < deadline, "{path} was not fetched");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(app.digest() != before, "{path} would not repaint the row");
+            shown = app.friend_avatars.get("42").map(std::sync::Arc::as_ptr);
+        }
+        assert!(server.finish()[1].1.starts_with("GET /new "));
     }
 
     #[test]
@@ -3007,6 +3184,9 @@ mod tests {
 
         assert!(windows.is_empty(), "stale HWNDs are still selectable");
         assert!(thumbnails.is_empty(), "stale previews are still visible");
+        // Dropping the last handle leaves the pixels in GPUI's texture atlas,
+        // so each visit used to leak a full set of previews.
+        assert_eq!(capture::retired_image_count(), 1);
         assert!(jobs.is_loading());
         assert!(jobs.is_busy());
     }
@@ -3119,6 +3299,7 @@ mod tests {
                 Ok((loads == 2).then(login_session))
             },
             || Some("child exited".into()),
+            i18n::Locale::En.catalog(),
         )
         .expect("login should be terminal")
         .expect("second load should win");
@@ -3132,6 +3313,7 @@ mod tests {
                 failure_checks += 1;
                 Some("child exited".into())
             },
+            i18n::Locale::En.catalog(),
         )
         .expect("login should be terminal")
         .expect("initial load should win");

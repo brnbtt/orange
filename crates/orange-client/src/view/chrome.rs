@@ -1,7 +1,7 @@
 //! The window chrome: the custom titlebar and its window controls.
 
 use super::ActivateControl;
-use crate::{client, ui::*, Orange, Screen};
+use crate::{ui::*, Orange, Screen};
 
 use gpui::{div, prelude::*, px, rgb, Context, FontWeight};
 
@@ -96,11 +96,8 @@ impl Orange {
                         cx,
                         None,
                         |this, _, _, cx| {
-                            if this.screen == Screen::PickWindow {
-                                this.leave_picker(Screen::Home);
-                            }
                             if this.client_available {
-                                client::hide_main_window();
+                                this.hide_window();
                             } else {
                                 cx.quit();
                             }

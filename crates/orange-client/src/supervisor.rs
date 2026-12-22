@@ -9,15 +9,24 @@
 //! Communication is one-way and line-based: we read the child's stdout and
 //! look for the handful of things the UI needs to know.
 
+use crate::i18n::Catalog;
+use crate::problems;
 use crate::session::Friend;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 
 /// Child processes are console applications; without this each one flashes a
 /// black window in front of the user.
@@ -118,7 +127,10 @@ pub(super) fn orange_command() -> Result<Command> {
     command.env("ORANGE_UI_PID", std::process::id().to_string());
     if std::env::var_os("ORANGE_MEDIA_DIAGNOSTICS").is_none() {
         if let Some(directory) = diagnostics_directory() {
-            prune_diagnostics(&directory);
+            // Building a command in a test must not tidy the developer's logs.
+            if !cfg!(test) {
+                prune_diagnostics(&directory);
+            }
             command.env("ORANGE_MEDIA_DIAGNOSTICS", directory);
             command.env("ORANGE_TEST_PROFILE", "beta");
             if let Some(build) = option_env!("ORANGE_BUILD_ID") {
@@ -216,9 +228,22 @@ fn list_windows_cancelled(cancel: &AtomicBool) -> Result<Vec<WindowTarget>> {
     list_windows_command(command, cancel, Duration::from_secs(10))
 }
 
+/// Our own windows are not something to share. Matched whole: a prefix also
+/// hid every other program whose name happens to start with "orange".
+fn is_our_process(process: &str) -> bool {
+    [
+        "orange.exe",
+        "orange-client.exe",
+        "orange-tray.exe",
+        "orange-updater.exe",
+    ]
+    .iter()
+    .any(|ours| process.eq_ignore_ascii_case(ours))
+}
+
 pub(super) fn picker_windows(cancel: &AtomicBool) -> Result<Vec<WindowTarget>> {
     let mut windows = list_windows_cancelled(cancel)?;
-    windows.retain(|window| !window.process.to_lowercase().starts_with("orange"));
+    windows.retain(|window| !is_our_process(&window.process));
     let (width, height) = crate::capture::screen_size().unwrap_or((0, 0));
     // Zero is the existing whole-screen sentinel, not a capturable HWND.
     windows.insert(
@@ -397,7 +422,9 @@ pub fn start_login(server: &str) -> Result<LoginAttempt> {
             for_each_line(stderr, |line| {
                 if !line.trim().is_empty() {
                     if let Ok(mut last) = last_stderr.lock() {
-                        line.clone_into(&mut *last);
+                        if !is_final_error(&last) {
+                            line.clone_into(&mut *last);
+                        }
                     }
                 }
             });
@@ -419,7 +446,7 @@ pub struct LoginAttempt {
 impl LoginAttempt {
     /// `None` while still running; `Some(reason)` once it has exited without
     /// producing a session.
-    pub fn failure(&mut self) -> Option<String> {
+    pub fn failure(&mut self, copy: &Catalog) -> Option<String> {
         match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.finish_stderr_reader();
@@ -428,18 +455,19 @@ impl LoginAttempt {
                     .lock()
                     .map(|reason| reason.clone())
                     .unwrap_or_default();
-                Some(if reason.is_empty() {
-                    if status.success() {
-                        "Login was cancelled or timed out".to_string()
-                    } else {
-                        format!("Login process exited with {status}")
-                    }
+                let text = if reason.is_empty() && status.success() {
+                    copy.notice.login_cancelled
                 } else {
-                    reason
-                })
+                    problems::note("login", format_args!("{status}: {reason}"));
+                    copy.child_error(&reason, copy.notice.login_failed)
+                };
+                Some(text.into())
             }
             Ok(None) => None,
-            Err(error) => Some(format!("Could not check login status: {error}")),
+            Err(error) => {
+                problems::note("login", error);
+                Some(copy.notice.login_failed.into())
+            }
         }
     }
 
@@ -481,6 +509,42 @@ pub struct StreamStatus {
     /// Process exit code observed when the child stopped.
     pub exit_code: Option<i32>,
     viewer_labels: Vec<(String, String)>,
+}
+
+/// Tie a host or watch child's life to this process.
+///
+/// `Supervisor` stops its child on drop, but an abort or a kill from Task
+/// Manager runs no drops, and a host left behind went on streaming the
+/// screen with nothing on it to stop it. Windows closes the job's only handle
+/// when this process ends, however it ends, and that ends the children.
+///
+/// Not for `orange login`, which opens the user's browser: a browser started
+/// that way could join the job and be closed along with Orange.
+fn end_with_client(child: &Child) -> windows::core::Result<()> {
+    static JOB: OnceLock<OwnedHandle> = OnceLock::new();
+    let job = match JOB.get() {
+        Some(job) => job,
+        None => {
+            // SAFETY: CreateJobObjectW returns a new owning handle, moved into
+            // OwnedHandle exactly once. `info` outlives the call and matches
+            // the information class it is passed with.
+            let job = unsafe {
+                let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0);
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    HANDLE(job.as_raw_handle()),
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                )?;
+                job
+            };
+            JOB.get_or_init(|| job)
+        }
+    };
+    // SAFETY: both handles are owned by live values borrowed for this call.
+    unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle())) }
 }
 
 pub struct Supervisor {
@@ -558,6 +622,10 @@ impl Supervisor {
             .stderr(Stdio::piped())
             .spawn()
             .context("could not start the orange binary")?;
+        if let Err(error) = end_with_client(&child) {
+            // Only the cleanup after a crash is lost, not the stream.
+            eprintln!("[client] could not tie a child to this process: {error}");
+        }
 
         let status = Arc::new(Mutex::new(StreamStatus::default()));
         let mut readers = Vec::with_capacity(2);
@@ -574,7 +642,9 @@ impl Supervisor {
                 for_each_line(stderr, |line| {
                     if line.contains("Error") || line.contains("error") {
                         if let Ok(mut status) = status.lock() {
-                            status.error = Some(line.to_owned());
+                            if !status.error.as_deref().is_some_and(is_final_error) {
+                                status.error = Some(line.to_owned());
+                            }
                         }
                     }
                 });
@@ -632,6 +702,13 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The line a failing child exits with. What follows it is anyhow's list of
+/// causes, ending in something like "4: ... (os error 10061)", and taking the
+/// last line meant showing that instead of what went wrong.
+fn is_final_error(line: &str) -> bool {
+    line.starts_with("Error: ")
 }
 
 /// Hand each line of a child's output to `handle` until the pipe closes.
@@ -881,6 +958,66 @@ mod tests {
             process: String::new(),
             width,
             height,
+        }
+    }
+
+    #[test]
+    fn only_oranges_own_windows_are_kept_out_of_the_picker() {
+        // The filter was a prefix, so a game called "OrangeRacer" could not
+        // be shared and nothing said why.
+        for ours in ["orange.exe", "Orange-Tray.exe", "orange-client.exe"] {
+            assert!(is_our_process(ours), "{ours}");
+        }
+        for theirs in ["orangeracer.exe", "orange2.exe", "game.exe"] {
+            assert!(!is_our_process(theirs), "{theirs}");
+        }
+    }
+
+    const CRASHING_CLIENT: &str = "ORANGE_TEST_CRASHING_CLIENT";
+
+    #[test]
+    fn crashing_client_child() {
+        if std::env::var_os(CRASHING_CLIENT).is_none() {
+            return;
+        }
+        let watch = watch_test_child("wait");
+        println!("\nchild={}", watch.child.id());
+        std::process::abort();
+    }
+
+    #[test]
+    fn a_client_that_dies_without_cleanup_takes_its_streams_with_it() {
+        // Drop is the only thing that stopped a child, and an abort skips it:
+        // the host kept capturing with no window left to stop it from.
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        let mut client = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor::tests::crashing_client_child",
+                "--nocapture",
+            ])
+            .env(CRASHING_CLIENT, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Only up to this line: a surviving child holds the pipe open, and
+        // reading to its end would sit out the fixture's minute of sleep.
+        let pid: u32 = BufReader::new(client.stdout.take().unwrap())
+            .lines()
+            .find_map(|line| line.unwrap().strip_prefix("child=").map(str::to_owned))
+            .expect("the crashing client reports its child")
+            .parse()
+            .unwrap();
+        assert!(!client.wait().unwrap().success(), "it was meant to crash");
+        // Gone already is a pass; otherwise it must be on its way out.
+        if let Ok(process) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+            let wait = unsafe { WaitForSingleObject(process, 5_000) };
+            unsafe { CloseHandle(process).unwrap() };
+            assert_eq!(wait, WAIT_OBJECT_0, "the stream outlived its client");
         }
     }
 
@@ -1185,6 +1322,12 @@ mod tests {
                 println!("{WATCH_ICE_FAILED}");
                 std::process::exit(1);
             }
+            "chained-error" => {
+                eprintln!("[watch] error: a warning on the way");
+                eprintln!("Error: could not reach the relay\n\nCaused by:\n    0: tcp");
+                eprintln!("    1: connection refused (os error 10061)");
+                std::process::exit(1);
+            }
             "ended-exit0" => {
                 println!("{WATCH_ENDED}");
             }
@@ -1196,6 +1339,21 @@ mod tests {
             "wait" => std::thread::sleep(std::time::Duration::from_secs(60)),
             _ => panic!("unknown watch child mode: {mode}"),
         }
+    }
+
+    #[test]
+    fn a_failure_is_reported_by_what_failed_not_by_its_deepest_cause() {
+        let mut child = watch_test_child("chained-error");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.running() {
+            assert!(Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = child.status.lock().unwrap();
+        assert_eq!(
+            status.error.as_deref(),
+            Some("Error: could not reach the relay")
+        );
     }
 
     #[test]

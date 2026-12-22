@@ -9,9 +9,10 @@
 //! which are composited by the system into a target region and do not
 //! cooperate with GPUI's renderer.
 
-use gpui::RenderImage;
+use gpui::{App, RenderImage, Window};
 use image::imageops::FilterType;
 use image::{Frame, ImageBuffer, Rgba, RgbaImage};
+use std::cell::RefCell;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -77,6 +78,34 @@ pub fn screen_thumbnail(max_w: u32, max_h: u32) -> Option<Thumbnail> {
             BitBlt(dc, 0, 0, width, height, Some(screen), 0, 0, SRCCOPY).is_ok()
         })
     }
+}
+
+thread_local! {
+    /// Images the app has let go of whose GPU copies still have to be freed.
+    static RETIRED: RefCell<Vec<Arc<RenderImage>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Mark images as finished with. Must run on the UI thread.
+///
+/// Dropping the last `Arc` is not enough: GPUI keeps an image's pixels in the
+/// window's texture atlas until told otherwise, so every visit to the share
+/// picker left a full set of window previews in GPU memory for the life of
+/// the process. An image still on screen elsewhere is simply uploaded again.
+pub fn retire_images(images: impl IntoIterator<Item = Arc<RenderImage>>) {
+    RETIRED.with(|retired| retired.borrow_mut().extend(images));
+}
+
+/// Free retired images. Call at the start of a render, so the scene that still
+/// refers to them is replaced before it can be presented again.
+pub fn release_retired_images(window: &mut Window, cx: &mut App) {
+    for image in RETIRED.with(|retired| std::mem::take(&mut *retired.borrow_mut())) {
+        cx.drop_image(image, Some(window));
+    }
+}
+
+#[cfg(test)]
+pub fn retired_image_count() -> usize {
+    RETIRED.with(|retired| retired.borrow().len())
 }
 
 /// Turn captured pixels into something GPUI can draw. Must run on the UI thread.

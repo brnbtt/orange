@@ -152,34 +152,36 @@ impl Sync {
                 Some(ref change) => client.post(&url).bearer_auth(&token).json(change).send(),
                 None => client.get(&url).bearer_auth(&token).send(),
             }
-            .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
+            .map_err(PresenceError::transport)?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(PresenceError::SignedOut);
             }
+            if response.status() == reqwest::StatusCode::NOT_FOUND && change.is_none() {
+                return Err(PresenceError::Outdated);
+            }
             if !response.status().is_success() {
                 let status = response.status();
+                // Only a change can be refused with nothing left to say on the
+                // home screen. A list that will not load still needs its card.
+                let refused = change.is_some() && status.is_client_error();
                 let mut detail = String::new();
                 std::io::Read::read_to_string(
                     &mut std::io::Read::take(response, 4096),
                     &mut detail,
                 )
                 .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
-                return Err(PresenceError::Unreachable(
-                    if status == reqwest::StatusCode::NOT_FOUND && change.is_none() {
-                        "This relay needs an update to support friend requests.".into()
-                    } else {
-                        format!(
-                            "{status}: {}",
-                            detail
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .chars()
-                                .take(240)
-                                .collect::<String>()
-                        )
-                    },
-                ));
+                let detail = detail
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(240)
+                    .collect::<String>();
+                return Err(if refused {
+                    PresenceError::Refused(status.as_u16(), detail)
+                } else {
+                    PresenceError::Unreachable(format!("{status}: {detail}"))
+                });
             }
             if change.is_some() {
                 return Ok(None);
@@ -265,6 +267,52 @@ mod tests {
         assert!(!sync.synced);
         assert!(sync.snapshot.friends.is_empty());
         assert!(sync.error.is_none());
+        server.finish();
+    }
+
+    #[test]
+    fn a_change_the_relay_refuses_is_not_reported_as_a_connection_problem() {
+        // Adding someone who has never opened Orange answered "could not
+        // reach the relay" over the relay's own 404 text.
+        let server = HttpServer::new(vec![
+            (
+                200,
+                br#"{"friends":[],"incoming":[],"outgoing":[]}"#.to_vec(),
+            ),
+            (404, b"friend or request not found".to_vec()),
+        ]);
+        let url = server.url("/ws").replacen("http://", "ws://", 1);
+        let client = PresenceClient::default();
+        let mut sync = Sync::default();
+        finish(&mut sync, &client, &url);
+        assert!(sync.request(Change {
+            action: Action::Request,
+            target_id: "42".into(),
+            revision: None,
+        }));
+        assert!(matches!(
+            finish(&mut sync, &client, &url),
+            Some(Event::Failed { mutation: true })
+        ));
+        assert_eq!(
+            sync.error,
+            Some(PresenceError::Refused(
+                404,
+                "friend or request not found".into()
+            ))
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn a_list_the_relay_refuses_still_shows_as_a_failure() {
+        // A refused change is explained by its notice and shows no card, so a
+        // rate-limited list classified the same way would fail in silence.
+        let server = HttpServer::new(vec![(429, b"slow down".to_vec())]);
+        let url = server.url("/ws").replacen("http://", "ws://", 1);
+        let mut sync = Sync::default();
+        finish(&mut sync, &PresenceClient::default(), &url);
+        assert!(matches!(sync.error, Some(PresenceError::Unreachable(_))));
         server.finish();
     }
 

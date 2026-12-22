@@ -37,7 +37,7 @@ impl Render for FriendDrag {
             .bg(rgb(SURFACE))
             .shadow_md()
             .child(label("⠿", ORANGE))
-            .child(label(self.name.clone(), TEXT).text_ellipsis())
+            .child(label(self.name.clone(), TEXT).min_w(px(0.0)).one_line())
     }
 }
 
@@ -84,7 +84,7 @@ impl Orange {
             .justify_center()
             .items_center()
             .px_2()
-            // The mark reports the wait, so "Waiting for DiscordΓÇª" on the
+            // The mark reports the wait, so "Waiting for Discord…" on the
             // button is not the only thing saying anything is happening.
             .child(logo(
                 MARK_BRAND,
@@ -299,7 +299,7 @@ impl Orange {
                             .child(
                                 label(friend.name.clone(), TEXT)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_ellipsis(),
+                                    .one_line(),
                             )
                             .child(
                                 div()
@@ -326,7 +326,6 @@ impl Orange {
                                             .text_xs()
                                             .whitespace_nowrap()
                                             .overflow_hidden()
-                                            .text_ellipsis()
                                     })),
                             ),
                     ),
@@ -341,18 +340,22 @@ impl Orange {
                         (Some(_), true) => label(copy.home.watching, FAINT)
                             .text_xs()
                             .into_any_element(),
-                        (Some(code), false) => compact_primary(
-                            SharedString::from(format!("join-friend-{}", friend_id)),
-                            copy.home.join,
-                        )
-                        .on_activate(cx, None, move |this, _, _, cx| {
-                            this.join(code.clone());
-                            cx.notify();
-                        })
-                        .with_animation(
+                        (Some(code), false) => slide_in(
                             SharedString::from(format!("join-in-{friend_id}")),
-                            Animation::new(motion::ENTER).with_easing(gpui::ease_out_quint()),
-                            |button, delta| button.opacity(delta).left(px(8.0 * (1.0 - delta))),
+                            motion::ENTER,
+                            8.0,
+                            compact_primary(
+                                SharedString::from(format!("join-friend-{}", friend_id)),
+                                copy.home.join,
+                            )
+                            .on_activate(
+                                cx,
+                                None,
+                                move |this, _, _, cx| {
+                                    this.join(code.clone());
+                                    cx.notify();
+                                },
+                            ),
                         )
                         .into_any_element(),
                         (None, _) => div().into_any_element(),
@@ -443,13 +446,7 @@ impl Orange {
             .cursor_pointer()
             .hover_wash("friend-menu-mute", SURFACE_HOVER, RADIUS_MD)
             .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(mute_label),
-            )
+            .child(div().min_w(px(0.0)).one_line().child(mute_label))
             .on_activate(cx, UiCue::Select, |this, _, window, cx| {
                 if let Some(focus) = this.toggle_friend_stream_alerts_from_menu() {
                     focus.focus(window);
@@ -559,13 +556,7 @@ impl Orange {
                     cx.notify();
                 }
             }))
-            .child(
-                label(friend_name, MUTED)
-                    .text_xs()
-                    .px_2()
-                    .py_1()
-                    .text_ellipsis(),
-            )
+            .child(label(friend_name, MUTED).text_xs().px_2().py_1().one_line())
             .child(mute)
             .children(move_up)
             .children(move_down)
@@ -623,14 +614,12 @@ impl Orange {
                                 .child(
                                     label(name.clone(), TEXT)
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_ellipsis(),
+                                        .one_line(),
                                 )
                                 .child(
                                     label(crate::i18n::fill(copy.home.discord_id, &id), MUTED)
                                         .text_xs()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis(),
+                                        .one_line(),
                                 ),
                         ),
                 )
@@ -688,7 +677,8 @@ impl Orange {
         let incoming = self.friend_sync.snapshot.incoming.len();
         let sync_status = if self.friend_sync.busy() {
             Some(copy.home.saving)
-        } else if !self.friend_sync.synced {
+        } else if !self.friend_sync.synced && self.friend_sync.error.is_none() {
+            // Not beside the error card, which says it is not getting through.
             Some(copy.home.syncing)
         } else {
             None
@@ -718,13 +708,14 @@ impl Orange {
                 .child(
                     div()
                         .min_w(px(14.0))
-                        .font_family("Consolas")
+                        .font_family("Cascadia Mono")
                         .text_size(px(11.0))
                         .text_color(rgb(if accent_count { ORANGE } else { MUTED }))
                         .child(count.to_string()),
                 )
                 .children(active.then(|| {
                     // Grows out from the middle when a tab becomes active.
+                    let line = div().h(px(2.0)).w_full().rounded_full().bg(rgb(ORANGE));
                     div()
                         .absolute()
                         .bottom_0()
@@ -732,19 +723,16 @@ impl Orange {
                         .right_3()
                         .flex()
                         .justify_center()
-                        .child(
-                            div()
-                                .h(px(2.0))
-                                .w_full()
-                                .rounded_full()
-                                .bg(rgb(ORANGE))
-                                .with_animation(
-                                    SharedString::from(format!("{id}-underline")),
-                                    Animation::new(motion::SLIDE)
-                                        .with_easing(gpui::ease_out_quint()),
-                                    |line, delta| line.w(gpui::relative(delta)),
-                                ),
-                        )
+                        .child(if motion::animations_enabled() {
+                            line.with_animation(
+                                SharedString::from(format!("{id}-underline")),
+                                Animation::new(motion::SLIDE).with_easing(gpui::ease_out_quint()),
+                                |line, delta| line.w(gpui::relative(delta)),
+                            )
+                            .into_any_element()
+                        } else {
+                            line.into_any_element()
+                        })
                 }))
         };
 
@@ -799,12 +787,11 @@ impl Orange {
                         ),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .children(sync_status.map(|status| {
-                                label(status, MUTED).text_xs().text_right().text_ellipsis()
-                            })),
+                        div().flex_1().min_w(px(0.0)).children(
+                            sync_status.map(|status| {
+                                label(status, MUTED).text_xs().text_right().one_line()
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -842,10 +829,10 @@ impl Orange {
                                             this.copy().home.friend_code_copied,
                                         );
                                     }
-                                    Some(Err(error)) => this.show_error(crate::i18n::fill(
-                                        this.copy().notice.copy_code_failed,
-                                        error,
-                                    )),
+                                    Some(Err(error)) => {
+                                        crate::problems::note("friend code", error);
+                                        this.show_error(this.copy().notice.copy_code_failed);
+                                    }
                                     None => this.show_error(this.copy().notice.sign_in_share_code),
                                 }
                                 cx.notify();
@@ -891,10 +878,45 @@ impl Orange {
             }))
     }
 
-    pub(super) fn render_home(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_home(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let copy = self.copy();
         let hosting = self.host.is_some();
         let watching = !self.watches.is_empty();
+        let signed_in = self.session.is_some();
+        // The way back to the open viewers. It lived only in the friends
+        // list's header, so joining by code with no friends added, or with
+        // Requests open, left no route to the Watching screen at all.
+        let watchers_link = watching.then(|| {
+            div()
+                .id("open-watching")
+                .cursor_pointer()
+                .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
+                .child(micro(
+                    crate::i18n::fill(
+                        if self.watches.len() == 1 {
+                            copy.home.open_watcher
+                        } else {
+                            copy.home.open_watchers
+                        },
+                        self.watches.len(),
+                    ),
+                    SUCCESS,
+                ))
+                .on_activate(cx, None, |this, _, _, cx| {
+                    this.screen = Screen::Watching;
+                    cx.notify();
+                })
+        });
+        let list_header = !self.requests_open && !self.friends.is_empty();
+        let (header_link, own_row_link) = if list_header {
+            (watchers_link, None)
+        } else {
+            (None, watchers_link)
+        };
         let defaults = format!(
             "{} · {} FPS",
             self.quality().label.to_ascii_uppercase(),
@@ -956,63 +978,77 @@ impl Orange {
                     .child(div().flex_1().h(px(1.0)).bg(rgb(BORDER)))
                     .child(micro(defaults, MUTED))
             }))
-            .child(if self.session.is_some() {
+            .children(own_row_link.map(|link| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(live_dot(self.animate))
+                    .child(micro(copy.home.watching.to_uppercase(), SUCCESS))
+                    .child(div().flex_1().h(px(1.0)).bg(rgb(BORDER)))
+                    .child(link)
+            }))
+            .child(if signed_in {
                 self.render_friend_controls(cx)
             } else {
                 setting_row(
                     copy.home.add_friends_without,
                     copy.home.sign_in_to_exchange,
                     ghost("friends-signin", copy.home.sign_in)
-                        .when(self.logging_in.is_none(), |button| {
-                            button.on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
-                                this.start_login();
-                                cx.notify();
-                            })
+                        .on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
+                            this.begin_sign_in();
+                            cx.notify();
                         })
                         .into_any_element(),
                 )
             })
-            .children(self.friend_sync.error.clone().map(|error| {
-                let retry_enabled =
-                    self.logging_in.is_none() || !matches!(error, PresenceError::SignedOut);
-                card()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id("friend-error-detail")
-                            .max_h(px(40.0))
-                            .overflow_y_scroll()
-                            .child(
-                                label(
-                                    match error {
-                                        PresenceError::SignedOut => {
-                                            copy.home.sign_in_again_sync.into()
-                                        }
-                                        PresenceError::Unreachable(detail) => detail,
-                                    },
-                                    DANGER,
-                                )
-                                .text_xs(),
-                            ),
-                    )
-                    .child(
-                        quiet("retry-friends", copy.home.retry).when(retry_enabled, |button| {
-                            button.on_activate(cx, None, |this, _, _, cx| {
+            .children(self.friend_sync.error.as_ref().and_then(|error| {
+                let (title, advice) = match error {
+                    PresenceError::SignedOut => (copy.home.sign_in_again_sync, None),
+                    PresenceError::Outdated => (copy.home.relay_outdated, None),
+                    PresenceError::Unreachable(_) => (
+                        copy.home.could_not_reach_relay,
+                        Some(copy.home.relay_retrying),
+                    ),
+                    // The relay answered, so there is nothing to retry. The
+                    // notice about the change says what was wrong with it.
+                    PresenceError::Refused(..) => return None,
+                };
+                Some(
+                    card()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .py_2()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w(px(0.0))
+                                .child(label(title, DANGER).text_xs())
+                                .children(advice.map(|advice| label(advice, MUTED).text_xs())),
+                        )
+                        .child(row_action("retry-friends", copy.home.retry).on_activate(
+                            cx,
+                            None,
+                            |this, _, _, cx| {
                                 if matches!(this.friend_sync.error, Some(PresenceError::SignedOut))
                                 {
-                                    this.start_login();
+                                    this.begin_sign_in();
                                 } else {
                                     this.friend_sync.refresh();
                                 }
                                 cx.notify();
-                            })
-                        }),
-                    )
+                            },
+                        )),
+                )
             }))
             .children(if self.requests_open { None } else { offer })
             .child(if self.requests_open {
-                self.render_requests(cx).into_any_element()
+                self.render_requests(window, cx).into_any_element()
             } else if self.friends.is_empty() {
                 // Direct adding is available before either person streams.
                 // Keep this compact so the offer and both code actions fit.
@@ -1049,73 +1085,60 @@ impl Orange {
                                 (self.friends.len() > 1 && !watching)
                                     .then(|| micro(copy.home.drag_to_reorder, FAINT)),
                             )
-                            .children(watching.then(|| {
-                                div()
-                                    .id("open-watching")
-                                    .cursor_pointer()
-                                    .focus_ring(|style| style.bg(rgb(SURFACE_HOVER)))
-                                    .child(micro(
-                                        crate::i18n::fill(
-                                            copy.home.open_watchers,
-                                            self.watches.len(),
-                                        ),
-                                        SUCCESS,
-                                    ))
-                                    .on_activate(cx, None, |this, _, _, cx| {
-                                        this.screen = Screen::Watching;
-                                        cx.notify();
-                                    })
-                            })),
+                            .children(header_link),
                     )
-                    .children(self.presence_error.clone().map(|error| {
-                        match error {
-                            // The relay answered; it simply does not know this
-                            // session any more. Reporting that as a network fault
-                            // sends people to look at their connection, and the
-                            // raw URL tells them nothing they can act on.
-                            PresenceError::SignedOut => card()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .py_2()
-                                .flex_shrink_0()
-                                .border_color(rgb(ORANGE_DIM))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .min_w(px(0.0))
-                                        .child(
-                                            label(copy.home.signed_out, TEXT)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_xs(),
-                                        )
-                                        .child(label(copy.home.relay_restarted, FAINT).text_xs()),
-                                )
-                                .child(ghost("presence-signin", copy.home.sign_in).when(
-                                    self.logging_in.is_none(),
-                                    |button| {
-                                        button.on_activate(cx, UiCue::Confirm, |this, _, _, cx| {
-                                            this.start_login();
-                                            cx.notify();
-                                        })
-                                    },
-                                )),
-                            PresenceError::Unreachable(detail) => card()
-                                .py_2()
-                                .flex_shrink_0()
-                                .child(label(copy.home.could_not_reach_relay, DANGER).text_xs())
-                                .child(
-                                    label(detail, FAINT)
-                                        .text_xs()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis(),
-                                ),
-                        }
-                    }))
+                    // Both polls fail together when the relay is unreachable.
+                    // The card above already says so, and can retry.
+                    .children(
+                        self.presence_error
+                            .as_ref()
+                            .filter(|_| self.friend_sync.error.is_none())
+                            .map(|error| match error {
+                                // The relay answered; it simply does not know this
+                                // session any more. Reporting that as a network fault
+                                // sends people to look at their connection, and the
+                                // raw URL tells them nothing they can act on.
+                                PresenceError::SignedOut => card()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .py_2()
+                                    .flex_shrink_0()
+                                    .border_color(rgb(ORANGE_DIM))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                label(copy.home.signed_out, TEXT)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_xs(),
+                                            )
+                                            .child(
+                                                label(copy.home.relay_restarted, FAINT).text_xs(),
+                                            ),
+                                    )
+                                    .child(
+                                        ghost("presence-signin", copy.home.sign_in).on_activate(
+                                            cx,
+                                            UiCue::Confirm,
+                                            |this, _, _, cx| {
+                                                this.begin_sign_in();
+                                                cx.notify();
+                                            },
+                                        ),
+                                    ),
+                                _ => card()
+                                    .py_2()
+                                    .gap_0()
+                                    .flex_shrink_0()
+                                    .child(label(copy.home.could_not_reach_relay, DANGER).text_xs())
+                                    .child(label(copy.home.relay_retrying, MUTED).text_xs()),
+                            }),
+                    )
                     .child(
                         div()
                             .relative()
@@ -1254,15 +1277,27 @@ impl Orange {
                     .pt_3()
                     .border_t_1()
                     .border_color(rgb(BORDER))
-                    .child(identity(avatar_image, user_name, copy.home.signed_in_as))
-                    .child(ghost("signout", copy.home.sign_out).on_activate(
-                        cx,
-                        None,
-                        |this, _, _, cx| {
-                            this.sign_out(Some(Screen::SignedOut));
-                            cx.notify();
+                    // Nobody is signed in as "Anonymous", and there is nothing
+                    // to sign out of. The card at the top offers signing in.
+                    .child(identity(
+                        avatar_image,
+                        user_name,
+                        if signed_in {
+                            copy.home.signed_in_as.to_string()
+                        } else {
+                            copy.settings.not_signed_in.to_uppercase()
                         },
-                    )),
+                    ))
+                    .children(signed_in.then(|| {
+                        ghost("signout", copy.home.sign_out).on_activate(
+                            cx,
+                            None,
+                            |this, _, _, cx| {
+                                this.sign_out(Some(Screen::SignedOut));
+                                cx.notify();
+                            },
+                        )
+                    })),
             )
     }
 }

@@ -265,6 +265,8 @@ fn changed_or_removed_friend_urls_do_not_accept_old_results_or_backoff() {
             .len(),
         1
     );
+    assert!(friends.is_loaded("a", "new"));
+    assert!(!friends.is_loaded("a", "old"));
 }
 
 #[test]
