@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 /// Gives up if the browser leg is never completed.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// `LOGIN_TIMEOUT` is only checked between requests, so a relay that accepts a
+/// connection and never answers would otherwise hold the login open for good.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -115,10 +118,31 @@ enum PollBody {
     Unknown,
 }
 
+/// Ask once how the login is going. `None` means the relay could not answer
+/// right now, which must not end a login the person is still completing.
+async fn poll_login(http: &reqwest::Client, base: &str, state: &str) -> Result<Option<PollBody>> {
+    let response = match http
+        .get(format!("{base}/auth/poll"))
+        .query(&[("state", state)])
+        .send()
+        .await
+    {
+        // The ingress in front of the relay answers 502-504 with a page of its
+        // own while a replica is unavailable. That is not a login result.
+        Ok(response) if response.status().is_server_error() => return Ok(None),
+        Ok(response) => response,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(response.json().await?))
+}
+
 /// Run the whole login: ask the relay, open the browser, wait for the result.
 pub async fn login(server: &str) -> Result<Session> {
     let base = http_base(server);
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .context("could not prepare the login request")?;
 
     let start: StartResponse = http
         .get(format!("{base}/auth/start"))
@@ -145,15 +169,8 @@ pub async fn login(server: &str) -> Result<Session> {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        let body: PollBody = match http
-            .get(format!("{base}/auth/poll"))
-            .query(&[("state", &start.state)])
-            .send()
-            .await
-        {
-            Ok(response) => response.json().await?,
-            // A transient network blip should not end the login.
-            Err(_) => continue,
+        let Some(body) = poll_login(&http, &base, &start.state).await? else {
+            continue;
         };
 
         match body {
@@ -222,6 +239,38 @@ mod tests {
             name: "Orange User".into(),
             avatar_url: Some("https://example.com/avatar.png".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_relay_does_not_end_a_login_in_progress() {
+        // A 503 page from the ingress was parsed as the login result, so a
+        // brief outage failed a sign-in the person was still completing.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let relay = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"status\":\"waiting\"}",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request).await.unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        assert!(poll_login(&http, &base, "state").await.unwrap().is_none());
+        assert!(matches!(
+            poll_login(&http, &base, "state").await.unwrap(),
+            Some(PollBody::Waiting)
+        ));
+        relay.await.unwrap();
     }
 
     #[test]
