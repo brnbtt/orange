@@ -105,7 +105,7 @@ every stream with pasting one invite per friend, once. Someone not on the list
 is told the host is offline, which is deliberately the same answer as a host who
 genuinely is not streaming.
 
-To add friends without streaming, use **Copy my friend code** on Home. Your
+To add friends without streaming, use **Copy my code** on Home. Your
 friend copies it, clicks **Add friend**, and sends a request. Open **Requests**
 to accept or decline; acceptance adds both accounts automatically. Sent
 requests show Pending and can be cancelled. Personal codes are separate from
@@ -190,9 +190,10 @@ wasapi2src loopback=true loopback-mode=include-process-tree \
   loopback-target-pid=<game> -> opusenc -> rtpopuspay
 ```
 
-Whole-screen sharing includes system output audio, except orange's own process
-tree: the client plays short cues when a viewer arrives or leaves, and those are
-for the person hosting rather than for the people watching them. Pass
+Whole-screen sharing includes system output audio except one process tree,
+which is all Windows can leave out. That is Discord's while it is running, so
+friends in the host's call do not hear themselves echoed; otherwise it is
+orange's own, so the host's viewer cues stay with the host. Pass
 `--no-audio` to disable audio. Failure while constructing optional audio
 disables it and leaves video running; a later audio error in the shared host
 pipeline can end the session.
@@ -279,11 +280,10 @@ a committed-and-pushed version bump to unwind. `-Notes` is required: users see
 that text in the update banner.
 
 Versions are plain `MAJOR.MINOR.PATCH`. There is no `-beta` suffix, because the
-leading `0` already means "unstable" in semver and the update manifest carries
-`"channel": "beta"` separately. `.\ship.ps1` bumps the patch by default, since
-most releases are fixes; `-Minor` is for a release that adds something, and
-`-Major` is how `1.0.0` arrives once Orange is production ready. `-Version` sets
-the number outright for anything those cannot express.
+update manifest carries `"channel": "beta"` separately. `.\ship.ps1` bumps the
+patch by default, since most releases are fixes; `-Minor` is for a release that
+adds something. `-Version` sets the number outright for anything the switches
+cannot express.
 
 If the publish itself fails partway, do **not** re-run `ship.ps1` — it would
 bump the version again. Re-run the publisher directly instead; it is idempotent
@@ -307,7 +307,8 @@ the manifest back.
 ### Diagnostics
 
 Every session writes structured JSONL counters and timings to
-`%LOCALAPPDATA%\orange\diagnostics`. Nothing is uploaded. When someone reports a
+`%LOCALAPPDATA%\orange\diagnostics`. Nothing is uploaded unless the user chooses
+**Send report**. When someone reports a
 problem, ask them for those files: **Settings → Diagnostics → Open folder**.
 
 Records contain counters, timings, and build identifiers — not media, tokens,
@@ -371,7 +372,8 @@ The relay forwards signalling only. SDP and ICE pass through it; media remains
 peer to peer. The process is deliberately bounded to 512 concurrent WebSocket
 connections and 16 viewers per room. Each peer has a 64-message outbound queue;
 inbound signalling permits 256 text messages per 10 seconds, and each WebSocket
-message is capped at 64 KiB.
+message is capped at 64 KiB. A peer that sends nothing for 80 seconds, not even
+a reply to the relay's pings, is dropped.
 
 Host upload remains the practical media limit because every viewer receives a
 separate peer-to-peer stream:
@@ -382,10 +384,11 @@ separate peer-to-peer stream:
 | 60 fps | 18 Mbps | 36 Mbps | 72 Mbps | 144 Mbps |
 | 120 fps | 36 Mbps | 72 Mbps | 144 Mbps | 288 Mbps |
 
-Rooms and auth sessions are process-local memory. `deploy/azure.ps1` therefore
-pins `min-replicas = max-replicas = 1`. Deploying or restarting that one replica
-drops active rooms and signs users out. Horizontal scaling would require shared
-room and auth state; Orange makes no current multi-replica claim.
+Rooms are process-local memory. `deploy/azure.ps1` therefore pins
+`min-replicas = max-replicas = 1`. Deploying or restarting that one replica
+drops active rooms; saved sign-ins survive in Azure Table Storage. Horizontal
+scaling would require shared room state; Orange makes no current multi-replica
+claim.
 
 Public STUN (`stun.l.google.com:19302`) is configured for address discovery.
 There is no TURN configuration. Peers must establish a direct ICE path; networks
@@ -403,9 +406,8 @@ not evidence for or against the source or deployment design.
 
 The optional daily usage report setup is documented in
 [docs/operations/daily-usage-report.md](docs/operations/daily-usage-report.md).
-It reports authenticated-account and Azure storage activity, while identifying
-the anonymous download and stream-usage measurements the current deployment
-does not collect.
+It reports sign-in and account counts, anonymous relay occupancy (hosted and
+viewer time), and GitHub installer download counts.
 
 ## Gotchas
 

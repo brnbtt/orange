@@ -188,6 +188,8 @@ animation gate as the grid and logo aura.
 | `crates/orange-signal/src/protocol.rs` | Serde-tagged `Signal` protocol and relay-controlled peer routing IDs |
 | `crates/orange-signal/src/client.rs` | WebSocket tasks/channels, heartbeat, graceful-close request, task await/reap, abort fallback |
 | `crates/orange-signal/src/relay.rs` | Room codes, in-memory rooms, role rules, routing, viewer cap, queues and rate limit |
+| `crates/orange-signal/src/relay/roster.rs`, `relay/avatar.rs` | Co-viewer snapshots and profile visibility; bounded Discord avatar download and normalization |
+| `crates/orange-signal/src/usage.rs` | Anonymous room and viewer occupancy, logged per completed minute for the daily report |
 | `crates/orange-signal/src/relay_tests.rs` | The `relay.rs` test module, in a sibling file because it outgrew the module |
 | `crates/orange-signal/src/server.rs` | Axum routes, 512-connection semaphore, OAuth HTTP endpoints, `/ws` |
 | `crates/orange-signal/src/auth.rs` | Discord OAuth exchange, pending attempts, opaque sessions cached in memory over a durable store, expiration and capacities |
@@ -485,6 +487,7 @@ are named in the test that owns them.
 | `ORANGE_DIAGNOSTICS_CONTAINER` | `crates/orange-signal/src/store/diagnostics.rs` | Enables private support report uploads using the same `ORANGE_TABLE_ACCOUNT` and `ORANGE_TABLE_KEY`; provisioned as `diagnostics` by `deploy/azure.ps1` |
 | `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI` | `crates/orange-signal/src/auth.rs` | Discord OAuth. Absent leaves identity off and peers anonymous |
 | `ORANGE_GOOGLE_SITE_VERIFICATION` | `crates/orange-signal/src/server.rs` | Optional Google Search Console verification filename, served at its exact root-level path |
+| `ORANGE_USAGE_LOGS` | `crates/orange-signal/src/usage.rs` | `1` logs anonymous occupancy per minute. Set in the `Dockerfile`; absent elsewhere |
 | `PORT` | `crates/orange-relay/src/main.rs` | Listen port, injected by Container Apps. Defaults to 9000 |
 
 ## Compatibility Contracts
@@ -542,7 +545,7 @@ are named in the test that owns them.
 | Which GStreamer elements ship in the installer | `packaging/windows/stage-gstreamer.ps1` |
 | Release procedure (bump, test, commit, push, publish) | `ship.ps1` |
 | Pre-push gate | `packaging/hooks/pre-push.ps1` |
-| Continuous integration | `.github/workflows/ci.yml` |
+| Continuous integration | `.github/workflows/ci.yml`, `.github/workflows/windows.yml` |
 | Application icon or logo | `assets/` |
 | Azure single-replica deployment | `deploy/azure.ps1` |
 | Public website and live Windows download | `website/`, `deploy/website.ps1`; hosting and preview instructions in `website/README.md` |
@@ -617,17 +620,20 @@ The fast subset of the source gates runs automatically on `git push` once
 `git config core.hooksPath packaging/hooks` is set. See
 `packaging/hooks/pre-push.ps1` for what it covers and what it deliberately
 leaves to the full matrix above. `.github/workflows/ci.yml` runs the same
-subset on GitHub so the gate holds whether or not that hook is installed; it
-cannot cover `orange` or `orange-client`, which need GStreamer and Win32.
+subset on GitHub so the gate holds whether or not that hook is installed.
+`.github/workflows/windows.yml` runs the whole workspace suite on pull requests,
+covering the crates that need GStreamer and Win32.
 
 Direct PowerShell contract tests do not publish or deploy:
 
 ```powershell
 .\deploy\test-azure-script.ps1
+.\deploy\test-website-script.ps1
 .\packaging\windows\test-build-environment.ps1
 .\packaging\windows\test-installer.ps1
 .\packaging\windows\test-package-provenance.ps1
 .\packaging\windows\test-beta-publish.ps1
+.\packaging\windows\test-ship.ps1
 ```
 
 External gates are installed interactive media acceptance on required GPU
@@ -637,13 +643,14 @@ not a source-level result.
 
 ## Deployment Model And Boundaries
 
-- The public landing page is plain HTML/CSS/JavaScript in the existing release storage account's `$web` container. `deploy/website.ps1` uploads sixteen allowlisted assets, including self-hosted identity fonts and native gaming/friend-flow captures with demo data, and adds an origin-scoped Blob CORS rule. The browser resolves the latest download from the live beta manifest. Each site deploy also snapshots that manifest's public Azure installer into the HTML for failed checks or disabled JavaScript; GitHub releases are private. Normal browser downloads follow app releases automatically; redeploying refreshes the fallback snapshot. Hosting has no fixed compute charge, with storage, operations and bandwidth metered.
+- The public landing page is plain HTML/CSS/JavaScript in the existing release storage account's `$web` container. `deploy/website.ps1` uploads twenty-one allowlisted assets, including self-hosted identity fonts and native gaming/friend-flow captures with demo data, and adds an origin-scoped Blob CORS rule. The browser resolves the latest download from the live beta manifest. Each site deploy also snapshots that manifest's public Azure installer into the HTML for failed checks or disabled JavaScript; GitHub releases are private. Normal browser downloads follow app releases automatically; redeploying refreshes the fallback snapshot. Hosting has no fixed compute charge, with storage, operations and bandwidth metered.
 - Azure is deliberately pinned to one always-on replica in `deploy/azure.ps1`.
 - Sessions are durable in Azure Table Storage, so a deploy no longer signs users out. Memory is a read-through cache in front of it; the store is consulted only on a miss. Login and durable restoration share the same 4,096-entry eviction policy; replacing a cached token neither evicts another entry nor renews its original expiration.
 - Rooms and pending OAuth attempts are still in memory. A revision switch, deploy, or restart interrupts every active room. There is no horizontal-scaling claim: rooms are per-process, so two replicas behind one ingress could put host and viewer on different instances.
-- Unreachable session storage degrades rather than fails: a lookup returns nothing but is never treated as proof that a session is absent, and a login that cannot be persisted still succeeds for the life of the process.
+- Unreachable session storage degrades rather than fails: a failed lookup leaves a WebSocket peer anonymous and answers HTTP requests with 503, never as proof that a session is absent, and a login that cannot be persisted still succeeds for the life of the process.
 - The process accepts at most 512 concurrent WebSocket connections and each room accepts at most 16 viewers.
-- Each peer has a 64-message outbound queue. Inbound signalling permits 256 text messages per 10-second fixed window; WebSocket messages cap at 64 KiB.
+- Each peer has a 64-message outbound queue. Inbound signalling permits 256 text messages per 10-second fixed window; WebSocket messages and frames cap at 64 KiB. The relay pings every 25 seconds and drops a peer after 80 seconds without any frame, so a host that vanished stops being listed.
+- Only SDP and ICE are routed between peers. Every other message type is the relay's own and is ignored when a peer sends it.
 - Auth memory is bounded to 1,024 pending attempts and 4,096 cached sessions, with 10-minute pending and 30-day session lifetimes. The session bound is a cache limit, not a user limit: eviction drops the memory copy and the row survives.
 - Presence uses bounded HTTP long-polls independently of the 512 streaming WebSocket permits. Up to 512 presence waits may be idle; the 32 social I/O permits still bound authentication and relationship reads. Updated clients renew a completed wait immediately, with 15-second retry/legacy fallback. Discovery latency includes the 250 ms room check, HTTP/storage latency and the client's 500 ms UI tick.
 - Direct ICE and public Google STUN are configured; no TURN configuration exists, so TURN-required networks are unsupported.

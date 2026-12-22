@@ -3,10 +3,8 @@
 #   .\ship.ps1 -Notes "Fixes audio dropping out when the game loses focus."
 #   .\ship.ps1 -Minor -Notes "Adds a settings screen."
 #
-# Versions are plain MAJOR.MINOR.PATCH. The leading 0 already says "not
-# production ready" in semver, so there is no -beta suffix duplicating it; the
-# update manifest carries the channel instead. 1.0.0 is where this arrives, not
-# a change of scheme.
+# Versions are plain MAJOR.MINOR.PATCH, with no -beta suffix: the update
+# manifest carries the channel instead.
 #
 # Order matters. Everything that can fail cheaply runs before anything mutates
 # the repo, so a failure never leaves you with a committed-and-pushed version

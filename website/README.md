@@ -25,7 +25,7 @@ HTML recreations of the app or images from the early concept boards. See
 `screenshots/README.md` for capture provenance. Screenshots link to their full
 resolution, and the page labels their demo data explicitly.
 Demo content uses gaming handles and original FPS, racing, and RPG scenes.
-The 1.0 walkthrough distinguishes room codes from personal friend codes and
+The walkthrough distinguishes room codes from personal friend codes and
 shows request confirmation, acceptance, and joining an accepted friend's stream.
 
 ## Hosting and cost
