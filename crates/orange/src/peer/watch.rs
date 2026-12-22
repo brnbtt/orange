@@ -3,6 +3,7 @@ use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::connection::{ConnectionEvent, ConnectionFailure};
 use crate::media_diagnostics::{
@@ -37,6 +38,31 @@ const WATCH_ENDED: &str = "[watch-status] ended";
 /// Who this stream belongs to, so the client can offer to keep them as a friend.
 /// A separate marker from `[watch-status]`, which the client matches whole.
 const WATCH_HOST: &str = "[watch-host]";
+
+/// How long to wait for the host's offer after joining its room.
+///
+/// A host that cannot set a viewer up has no message to say so, and the viewer
+/// used to wait on "Exchanging stream details" for good. The offer needs no
+/// capture, encoder or address lookup to finish first, so what can hold it up
+/// is the host's session loop, which handles one thing at a time: detaching
+/// viewers who just left (up to a second for each of their two branches),
+/// moving a followed game's capture and audio to another window, and starting
+/// the shared pipeline for an earlier viewer. Each takes seconds on a loaded
+/// machine, and a lossy link can add several more while TCP retransmits.
+/// Thirty seconds clears those added together; ending a join that would have
+/// worked is worse than a longer wait for one that would not. For scale, an
+/// offer took about 0.1 s on one machine, idle or with its GPU saturated.
+const HOST_OFFER_LIMIT: Duration = Duration::from_secs(30);
+const HOST_OFFER_MISSING: &str =
+    "the host did not send the stream details in time; try joining again";
+
+/// Resolves at `deadline`, or never without one.
+async fn offer_overdue(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
 
 fn enable_incoming_video_nack(bin: &gst::Element) {
     bin.connect("on-new-transceiver", false, move |values| {
@@ -121,6 +147,15 @@ async fn stop_watch_receive_pipeline(
 
 /// Viewer: join a stream by code.
 pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<()> {
+    run_watch_with_offer_limit(code, url, output, HOST_OFFER_LIMIT).await
+}
+
+async fn run_watch_with_offer_limit(
+    code: &str,
+    url: &str,
+    output: Output,
+    offer_limit: Duration,
+) -> Result<()> {
     // Keep the unique owner outside every callback and declare it before the
     // pipeline so explicit Null teardown precedes HWND destruction.
     let (playback_owner, output) = match output {
@@ -361,6 +396,8 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
         // After it, we are in the room, and the only thing the relay has left to
         // tell us is that the host is gone.
         let mut joined = false;
+        let mut offer_received = false;
+        let mut offer_deadline: Option<tokio::time::Instant> = None;
         loop {
             if let Some(enabled) = viewer_overlay
                 .as_ref()
@@ -368,8 +405,10 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
             {
                 let _ = client.outgoing.send(Signal::ShareViewerProfile { enabled });
             }
+            // Biased so an offer that is already here wins over the deadline.
             let signal = if let Some(playback) = &viewer_playback {
                 tokio::select! {
+                    biased;
                     Some(error) = bus_errors.recv() => {
                         if !playback.is_alive() {
                             break;
@@ -384,11 +423,20 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
                         Err(_) if !playback.is_alive() => break,
                         Err(_) => continue,
                     },
+                    () = offer_overdue(offer_deadline) => {
+                        if !playback.is_alive() {
+                            break;
+                        }
+                        connection_failed(Some(playback), ConnectionFailure::Negotiation);
+                        anyhow::bail!(HOST_OFFER_MISSING)
+                    }
                 }
             } else {
                 tokio::select! {
+                    biased;
                     Some(error) = bus_errors.recv() => anyhow::bail!(error.message),
                     signal = client.incoming.recv() => signal,
+                    () = offer_overdue(offer_deadline) => anyhow::bail!(HOST_OFFER_MISSING),
                 }
             };
             let Some(signal) = signal else {
@@ -404,6 +452,9 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
             handle_watch_diagnostic_signal(&signal);
             match signal {
                 Signal::Sdp { kind, sdp, .. } if kind == "offer" => {
+                    // From here ICE and DTLS report their own failures.
+                    offer_received = true;
+                    offer_deadline = None;
                     if let Some(playback) = &viewer_playback {
                         playback.connection_event(ConnectionEvent::SdpOfferReceived);
                     }
@@ -444,6 +495,11 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
                 Signal::Ice {
                     mline, candidate, ..
                 } => {
+                    // A candidate ahead of the offer means the host is still
+                    // setting this viewer up, so start the wait again.
+                    if let Some(deadline) = &mut offer_deadline {
+                        *deadline = tokio::time::Instant::now() + offer_limit;
+                    }
                     add_remote_candidate(&bin, mline, candidate, &ice_diagnostics);
                 }
                 Signal::StreamInfo {
@@ -452,6 +508,9 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
                     host_avatar,
                     ..
                 } => {
+                    if !joined && !offer_received {
+                        offer_deadline = Some(tokio::time::Instant::now() + offer_limit);
+                    }
                     joined = true;
                     // The name first, so the stage change that follows
                     // paints with it rather than a frame later.
@@ -680,6 +739,142 @@ mod tests {
         });
 
         assert!(result.unwrap_err().to_string().contains(SIGNALLING_LOST));
+    }
+
+    async fn hosting_client(url: &str) -> (orange_signal::SignalClient, String) {
+        let mut host = connect(url).await.unwrap();
+        host.outgoing
+            .send(Signal::Host {
+                visible_to: Vec::new(),
+            })
+            .unwrap();
+        let Some(Signal::Hosting { code, .. }) = host.incoming.recv().await else {
+            panic!("the relay did not open a room");
+        };
+        (host, code)
+    }
+
+    #[test]
+    fn a_host_that_never_sends_an_offer_ends_the_join_with_a_failure() {
+        // A host that could not set a viewer up only logged it. The viewer
+        // stayed on "Exchanging stream details" until the person gave up.
+        if crate::test_support::run_in_bounded_subprocess(
+            "ORANGE_TEST_MISSING_OFFER_CHILD",
+            "peer::watch::tests::a_host_that_never_sends_an_offer_ends_the_join_with_a_failure",
+        ) {
+            return;
+        }
+        gst::init().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        // This child runs only this test, so nothing else reads the variable.
+        std::env::set_var("APPDATA", profile.path());
+        let (url, _relay) = crate::peer::test_relay();
+        let owner = crate::window::PlaybackWindow::spawn_connecting(
+            "orange missing offer test",
+            crate::window::PlaybackProfile::FriendViewer { cascade: 0 },
+        )
+        .unwrap();
+        let playback = owner.handle();
+        let limit = Duration::from_millis(500);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (result, waited) = runtime.block_on(async {
+            let (_host, code) = hosting_client(&url).await;
+            let started = std::time::Instant::now();
+            let result =
+                run_watch_with_offer_limit(&code, &url, Output::Window(owner), limit).await;
+            (result, started.elapsed())
+        });
+
+        assert!(result.unwrap_err().to_string().contains(HOST_OFFER_MISSING));
+        assert!(waited >= limit, "gave up after {waited:?}");
+        assert_eq!(
+            playback.connection_stage(),
+            Some(crate::connection::ConnectionStage::Failed(
+                ConnectionFailure::Negotiation
+            ))
+        );
+    }
+
+    #[test]
+    fn a_join_that_is_still_making_progress_outlives_the_offer_limit() {
+        // The limit is for a silent host. One that is still sending candidates,
+        // or has sent its offer, must not be cut off however slow it is.
+        if crate::test_support::run_in_bounded_subprocess(
+            "ORANGE_TEST_SLOW_OFFER_CHILD",
+            "peer::watch::tests::a_join_that_is_still_making_progress_outlives_the_offer_limit",
+        ) {
+            return;
+        }
+        gst::init().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        // This child runs only this test, so nothing else reads the variable.
+        std::env::set_var("APPDATA", profile.path());
+        let (url, _relay) = crate::peer::test_relay();
+        let output = profile.path().join("watch.mkv").display().to_string();
+        let offer = {
+            let pipeline = gst::Pipeline::new();
+            let sender = make_webrtcbin("slow-offer").unwrap();
+            pipeline.add(&sender).unwrap();
+            sender.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>(
+                "add-transceiver",
+                &[
+                    &gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly,
+                    &Some(crate::webrtc::rtp_caps(crate::pipeline::Codec::H265, 60)),
+                ],
+            );
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let promise = gst::Promise::with_change_func(move |reply| {
+                let offer = reply.unwrap().unwrap().value("offer").unwrap();
+                let offer = offer.get::<gst_webrtc::WebRTCSessionDescription>().unwrap();
+                let _ = send.send(offer.sdp().as_text().unwrap());
+            });
+            sender.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
+            let offer = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            pipeline.set_state(gst::State::Null).unwrap();
+            offer
+        };
+        let limit = Duration::from_millis(400);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (mut host, code) = hosting_client(&url).await;
+            let session = run_watch_with_offer_limit(&code, &url, Output::File(output), limit);
+            tokio::pin!(session);
+            let slow_host = async {
+                let Some(Signal::ViewerJoined { peer, .. }) = host.incoming.recv().await else {
+                    panic!("the viewer did not join");
+                };
+                for _ in 0..8 {
+                    tokio::time::sleep(limit / 4).await;
+                    host.outgoing
+                        .send(Signal::Ice {
+                            peer: peer.clone(),
+                            mline: 0,
+                            candidate: "candidate:1 1 udp 2122252543 127.0.0.1 9 typ host".into(),
+                        })
+                        .unwrap();
+                }
+                host.outgoing
+                    .send(Signal::Sdp {
+                        peer,
+                        kind: "offer".into(),
+                        sdp: offer,
+                    })
+                    .unwrap();
+                while !matches!(
+                    host.incoming.recv().await,
+                    Some(Signal::Sdp { kind, .. }) if kind == "answer"
+                ) {}
+                tokio::time::sleep(limit * 2).await;
+            };
+            tokio::select! {
+                result = &mut session => panic!("the join was cut off: {result:?}"),
+                () = slow_host => {}
+            }
+            // Ending the room lets the session tear its pipeline down.
+            host.close().await;
+            session.await.unwrap();
+        });
     }
 
     #[test]
