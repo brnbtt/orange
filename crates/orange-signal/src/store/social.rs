@@ -16,24 +16,25 @@ impl TableStore {
         let response = self
             .request(Method::GET, &self.social_path(partition, key))?
             .send()
-            .await?;
+            .await
+            .map_err(anonymous)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let response = response.error_for_status()?;
+        let response = response.error_for_status().map_err(anonymous)?;
         let etag = response
             .headers()
             .get("etag")
             .context("table response has no ETag")?
             .to_str()?
             .to_string();
-        Ok(Some((response.json().await?, etag)))
+        Ok(Some((response.json().await.map_err(anonymous)?, etag)))
     }
 
     pub(crate) async fn put_profile(&self, identity: &Identity) -> Result<()> {
         self.request(Method::PUT, &self.social_path("profile", &identity.id))?
             .json(&json!({"PartitionKey":"profile", "RowKey":identity.id, "Data":serde_json::to_string(identity)?}))
-            .send().await?.error_for_status()?;
+            .send().await.map_err(anonymous)?.error_for_status().map_err(anonymous)?;
         Ok(())
     }
 
@@ -69,14 +70,14 @@ impl TableStore {
                 .header("If-Match", etag),
             None => self.request(Method::POST, &self.table)?,
         };
-        let response = request.json(&body).send().await?;
+        let response = request.json(&body).send().await.map_err(anonymous)?;
         if matches!(
             response.status(),
             StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
         ) {
             return Ok(false);
         }
-        response.error_for_status()?;
+        response.error_for_status().map_err(anonymous)?;
         Ok(true)
     }
 
@@ -90,14 +91,14 @@ impl TableStore {
             for _ in 0..32 {
                 let response = self.request(Method::GET, &format!("{}()", self.table))?
                     .query(&[("$filter", format!("PartitionKey eq 'friendship' and (SenderId eq '{id}' or RecipientId eq '{id}')")), ("$top", "256".into())])
-                    .query(&continuation).send().await?.error_for_status()?;
+                    .query(&continuation).send().await.map_err(anonymous)?.error_for_status().map_err(anonymous)?;
                 continuation.clear();
                 for (header, parameter) in [("x-ms-continuation-NextPartitionKey", "NextPartitionKey"), ("x-ms-continuation-NextRowKey", "NextRowKey")] {
                     if let Some(value) = response.headers().get(header) {
                         continuation.push((parameter.into(), value.to_str()?.to_string()));
                     }
                 }
-                let body: Value = response.json().await?;
+                let body: Value = response.json().await.map_err(anonymous)?;
                 for row in body["value"].as_array().context("table query has no entity list")? {
                     result.push(decode(row)?);
                 }
@@ -115,6 +116,7 @@ fn decode<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T> {
             .as_str()
             .context("table entity has no social data")?,
     )
+    .map_err(unreadable)
     .context("invalid social entity")
 }
 

@@ -19,11 +19,6 @@ struct ClientRow {
     last_seen_day: String,
 }
 
-/// Row addresses contain the account id, and reqwest prints the address.
-fn anonymous(error: reqwest::Error) -> reqwest::Error {
-    error.without_url()
-}
-
 impl TableStore {
     #[cfg(test)]
     pub(crate) fn for_test(endpoint: &str) -> Self {
