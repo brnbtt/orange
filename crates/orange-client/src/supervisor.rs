@@ -600,20 +600,32 @@ impl Supervisor {
         Ok(command)
     }
 
-    /// Start an ordinary friend-viewer playback session.
-    pub fn watch(code: &str, server: &str, cascade: usize) -> Result<Self> {
-        Self::playback(code, server, cascade, "friend")
+    /// Start an ordinary friend-viewer playback session, in the language the
+    /// client is showing.
+    pub fn watch(
+        code: &str,
+        server: &str,
+        cascade: usize,
+        locale: crate::i18n::Locale,
+    ) -> Result<Self> {
+        Self::spawn(Self::watch_command(code, server, cascade, locale)?)
     }
 
-    fn playback(code: &str, server: &str, cascade: usize, profile: &str) -> Result<Self> {
+    fn watch_command(
+        code: &str,
+        server: &str,
+        cascade: usize,
+        locale: crate::i18n::Locale,
+    ) -> Result<Command> {
         let mut command = orange_command()?;
         command
             .arg("watch")
             .args(["--code", code])
             .args(["--server", server])
             .args(["--cascade", &(cascade % 6).to_string()])
-            .args(["--profile", profile]);
-        Self::spawn(command)
+            .args(["--profile", "friend"])
+            .args(["--language", locale.as_str()]);
+        Ok(command)
     }
 
     fn spawn(mut command: Command) -> Result<Self> {
@@ -1122,6 +1134,30 @@ mod tests {
             .collect();
         let index = args.iter().position(|arg| arg == "--scale").unwrap();
         assert_eq!(args[index + 1], "1920x1080");
+    }
+
+    #[test]
+    fn a_viewer_is_told_the_language_the_client_is_using() {
+        // The viewer is another process and cannot see the choice in
+        // Settings. Left to itself it would follow Windows instead.
+        for (locale, tag) in crate::i18n::Locale::ALL.into_iter().zip(["en", "pt-BR"]) {
+            let command =
+                Supervisor::watch_command("ABC-234", "ws://127.0.0.1:9000/ws", 7, locale).unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args[0], "watch");
+            for (flag, value) in [
+                ("--language", tag),
+                ("--code", "ABC-234"),
+                ("--cascade", "1"),
+                ("--profile", "friend"),
+            ] {
+                let index = args.iter().position(|arg| arg == flag).unwrap();
+                assert_eq!(args[index + 1], value);
+            }
+        }
     }
 
     #[test]
