@@ -27,6 +27,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const CONNECTION_CAPACITY: usize = 512;
+const MAX_SIGNAL_BYTES: usize = 64 * 1024;
 static CONNECTIONS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(CONNECTION_CAPACITY)));
 
@@ -287,12 +288,16 @@ async fn auth_callback(
         return auth_page("Discord sign-in failed", "Discord did not return a code.");
     };
 
-    match app.auth.complete(&state, &code).await {
-        Ok(_) => auth_page(
+    // Closing the tab cancels this handler. On its own task the exchange still
+    // finishes, so the desktop is not left polling an attempt that nobody will
+    // complete and the session is still written to storage.
+    let completion = tokio::spawn(async move { app.auth.complete(&state, &code).await });
+    match completion.await {
+        Ok(Ok(_)) => auth_page(
             "Signed in to Orange",
             "You can close this tab and return to the desktop app.",
         ),
-        Err(_) => auth_page(
+        _ => auth_page(
             "Discord sign-in failed",
             "Return to Orange and start sign-in again.",
         ),
@@ -726,7 +731,10 @@ fn ws_upgrade_with_limit(
     let Ok(permit) = connections.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    ws.max_message_size(64 * 1024)
+    // The message limit alone is checked after a frame has been buffered, and
+    // frames default to 16 MiB.
+    ws.max_message_size(MAX_SIGNAL_BYTES)
+        .max_frame_size(MAX_SIGNAL_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             handle_socket(socket, app, usage).await;
