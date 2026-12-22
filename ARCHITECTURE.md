@@ -700,5 +700,5 @@ not a source-level result.
 - Only SDP and ICE are routed between peers. Every other message type is the relay's own and is ignored when a peer sends it.
 - Auth memory is bounded to 1,024 pending attempts and 4,096 cached sessions, with 10-minute pending and 30-day session lifetimes. The session bound is a cache limit, not a user limit: eviction drops the memory copy and the row survives.
 - Presence uses bounded HTTP long-polls independently of the 512 streaming WebSocket permits. Up to 512 presence waits may be idle; the 32 social I/O permits still bound authentication and relationship reads. Updated clients renew a completed wait immediately, with 15-second retry/legacy fallback. Discovery latency includes the 250 ms room check, HTTP/storage latency and the client's 500 ms UI tick.
-- Direct ICE and public Google STUN are configured; no TURN configuration exists, so TURN-required networks are unsupported.
+- Direct ICE and public Google STUN are configured, the latter also for the viewer's connection checks (`network_trouble.rs`); no TURN configuration exists, so TURN-required networks are unsupported.
 - HTTPS host restrictions constrain download origin and the manifest SHA-256 detects corruption, but neither authenticates the publisher if the origin or manifest is compromised. Production promotion remains blocked on a trusted Authenticode certificate.

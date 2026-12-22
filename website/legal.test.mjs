@@ -30,6 +30,7 @@ test('privacy page describes actual data flows and current retention behavior', 
     'These totals include people who are not signed in',
     'Signing out does not delete it',
     'Hide from co-viewers',
+    'normally one every five seconds and up to four a second',
   ]) {
     assert.ok(privacy.toLowerCase().includes(statement.toLowerCase()), `privacy page missing: ${statement}`);
   }

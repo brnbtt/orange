@@ -170,6 +170,7 @@ fn sanitize_record(record: &Value) -> Option<Value> {
             | "playout-correction"
             | "playout-recovery"
             | "capture-interval"
+            | "network-trouble"
             | "pipeline-eos"
             | "pipeline-latency-recalculated"
             | "operation-started"
@@ -389,6 +390,13 @@ fn clean_payload(value: &Value, key: &str, depth: usize) -> Option<Value> {
                         | "requested_us"
                         | "applied_us"
                         | "unavailable"
+                        | "state"
+                        | "lost"
+                        | "behind_ms"
+                        | "troubled_seconds"
+                        | "line_checks"
+                        | "line_troubled"
+                        | "line_normal_ms"
                 ) {
                     if let Some(value) = clean_payload(value, key, depth + 1) {
                         safe.insert(key.clone(), value);
@@ -438,6 +446,7 @@ fn clean_payload(value: &Value, key: &str, depth: usize) -> Option<Value> {
                         | "network-failed"
                         | "playback-failed"
                 ),
+                "state" => matches!(text.as_str(), "none" | "unclear" | "viewer"),
                 "encoding" => matches!(text.as_str(), "H264" | "H265" | "AV1" | "OPUS"),
                 "operation" | "element" | "factory" => {
                     !text.is_empty()
@@ -632,11 +641,28 @@ mod tests {
                 "capture-interval",
                 json!({"requested_us":4166,"applied_us":null}),
             ),
+            (
+                "network-trouble",
+                json!({"state":"viewer","lost":12,"behind_ms":85,"troubled_seconds":3,"line_checks":4,"line_troubled":3,"line_normal_ms":18}),
+            ),
+            (
+                "network-trouble",
+                json!({"state":"unclear","lost":0,"behind_ms":null,"troubled_seconds":3,"line_checks":0,"line_troubled":0,"line_normal_ms":null}),
+            ),
+            ("network-trouble", json!({"state":"none","lost":0})),
         ];
         for (event, payload) in kept {
             let safe = sanitize_record(&record(1, event, payload.clone())).unwrap();
             assert_eq!(safe["payload"], payload, "{event}");
         }
+
+        let safe = sanitize_record(&record(
+            1,
+            "network-trouble",
+            json!({"state":"private","lost":1,"server":"203.0.113.8:19302"}),
+        ))
+        .unwrap();
+        assert_eq!(safe["payload"], json!({"lost":1}));
 
         let source = include_str!("../../../orange/src/capture_interval.rs");
         for reason in CAPTURE_INTERVAL_REASONS {

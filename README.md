@@ -390,7 +390,10 @@ drops active rooms; saved sign-ins survive in Azure Table Storage. Horizontal
 scaling would require shared room state; Orange makes no current multi-replica
 claim.
 
-Public STUN (`stun.l.google.com:19302`) is configured for address discovery.
+Public STUN (`stun.l.google.com:19302`) is configured for address discovery. A
+viewer also times small requests to it while watching, one every five seconds
+and up to four a second during trouble, to tell whether its own connection is
+what holds the stream back.
 There is no TURN configuration. Peers must establish a direct ICE path; networks
 that require TURN are currently unsupported.
 
