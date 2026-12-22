@@ -12,12 +12,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetDC, GetPixel, MonitorFromRect, ReleaseDC, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, IsWindowVisible, SendMessageTimeoutW, GWL_EXSTYLE, HTCLIENT,
-    SMTO_ABORTIFHUNG, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_NCHITTEST, WS_EX_TOPMOST,
+    GetClientRect, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetWindowPos, GUITHREADINFO,
+    GUI_INMOVESIZE, GWL_EXSTYLE, HTCLIENT, SC_MOVE, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOZORDER,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_NCHITTEST, WM_SYSCOMMAND, WS_EX_TOPMOST,
 };
 
 fn hidden_window(title: &str) -> PlaybackWindow {
@@ -736,4 +741,229 @@ fn shutdown_policy_fails_fast_on_every_unresolved_native_outcome() {
         shutdown_policy(&WorkerFinish::ThreadWaitFailed(6)),
         ShutdownPolicy::Abort
     );
+}
+
+fn window_rect(hwnd: HWND) -> RECT {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();
+    rect
+}
+
+fn send(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> usize {
+    let mut result = 0;
+    let delivered = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            message,
+            WPARAM(wparam),
+            LPARAM(lparam),
+            SMTO_ABORTIFHUNG,
+            2_000,
+            Some(&mut result),
+        )
+    };
+    assert_ne!(delivered.0, 0, "message {message:#x} was not handled");
+    result
+}
+
+fn packed(x: i32, y: i32) -> isize {
+    ((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize
+}
+
+fn move_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+}
+
+#[test]
+fn the_first_frame_does_not_move_a_joining_window_the_viewer_placed() {
+    // The first source size used to put the window back where it opened, so
+    // one dragged to a second monitor while joining jumped home when the
+    // video started.
+    let owner = hidden_window("orange placed while joining test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    let opened = window_rect(hwnd);
+    let (w, h) = (opened.right - opened.left, opened.bottom - opened.top);
+    let placed = (opened.left - 90, opened.top - 40);
+    move_window(hwnd, placed.0, placed.1, w, h);
+    // Sent, not posted, so it has been handled by the next line.
+    send(hwnd, super::ASPECT_MESSAGE, 1920, 1080);
+    let after = window_rect(hwnd);
+    assert!(
+        (after.left - placed.0).abs() <= 2 && (after.top - placed.1).abs() <= 2,
+        "placed at {placed:?}, video moved it to ({}, {})",
+        after.left,
+        after.top
+    );
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn reaching_a_resize_edge_lets_go_of_the_control_under_it() {
+    // The edges answer the hit test themselves, so a pointer leaving across
+    // one used to leave the last control lit and its slider or list open.
+    let owner = hidden_window("orange resize edge hover test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    handle.overlay().lock().unwrap().hover_for_tests();
+    assert!(handle.overlay().lock().unwrap().hovered());
+    let rect = window_rect(hwnd);
+    let middle = (rect.top + rect.bottom) / 2;
+    send(hwnd, WM_NCHITTEST, 0, packed(rect.right - 1, middle));
+    assert!(!handle.overlay().lock().unwrap().hovered());
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn a_hit_test_without_pointer_movement_does_not_wake_the_controls() {
+    // Any program calling WindowFromPoint sends WM_NCHITTEST. A tool that
+    // polls it kept the controls and the cursor on screen for good.
+    let owner = hidden_window("orange repeated hit test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    {
+        let mut overlay = handle.overlay().lock().unwrap();
+        overlay.video = (1920, 1080);
+        overlay.animations_enabled = false;
+    }
+    let rect = window_rect(hwnd);
+    let point = packed((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    send(hwnd, WM_NCHITTEST, 0, point);
+    assert!(handle.overlay().lock().unwrap().visible(), "real movement");
+    handle.overlay().lock().unwrap().idle_for_tests();
+    assert!(!handle.overlay().lock().unwrap().visible());
+    send(hwnd, WM_NCHITTEST, 0, point);
+    assert!(!handle.overlay().lock().unwrap().visible(), "same point");
+    send(hwnd, WM_NCHITTEST, 0, point + 1);
+    assert!(handle.overlay().lock().unwrap().visible(), "moved again");
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn a_scaling_or_resolution_change_keeps_fullscreen_covering_the_monitor() {
+    // Windows suggests a proportionally scaled rectangle, which is wrong for
+    // a window whose size is the monitor's; and nothing followed a changed
+    // resolution at all.
+    let owner = hidden_window("orange fullscreen display change test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    send(hwnd, WM_KEYDOWN, VK_F11.0 as usize, 0);
+    let monitor = window_rect(hwnd);
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as usize;
+    let suggested = RECT {
+        left: monitor.left + 50,
+        top: monitor.top + 50,
+        right: monitor.right - 200,
+        bottom: monitor.bottom - 200,
+    };
+    send(
+        hwnd,
+        WM_DPICHANGED,
+        dpi | (dpi << 16),
+        &suggested as *const RECT as isize,
+    );
+    assert_eq!(window_rect(hwnd), monitor);
+    move_window(hwnd, monitor.left, monitor.top, 640, 360);
+    send(hwnd, WM_DISPLAYCHANGE, 32, packed(1920, 1080));
+    assert_eq!(window_rect(hwnd), monitor);
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn leaving_fullscreen_returns_to_a_monitor_that_still_exists() {
+    // Unplugging the display the window came from left the saved bounds
+    // pointing at nothing, and Escape sent the window off screen.
+    let owner = hidden_window("orange fullscreen lost monitor test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    move_window(hwnd, 30_000, 30_000, 640, 360);
+    send(hwnd, WM_KEYDOWN, VK_F11.0 as usize, 0);
+    send(hwnd, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+    let after = window_rect(hwnd);
+    let monitor = unsafe { MonitorFromRect(&after, MONITOR_DEFAULTTONULL) };
+    assert!(!monitor.is_invalid(), "restored off screen to {after:?}");
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn resizing_the_joining_window_does_not_blank_it_between_frames() {
+    // Every size change erased the client to the class brush before the next
+    // frame was drawn, which flickered while dragging an edge.
+    let owner = hidden_window("orange joining erase test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    handle.begin_connection();
+    handle.reveal();
+    assert!(wait_until_visible(hwnd.0 as isize));
+    assert!(handle.is_responsive());
+    let client = window_rect(hwnd);
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+    let (x, y) = super::connection_surface::accent_probe(
+        (client.right - client.left) as u32,
+        (client.bottom - client.top) as u32,
+        dpi,
+    );
+    let dc = unsafe { GetDC(Some(hwnd)) };
+    assert_eq!(send(hwnd, WM_ERASEBKGND, dc.0 as usize, 0), 1);
+    let pixel = unsafe { GetPixel(dc, x, y) }.0;
+    unsafe { ReleaseDC(Some(hwnd), dc) };
+    assert!(super::connection_surface::is_lit(
+        (pixel & 0xff) as u8,
+        ((pixel >> 8) & 0xff) as u8,
+        ((pixel >> 16) & 0xff) as u8,
+    ));
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn shutdown_ends_a_window_drag_instead_of_waiting_for_it() {
+    // Windows runs its own message loop while a window is dragged. The
+    // shutdown event was not seen until the button came up, and after five
+    // seconds the owner aborted the whole process.
+    let mut owner = hidden_window("orange shutdown during drag test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    handle.reveal();
+    assert!(wait_until_visible(hwnd.0 as isize));
+    assert!(handle.is_responsive());
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_SYSCOMMAND,
+            WPARAM(SC_MOVE as usize),
+            LPARAM(0),
+        )
+    }
+    .unwrap();
+    let moving = || {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+            && info.flags.contains(GUI_INMOVESIZE)
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !moving() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(moving(), "the move loop never started");
+    let started = Instant::now();
+    let finish = owner.try_shutdown_worker(Duration::from_secs(2));
+    if finish != WorkerFinish::Joined(Ok(())) {
+        // Let the window go before failing, so Drop does not abort the run.
+        send(hwnd, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_KEYDOWN,
+                WPARAM(VK_ESCAPE.0 as usize),
+                LPARAM(0),
+            );
+        }
+        owner.try_shutdown_worker(Duration::from_secs(5));
+    }
+    assert_eq!(finish, WorkerFinish::Joined(Ok(())));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }

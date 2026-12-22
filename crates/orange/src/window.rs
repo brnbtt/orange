@@ -105,6 +105,7 @@ const REVEAL_MESSAGE: u32 = WM_APP + 1;
 const ASPECT_MESSAGE: u32 = WM_APP + 2;
 const CONNECTION_MESSAGE: u32 = WM_APP + 3;
 const PIN_MESSAGE: u32 = WM_APP + 4;
+const SHUTDOWN_MESSAGE: u32 = WM_APP + 5;
 const WORKER_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -379,6 +380,16 @@ impl PlaybackWindow {
                 "[window] failed to signal shutdown event: {error}"
             );
         }
+        // The event wakes our own message loop. While the window is being
+        // dragged Windows runs its loop instead, which only sees messages.
+        let _ = self.handle.with_hwnd(|hwnd| unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                SHUTDOWN_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        });
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);

@@ -10,7 +10,7 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, MAX_PATH, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_UPDATENOW,
+    RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INTERNALPAINT, RDW_INVALIDATE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -220,6 +220,10 @@ pub fn list_windows() -> Result<Vec<CaptureTarget>> {
 }
 
 /// Ask an idle window to produce a fresh WGC frame for a late-joining viewer.
+///
+/// Only marks it for painting. `RDW_UPDATENOW` waited for the other process to
+/// paint, so a game that had stopped answering messages held up the host's
+/// event loop, and with it every viewer, for as long as it hung.
 pub fn request_redraw(hwnd: isize) {
     if hwnd == 0 {
         return;
@@ -229,7 +233,54 @@ pub fn request_redraw(hwnd: isize) {
             Some(HWND(hwnd as *mut _)),
             None,
             None,
-            RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_FRAME | RDW_ALLCHILDREN,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    #[test]
+    fn a_hung_window_does_not_hold_up_the_redraw_request() {
+        // The host asks for a redraw when a viewer joins, and a game that is
+        // loading may not be answering messages.
+        let (ready, window) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("orange hung window test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            ready.send(hwnd.0 as isize).unwrap();
+            // Never pumps messages until released.
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            DestroyWindow(hwnd).unwrap();
+        });
+        let hwnd = window.recv().unwrap();
+        let started = Instant::now();
+        request_redraw(hwnd);
+        let took = started.elapsed();
+        release.send(()).ok();
+        owner.join().unwrap();
+        assert!(took < Duration::from_millis(500), "blocked for {took:?}");
     }
 }

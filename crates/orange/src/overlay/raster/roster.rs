@@ -10,6 +10,10 @@ const LIST_WIDTH: f32 = 224.0;
 const LIST_HEADER: f32 = 30.0;
 const LIST_ROW: f32 = 25.0;
 const NAME_ACTION: f32 = 52.0;
+/// The left edge everything in the list shares: title, avatars and action.
+const LIST_INSET: f32 = 16.0;
+const LIST_AVATAR: f32 = 16.0;
+const LIST_NAME: f32 = LIST_INSET + LIST_AVATAR + 7.0;
 const GAP: f32 = 8.0;
 const CHIP_TOP: f32 = MARGIN + BUTTON + GAP;
 
@@ -128,7 +132,7 @@ pub(super) fn render(
                 text::draw(
                     pixmap,
                     tx,
-                    h / 2.0 + text::cap_height(size) / 2.0,
+                    h / 2.0 + text::cap_height(size, Weight::Semibold) / 2.0,
                     &label,
                     size,
                     Weight::Semibold,
@@ -176,6 +180,7 @@ pub(super) fn render(
                 panel_width * raster_scale,
                 h * raster_scale,
                 CONTROL_RADIUS * raster_scale,
+                raster_scale,
                 alpha,
             );
             let draw_label = |pixmap: &mut Pixmap, x: f32, y: f32, label: &str, weight, tint| {
@@ -191,7 +196,7 @@ pub(super) fn render(
             };
             draw_label(
                 pixmap,
-                12.0,
+                LIST_INSET,
                 20.0,
                 "Watching with you",
                 Weight::Semibold,
@@ -199,31 +204,48 @@ pub(super) fn render(
             );
             for row in 0..display_rows {
                 let cy = LIST_HEADER + (row as f32 + 0.5) * LIST_ROW - 3.0;
-                let baseline = cy + text::cap_height(LABEL) / 2.0;
+                let baseline = cy + text::cap_height(LABEL, Weight::Regular) / 2.0;
                 if n == 0 {
-                    draw_label(pixmap, 12.0, baseline, "Just you", Weight::Regular, CREAM);
+                    draw_label(
+                        pixmap,
+                        LIST_INSET,
+                        baseline,
+                        "Just you",
+                        Weight::Regular,
+                        CREAM,
+                    );
                 } else if row == display_rows - 1 && n > display_rows {
-                    let more = format!("+{} more", n - row);
-                    draw_label(pixmap, 12.0, baseline, &more, Weight::Regular, CREAM);
+                    // With room for one row there is no name for "more" to
+                    // be more than.
+                    let more = if row == 0 {
+                        format!("{n} others")
+                    } else {
+                        format!("+{} more", n - row)
+                    };
+                    draw_label(pixmap, LIST_INSET, baseline, &more, Weight::Regular, CREAM);
                 } else {
                     let name = roster.others[row]
                         .as_ref()
                         .map(|viewer| viewer.name.as_str());
                     avatar(
                         pixmap,
-                        (23.0 * raster_scale, cy * raster_scale),
-                        9.0 * raster_scale,
+                        (
+                            (LIST_INSET + LIST_AVATAR / 2.0) * raster_scale,
+                            cy * raster_scale,
+                        ),
+                        LIST_AVATAR / 2.0 / FACE * raster_scale,
                         name,
                         state.watch_avatars[row].as_ref(),
                         rim,
                         alpha,
                     );
-                    let label = ellipsize(
+                    let label = text::ellipsize(
                         name.unwrap_or("Guest"),
-                        (panel_width - 49.0) * raster_scale,
                         LABEL * raster_scale,
+                        Weight::Regular,
+                        (panel_width - LIST_NAME - LIST_INSET) * raster_scale,
                     );
-                    draw_label(pixmap, 37.0, baseline, &label, Weight::Regular, CREAM);
+                    draw_label(pixmap, LIST_NAME, baseline, &label, Weight::Regular, CREAM);
                 }
             }
             if show_share {
@@ -280,6 +302,9 @@ pub(super) fn render(
     Some(list)
 }
 
+/// How much of an avatar's circle its face fills; the rest is rim.
+const FACE: f32 = 0.88;
+
 fn avatar(
     pixmap: &mut Pixmap,
     (x, y): (f32, f32),
@@ -291,7 +316,7 @@ fn avatar(
 ) {
     circle(pixmap, x, y, r, rgba(rim, alpha));
     if let Some(photo) = photo {
-        let radius = r * 0.88;
+        let radius = r * FACE;
         let scale = radius * 2.0 / photo.width() as f32;
         pixmap.draw_pixmap(
             0,
@@ -319,7 +344,7 @@ fn avatar(
     let appearance = initial.map_or((0.27, 0.27, 0.30), |ch| {
         PALETTE[ch as usize % PALETTE.len()]
     });
-    circle(pixmap, x, y, r * 0.88, rgba(appearance, alpha));
+    circle(pixmap, x, y, r * FACE, rgba(appearance, alpha));
     let ink = rgba(CREAM, alpha);
     if let Some(initial) = initial.filter(|_| text::available()) {
         let mut encoded = [0; 4];
@@ -329,7 +354,7 @@ fn avatar(
         text::draw(
             pixmap,
             tx,
-            y + text::cap_height(size) / 2.0,
+            y + text::cap_height(size, Weight::Semibold) / 2.0,
             label,
             size,
             Weight::Semibold,
@@ -347,23 +372,6 @@ fn avatar(
             ink,
         );
     }
-}
-
-fn ellipsize(name: &str, max_width: f32, size: f32) -> String {
-    if text::width(name, size, Weight::Regular) <= max_width {
-        return name.to_owned();
-    }
-    let mut fitted = String::new();
-    let budget = max_width - text::width("…", size, Weight::Regular);
-    for ch in name.chars() {
-        fitted.push(ch);
-        if text::width(&fitted, size, Weight::Regular) > budget {
-            fitted.pop();
-            break;
-        }
-    }
-    fitted.push('…');
-    fitted
 }
 
 #[cfg(test)]

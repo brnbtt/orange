@@ -410,18 +410,26 @@ impl<'a> Canvas<'a> {
     }
 }
 
-fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+/// A rectangle with circular corners, shared with the video overlay.
+///
+/// Cubic quarter circles, not quadratics: a quadratic with its control point
+/// in the corner bulges 6% past the circle, which left every pill with
+/// squarish ends beside the client's round ones.
+pub(crate) fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
+    // How far each control point sits from the corner.
+    let c = r * (1.0 - 0.552_284_8);
+    let (right, bottom) = (x + w, y + h);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(right - r, y);
+    pb.cubic_to(right - c, y, right, y + c, right, y + r);
+    pb.line_to(right, bottom - r);
+    pb.cubic_to(right, bottom - c, right - c, bottom, right - r, bottom);
+    pb.line_to(x + r, bottom);
+    pb.cubic_to(x + c, bottom, x, bottom - c, x, bottom - r);
     pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
+    pb.cubic_to(x, y + c, x + c, y, x + r, y);
     pb.close();
     pb.finish()
 }
@@ -847,7 +855,7 @@ fn paint_ring(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene, failed: b
         let x = cx - text::width(label, size, weight) / 2.0;
         canvas.text(
             x,
-            cy + text::cap_height(size) / 2.0,
+            cy + text::cap_height(size, weight) / 2.0,
             label,
             size,
             weight,
@@ -899,18 +907,6 @@ fn initial(name: &str) -> Option<char> {
         .and_then(|ch| ch.to_uppercase().next())
 }
 
-/// Shorten `label` with an ellipsis until it fits.
-fn fit(label: &str, size: f32, weight: Weight, max: f32) -> String {
-    if text::width(label, size, weight) <= max {
-        return label.to_owned();
-    }
-    let mut fitted: String = label.to_owned();
-    while !fitted.is_empty() && text::width(&format!("{fitted}…"), size, weight) > max {
-        fitted.pop();
-    }
-    format!("{}…", fitted.trim_end())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn centered(
     canvas: &mut Canvas,
@@ -955,7 +951,7 @@ fn paint_headline(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene, faile
         } else {
             Weight::Semibold
         };
-        let label = fit(label, size, weight, max);
+        let label = text::ellipsize(label, size, weight, max);
         centered(
             canvas,
             geometry,
@@ -1094,7 +1090,7 @@ fn paint_stage_copy(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
             (&counter(stage), &word),
             (ORANGE, alpha),
         );
-        let detail = fit(copy.detail, detail_size, Weight::Regular, max);
+        let detail = text::ellipsize(copy.detail, detail_size, Weight::Regular, max);
         centered(
             canvas,
             geometry,
@@ -1144,7 +1140,7 @@ fn paint_failure(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
         canvas,
         geometry,
         geometry.at(TITLE_Y) + 6.0 * s * (1.0 - title),
-        &fit(copy.title, title_size, Weight::Semibold, max),
+        &text::ellipsize(copy.title, title_size, Weight::Semibold, max),
         title_size,
         Weight::Semibold,
         color(TEXT, title),
@@ -1156,7 +1152,7 @@ fn paint_failure(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
         canvas,
         geometry,
         geometry.at(FAILURE_DETAIL_Y) + 6.0 * s * (1.0 - detail),
-        &fit(copy.detail, detail_size, Weight::Regular, max),
+        &text::ellipsize(copy.detail, detail_size, Weight::Regular, max),
         detail_size,
         Weight::Regular,
         color(MUTED, detail),
@@ -1181,7 +1177,7 @@ fn paint_failure(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
     centered(
         canvas,
         geometry,
-        y + h / 2.0 + text::cap_height(size) / 2.0,
+        y + h / 2.0 + text::cap_height(size, Weight::Semibold) / 2.0,
         "Close",
         size,
         Weight::Semibold,
@@ -1189,6 +1185,12 @@ fn paint_failure(canvas: &mut Canvas, geometry: &Geometry, scene: &Scene) {
         0.0,
     );
 }
+
+/// The overlay's danger ink, for a close button under the pointer.
+const CLOSE_HOT: Rgb = (0xff, 0xa8, 0x9c);
+/// The overlay's 19px cross glyph, as strokes: arm ends and thickness.
+const CROSS_INSET: f32 = 14.66;
+const CROSS_WEIGHT: f32 = 1.19;
 
 /// The wordmark top-left and the close button top-right: the window's
 /// only chrome, since it has no title bar.
@@ -1201,7 +1203,7 @@ pub(crate) fn paint_chrome(canvas: &mut Canvas, geometry: &Geometry, scene: &Sce
     let size = 11.5 * s;
     canvas.text(
         MARGIN * s + mark + 12.0 * s,
-        axis + text::cap_height(size) / 2.0,
+        axis + text::cap_height(size, Weight::Display) / 2.0,
         "O R A N G E",
         size,
         Weight::Display,
@@ -1213,12 +1215,12 @@ pub(crate) fn paint_chrome(canvas: &mut Canvas, geometry: &Geometry, scene: &Sce
     let left = geometry.width - (MARGIN + BUTTON) * s;
     let top = MARGIN * s;
     let hover = scene.close_hover;
+    // The overlay's close button takes over here with the first frame, so
+    // this is drawn as that one is: bare until hovered, with the same cross.
     if let Some(panel) = rounded(left, top, button, button, 12.0 * s) {
-        canvas.fill_color(&panel, color((20, 20, 22), 0.97));
-        canvas.fill_color(&panel, color(DANGER, 0.16 * hover));
-        canvas.stroke(&panel, color(BORDER, 0.92), s);
+        canvas.fill_color(&panel, color(CLOSE_HOT, 0.24 * hover));
     }
-    let inset = 13.0 * s;
+    let inset = CROSS_INSET * s;
     let mut cross = PathBuilder::new();
     cross.move_to(left + inset, top + inset);
     cross.line_to(left + button - inset, top + button - inset);
@@ -1227,8 +1229,12 @@ pub(crate) fn paint_chrome(canvas: &mut Canvas, geometry: &Geometry, scene: &Sce
     if let Some(cross) = cross.finish() {
         let lerp =
             |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * hover).round() as u8;
-        let ink = (lerp(TEXT.0, 0xff), lerp(TEXT.1, 0xa8), lerp(TEXT.2, 0x9c));
-        canvas.stroke(&cross, color(ink, 0.9 + 0.1 * hover), 2.0 * s);
+        let ink = (
+            lerp(TEXT.0, CLOSE_HOT.0),
+            lerp(TEXT.1, CLOSE_HOT.1),
+            lerp(TEXT.2, CLOSE_HOT.2),
+        );
+        canvas.stroke(&cross, color(ink, 0.94 + 0.06 * hover), CROSS_WEIGHT * s);
     }
 }
 
@@ -1501,11 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn long_or_uncovered_host_names_still_fit_the_headline() {
-        let long = "an extraordinarily long display name that goes on and on";
-        let fitted = fit(long, 22.0, Weight::Display, 200.0);
-        assert!(fitted.ends_with('…'));
-        assert!(text::width(&fitted, 22.0, Weight::Display) <= 200.0);
+    fn a_host_initial_skips_decoration_and_may_be_missing() {
         assert_eq!(initial("  ✨maya"), Some('M'));
         assert_eq!(initial("✨"), None);
     }
