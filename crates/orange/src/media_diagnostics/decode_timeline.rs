@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// A stalled decoder trips the report condition on every buffer, so rate-limit
 /// it. One line per second still resolves a fault that develops over ~1.5s.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
-/// Opus packets are 20ms here, so this clears ordinary reordering and jitter.
+/// Opus packets are 10ms here, so this clears ordinary reordering and jitter.
 const LAG_THRESHOLD_MS: u64 = 250;
 
 #[derive(Default)]
