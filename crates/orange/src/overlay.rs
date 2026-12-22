@@ -45,7 +45,6 @@ mod notice;
 mod raster;
 
 pub(crate) use gst::{attach, is_local_redraw, watch_presents, OverlayRefresh};
-#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use notice::{set_network_trouble, NetworkTrouble};
 pub(crate) use raster::Vignette;
 

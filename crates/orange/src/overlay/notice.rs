@@ -12,8 +12,6 @@ use std::time::Instant;
 
 /// What is known about a stream the network is not delivering in full.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-// Until the media code reports trouble, only the tests construct these.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum NetworkTrouble {
     /// Nothing worth saying. No notice.
     #[default]
@@ -56,7 +54,6 @@ impl NetworkTrouble {
 /// Repeating the current state costs a lock and nothing else, so a monitor
 /// can call this on every sample. It has no timing of its own: a state shows
 /// as soon as it is set and stays until another replaces it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn set_network_trouble(overlay: &SharedOverlay, trouble: NetworkTrouble) {
     if let Ok(mut overlay) = overlay.lock() {
         overlay.notice.wanted = trouble;

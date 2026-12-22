@@ -455,7 +455,8 @@ pub(super) fn add_viewer(
         Some(on_connection_failure),
         None,
     );
-    branch.diagnostics = start_webrtc_diagnostics(&branch.bin, diagnostic_label, progress, None);
+    branch.diagnostics =
+        start_webrtc_diagnostics(&branch.bin, diagnostic_label, progress, None, None);
     forward_ice(&branch.bin, out.clone(), peer.to_string(), ice_diagnostics);
 
     create_offer(&branch.bin, out, failures, peer.to_string());

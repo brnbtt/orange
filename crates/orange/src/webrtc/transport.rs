@@ -1,13 +1,20 @@
 use anyhow::{Context, Result};
 use gst::prelude::*;
 use gstreamer as gst;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use super::received::{Media, ReceivedPackets};
 use crate::pipeline::Codec;
 
 const VIDEO_PAYLOAD: u8 = 96;
 const VIDEO_RTX_PAYLOAD: u8 = 97;
 const AUDIO_PAYLOAD: u8 = 111;
 const LATENCY_MS: u32 = 100;
+/// The first repeated packet starts a stream of its own, and until the next
+/// regular report the session may not send another request early. With the
+/// usual five seconds between reports the picture broke up for one to four.
+const REPORT_INTERVAL_NS: u64 = 100_000_000;
 
 pub(crate) fn video_rtp_caps(codec: Codec, frame_rate: u32) -> gst::Caps {
     let builder = gst::Caps::builder("application/x-rtp")
@@ -32,9 +39,13 @@ pub(crate) fn audio_rtp_caps() -> gst::Caps {
         .build()
 }
 
-pub(crate) fn configure_receive_transport(bin: &gst::Element, live_output: bool) -> Result<()> {
+pub(crate) fn configure_receive_transport(
+    bin: &gst::Element,
+    live_output: bool,
+) -> Result<Arc<ReceivedPackets>> {
+    let packets = Arc::new(ReceivedPackets::default());
     if !live_output {
-        return Ok(());
+        return Ok(packets);
     }
     bin.set_property("latency", LATENCY_MS);
     let rtpbin = bin
@@ -44,64 +55,108 @@ pub(crate) fn configure_receive_transport(bin: &gst::Element, live_output: bool)
         .context("webrtcbin has no internal rtpbin")?;
     rtpbin.set_property("latency", LATENCY_MS);
     rtpbin.set_property("drop-on-latency", false);
+    let packets_for_buffers = packets.clone();
     rtpbin.connect("new-jitterbuffer", false, move |values| {
         let Ok(jitterbuffer) = values[1].get::<gst::Element>() else {
             return None;
         };
-        prepare_media_jitterbuffer(&jitterbuffer);
+        prepare_media_jitterbuffer(&jitterbuffer, packets_for_buffers.clone());
         None
     });
     if std::env::var("ORANGE_RTP_BUFFER_MODE").as_deref() == Ok("none") {
         rtpbin.set_property_from_str("buffer-mode", "none");
         rtpbin.set_property_from_str("rtcp-sync", "never");
     }
-    Ok(())
+    Ok(packets)
 }
 
-fn prepare_media_jitterbuffer(jitterbuffer: &gst::Element) {
+fn prepare_media_jitterbuffer(jitterbuffer: &gst::Element, packets: Arc<ReceivedPackets>) {
     jitterbuffer.set_property("latency", LATENCY_MS);
     jitterbuffer.set_property("do-lost", true);
     // Bundled audio and video can share one RTP session index. Default to no
     // silent drops until the first RTP packet identifies its payload type.
     jitterbuffer.set_property("drop-on-latency", false);
     let jitterbuffer_weak = jitterbuffer.downgrade();
+    let classified = AtomicBool::new(false);
     if let Some(sink) = jitterbuffer.static_pad("sink") {
         sink.add_probe(
             gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER,
             move |_, info| {
-                let classified = match &info.data {
-                    Some(gst::PadProbeData::Buffer(buffer)) => buffer
-                        .map_readable()
-                        .ok()
-                        .and_then(|map| rtp_payload_type(map.as_slice()))
-                        .and_then(|payload| {
-                            jitterbuffer_weak.upgrade().map(|jitterbuffer| {
-                                configure_jitterbuffer_for_payload(&jitterbuffer, payload)
-                            })
-                        })
-                        .unwrap_or(false),
-                    Some(gst::PadProbeData::Event(event)) => {
-                        let gst::EventView::Caps(caps) = event.view() else {
+                match &info.data {
+                    Some(gst::PadProbeData::Buffer(buffer)) => {
+                        let Some(packet) = buffer
+                            .map_readable()
+                            .ok()
+                            .and_then(|map| RtpHeader::parse(map.as_slice()))
+                        else {
                             return gst::PadProbeReturn::Ok;
                         };
-                        jitterbuffer_weak.upgrade().is_some_and(|jitterbuffer| {
-                            configure_jitterbuffer_for_caps(&jitterbuffer, caps.caps())
-                        })
+                        if !classified.load(Ordering::Relaxed) {
+                            let known = jitterbuffer_weak.upgrade().is_some_and(|jitterbuffer| {
+                                configure_jitterbuffer_for_payload(&jitterbuffer, packet.payload)
+                            });
+                            classified.store(known, Ordering::Relaxed);
+                        }
+                        let media = match packet.payload {
+                            VIDEO_PAYLOAD => Media::Video,
+                            AUDIO_PAYLOAD => Media::Audio,
+                            _ => return gst::PadProbeReturn::Ok,
+                        };
+                        packets.record(media, &jitterbuffer_weak, packet.ssrc, packet.timestamp);
                     }
-                    _ => false,
-                };
-                if classified {
-                    gst::PadProbeReturn::Remove
-                } else {
-                    gst::PadProbeReturn::Ok
+                    Some(gst::PadProbeData::Event(event)) => {
+                        if let gst::EventView::Caps(caps) = event.view() {
+                            if let Some(jitterbuffer) = jitterbuffer_weak.upgrade() {
+                                configure_jitterbuffer_for_caps(&jitterbuffer, caps.caps());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
+                gst::PadProbeReturn::Ok
             },
         );
     }
 }
 
-fn rtp_payload_type(packet: &[u8]) -> Option<u8> {
-    (packet.len() >= 2 && packet[0] >> 6 == 2).then(|| packet[1] & 0x7f)
+#[derive(Debug, PartialEq, Eq)]
+struct RtpHeader {
+    payload: u8,
+    timestamp: u32,
+    ssrc: u32,
+}
+
+impl RtpHeader {
+    fn parse(packet: &[u8]) -> Option<Self> {
+        let header = packet.first_chunk::<12>()?;
+        let word = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|byte| header[at + byte]));
+        (header[0] >> 6 == 2).then(|| Self {
+            payload: header[1] & 0x7f,
+            timestamp: word(4),
+            ssrc: word(8),
+        })
+    }
+}
+
+/// Ask again for lost packets instead of showing nothing until a keyframe.
+///
+/// webrtcbin does this itself only for streams whose SSRC the offer names.
+/// Orange's offers never did, so no viewer ever asked, and half a percent of
+/// loss took a 60 fps stream down to between 1 and 35.
+fn request_lost_packets(jitterbuffer: &gst::Element) {
+    jitterbuffer.set_property("do-retransmission", true);
+    // Ask only once a later packet shows a gap. Guessing from when the next
+    // one is due asked for thousands that a busy link had merely delayed.
+    jitterbuffer.set_property("rtx-next-seqnum", false);
+    let sessions = jitterbuffer
+        .parent()
+        .and_downcast::<gst::Bin>()
+        .into_iter()
+        .flat_map(|rtpbin| rtpbin.children())
+        .filter(|child| child.has_property("rtcp-min-interval"));
+    for session in sessions {
+        session.set_property("rtcp-min-interval", REPORT_INTERVAL_NS);
+    }
 }
 
 fn configure_jitterbuffer_for_payload(jitterbuffer: &gst::Element, payload: u8) -> bool {
@@ -112,6 +167,9 @@ fn configure_jitterbuffer_for_payload(jitterbuffer: &gst::Element, payload: u8) 
         }
         VIDEO_PAYLOAD | VIDEO_RTX_PAYLOAD => {
             jitterbuffer.set_property("drop-on-latency", true);
+            if payload == VIDEO_PAYLOAD {
+                request_lost_packets(jitterbuffer);
+            }
             true
         }
         _ => false,
@@ -237,7 +295,7 @@ mod tests {
         assert!(!rtpbin.property::<bool>("drop-on-latency"));
 
         let video = jitterbuffer();
-        prepare_media_jitterbuffer(&video);
+        prepare_media_jitterbuffer(&video, Arc::default());
         assert!(configure_jitterbuffer_for_caps(
             &video,
             video_rtp_caps(Codec::Av1, 60).as_ref(),
@@ -249,7 +307,7 @@ mod tests {
         assert!(rtx.property::<bool>("drop-on-latency"));
 
         let audio = jitterbuffer();
-        prepare_media_jitterbuffer(&audio);
+        prepare_media_jitterbuffer(&audio, Arc::default());
         assert!(configure_jitterbuffer_for_caps(
             &audio,
             audio_rtp_caps().as_ref(),
@@ -257,8 +315,19 @@ mod tests {
         assert_eq!(audio.property::<u32>("latency"), 100);
         assert!(audio.property::<bool>("do-lost"));
         assert!(!audio.property::<bool>("drop-on-latency"));
-        assert_eq!(rtp_payload_type(&[0x80, 0xe0]), Some(VIDEO_PAYLOAD));
-        assert_eq!(rtp_payload_type(&[0x80, 0xef]), Some(AUDIO_PAYLOAD));
-        assert_eq!(rtp_payload_type(&[0x00, 0x60]), None);
+
+        // Video can be asked for again. The host keeps no sent audio to repeat.
+        assert!(video.property::<bool>("do-retransmission"));
+        assert!(!audio.property::<bool>("do-retransmission"));
+        assert_eq!(
+            RtpHeader::parse(&[0x80, 0xe0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 7, 9]),
+            Some(RtpHeader {
+                payload: VIDEO_PAYLOAD,
+                timestamp: 256,
+                ssrc: 7,
+            })
+        );
+        assert_eq!(RtpHeader::parse(&[0x80, 0xe0]), None);
+        assert_eq!(RtpHeader::parse(&[0; 12]), None);
     }
 }

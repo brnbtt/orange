@@ -12,9 +12,13 @@
 //! The price is that we do signalling ourselves. This module proves the media
 //! path with both peers in one process, exchanging SDP by direct call.
 
+mod network_trouble;
 mod playout;
 mod receive;
+mod received;
+pub(crate) use network_trouble::NetworkTroubleWorker;
 pub(crate) use playout::LivePlayout;
+pub(crate) use received::{Media, ReceivedPackets};
 mod transport;
 mod workers;
 pub(crate) use receive::build_audio_branch;
@@ -115,6 +119,10 @@ fn connect_signalling(sender: &gst::Element, receiver: &gst::Element) {
         None
     });
 
+    connect_descriptions(sender, receiver);
+}
+
+fn connect_descriptions(sender: &gst::Element, receiver: &gst::Element) {
     // The sender drives negotiation as soon as its sink pad is linked.
     let sender_weak = sender.downgrade();
     let receiver_weak = receiver.downgrade();
@@ -420,3 +428,7 @@ mod loopback_lifecycle_tests {
 #[cfg(test)]
 #[path = "webrtc/playout_webrtc_tests.rs"]
 mod playout_webrtc_tests;
+
+#[cfg(test)]
+#[path = "webrtc/link_tests.rs"]
+mod link_tests;

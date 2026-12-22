@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::network_diagnostics::selected_ice_route;
+use crate::webrtc::{Media, ReceivedPackets};
 
 use super::progress::MediaProgress;
 use super::writer::{diagnostic_sink, emit_diagnostic};
@@ -53,7 +54,9 @@ fn is_zero(count: &u64) -> bool {
 struct InboundRtpStats {
     packets_received: u64,
     payload_bytes_received: u64,
-    packets_lost: i64,
+    /// Unknown until the stream's own jitterbuffer is found. webrtcbin fills in
+    /// zero then, which was read as proof that nothing had been lost.
+    packets_lost: Option<i64>,
     packets_repaired: u64,
     packets_discarded: u64,
     packets_duplicated: u64,
@@ -81,7 +84,11 @@ struct OutboundRtpStats {
     fir_received: u64,
 }
 
-fn parse_webrtc_stats(stats: &gst::StructureRef) -> WebRtcReport {
+fn parse_webrtc_stats(
+    stats: &gst::StructureRef,
+    // What an SSRC carries and its jitterbuffer's statistics, where known.
+    received: impl Fn(u32) -> Option<(Media, gst::Structure)>,
+) -> WebRtcReport {
     let mut report = WebRtcReport::default();
     for (_, value) in stats.iter() {
         let Ok(sample) = value.get::<gst::Structure>() else {
@@ -96,7 +103,14 @@ fn parse_webrtc_stats(stats: &gst::StructureRef) -> WebRtcReport {
         ) {
             continue;
         }
-        let Some(media) = media_kind(&sample, stats) else {
+        // Every inbound stream arrives labelled video, sound included.
+        let own = sample.get::<u32>("ssrc").ok().and_then(&received);
+        let media = match &own {
+            Some((Media::Video, _)) => Some("video".to_owned()),
+            Some((Media::Audio, _)) => Some("audio".to_owned()),
+            None => media_kind(&sample, stats),
+        };
+        let Some(media) = media else {
             report.unclassified_streams += 1;
             continue;
         };
@@ -111,7 +125,7 @@ fn parse_webrtc_stats(stats: &gst::StructureRef) -> WebRtcReport {
                     }
                 }
                 .get_or_insert_with(InboundRtpStats::default);
-                accumulate_inbound(inbound, &sample);
+                accumulate_inbound(inbound, &sample, own.map(|(_, statistics)| statistics));
             }
             gst_webrtc::WebRTCStatsType::OutboundRtp => {
                 let outbound = match media.as_str() {
@@ -148,18 +162,25 @@ fn media_kind(sample: &gst::StructureRef, stats: &gst::StructureRef) -> Option<S
     Some(mime.split('/').next()?.to_ascii_lowercase())
 }
 
-fn accumulate_inbound(inbound: &mut InboundRtpStats, sample: &gst::StructureRef) {
+fn accumulate_inbound(
+    inbound: &mut InboundRtpStats,
+    sample: &gst::StructureRef,
+    own: Option<gst::Structure>,
+) {
     inbound.packets_received += get_u64(sample, "packets-received");
     inbound.payload_bytes_received += get_u64(sample, "bytes-received");
-    inbound.packets_lost += get_i64(sample, "packets-lost");
-    inbound.packets_repaired += get_u64(sample, "packets-repaired");
-    inbound.packets_discarded += get_u64(sample, "packets-discarded");
-    inbound.packets_duplicated += get_u64(sample, "packets-duplicated");
     inbound.jitter_ms = get_f64(sample, "jitter") * 1_000.0;
     inbound.nack_sent += get_u64(sample, "nack-count");
     inbound.pli_sent += get_u64(sample, "pli-count");
     inbound.fir_sent += get_u64(sample, "fir-count");
-    if let Ok(jitter) = sample.get::<gst::Structure>("gst-rtpjitterbuffer-stats") {
+    // The sample may carry another stream's: webrtcbin hands every stream it
+    // knows the newest jitterbuffer.
+    if let Some(jitter) = own {
+        let lost = get_u64(&jitter, "num-lost");
+        *inbound.packets_lost.get_or_insert(0) += i64::try_from(lost).unwrap_or(i64::MAX);
+        inbound.packets_repaired += get_u64(&jitter, "rtx-success-count");
+        inbound.packets_discarded += get_u64(&jitter, "num-late");
+        inbound.packets_duplicated += get_u64(&jitter, "num-duplicates");
         inbound.jitterbuffer_packets_pushed += get_u64(&jitter, "num-pushed");
         inbound.jitterbuffer_packets_lost += get_u64(&jitter, "num-lost");
         inbound.jitterbuffer_packets_duplicated += get_u64(&jitter, "num-duplicates");
@@ -187,13 +208,6 @@ fn get_u64(stats: &gst::StructureRef, field: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn get_i64(stats: &gst::StructureRef, field: &str) -> i64 {
-    stats
-        .get::<i64>(field)
-        .or_else(|_| stats.get::<i32>(field).map(i64::from))
-        .unwrap_or(0)
-}
-
 fn get_f64(stats: &gst::StructureRef, field: &str) -> f64 {
     stats.get::<f64>(field).unwrap_or(0.0)
 }
@@ -203,6 +217,7 @@ pub(crate) fn start_webrtc_diagnostics(
     label: String,
     progress: Option<Arc<MediaProgress>>,
     playback: Option<crate::window::PlaybackWindowHandle>,
+    received: Option<Arc<ReceivedPackets>>,
 ) -> Option<DiagnosticsHandle> {
     diagnostic_sink()?;
     let bin = bin.downgrade();
@@ -240,10 +255,12 @@ pub(crate) fn start_webrtc_diagnostics(
             let in_flight_for_reply = in_flight.clone();
             let active_for_reply = active_for_worker.clone();
             let label_for_reply = label.clone();
+            let received = received.clone();
             let promise = gst::Promise::with_change_func(move |reply| {
                 if active_for_reply.load(Ordering::Acquire) {
                     if let Ok(Some(stats)) = reply {
-                        let report = parse_webrtc_stats(stats);
+                        let report =
+                            parse_webrtc_stats(stats, |ssrc| received.as_ref()?.statistics(ssrc));
                         emit_diagnostic("webrtc-stats", &label_for_reply, report);
                         emit_diagnostic("ice-route", &label_for_reply, selected_ice_route(stats));
                     }
@@ -305,19 +322,27 @@ mod tests {
             .field("rtx-per-packet", 1.25f64)
             .field("rtx-rtt", 12_000_000u64)
             .build();
+        let audio_jitter = gst::Structure::builder("application/x-rtp-jitterbuffer-stats")
+            .field("num-pushed", 990u64)
+            .field("num-lost", 4u64)
+            .field("num-late", 6u64)
+            .field("avg-jitter", 4_000_000u64)
+            .build();
         let inbound = gst::Structure::builder("inbound-video")
             .field("type", gst_webrtc::WebRTCStatsType::InboundRtp)
             .field("id", "inbound-sensitive-id")
             .field("kind", "video")
+            .field("ssrc", 1u32)
             .field("packets-received", 800u64)
             .field("bytes-received", 900_000u64)
-            .field("packets-lost", 7i64)
-            .field("packets-repaired", 9u64)
+            .field("packets-lost", 0i64)
+            .field("packets-repaired", 0u64)
             .field("nack-count", 11u32)
             .field("pli-count", 2u32)
             .field("fir-count", 1u32)
             .field("jitter", 0.012f64)
-            .field("gst-rtpjitterbuffer-stats", jitter)
+            // webrtcbin attaches the newest stream's, whichever that is.
+            .field("gst-rtpjitterbuffer-stats", audio_jitter.clone())
             .field("address", "203.0.113.10")
             .build();
         let outbound = gst::Structure::builder("outbound-video")
@@ -329,20 +354,14 @@ mod tests {
             .field("pli-count", 2u32)
             .field("fir-count", 1u32)
             .build();
-        let audio_jitter = gst::Structure::builder("application/x-rtp-jitterbuffer-stats")
-            .field("num-pushed", 990u64)
-            .field("num-lost", 4u64)
-            .field("num-late", 6u64)
-            .field("avg-jitter", 4_000_000u64)
-            .build();
         let inbound_audio = gst::Structure::builder("inbound-audio")
             .field("type", gst_webrtc::WebRTCStatsType::InboundRtp)
-            .field("kind", "audio")
+            .field("kind", "video")
+            .field("ssrc", 2u32)
             .field("packets-received", 1_000u64)
             .field("bytes-received", 128_000u64)
-            .field("packets-lost", 4i64)
+            .field("packets-lost", 0i64)
             .field("jitter", 0.018f64)
-            .field("gst-rtpjitterbuffer-stats", audio_jitter)
             .build();
         let stats = gst::Structure::builder("application/x-webrtc-stats")
             .field("inbound-sensitive-id", inbound)
@@ -350,11 +369,19 @@ mod tests {
             .field("inbound-audio-sensitive-id", inbound_audio)
             .build();
 
-        let report = parse_webrtc_stats(&stats);
+        let report = parse_webrtc_stats(&stats, |ssrc| match ssrc {
+            1 => Some((Media::Video, jitter.clone())),
+            2 => Some((Media::Audio, audio_jitter.clone())),
+            _ => None,
+        });
+        // Zero here once passed for proof that a stream had lost nothing.
+        let unknown = parse_webrtc_stats(&stats, |_| None);
+        assert_eq!(unknown.inbound_video.unwrap().packets_lost, None);
         let inbound = report.inbound_video.as_ref().unwrap();
         let outbound = report.outbound_video.as_ref().unwrap();
         assert_eq!(inbound.packets_received, 800);
-        assert_eq!(inbound.packets_lost, 7);
+        assert_eq!(inbound.packets_lost, Some(7));
+        assert_eq!(inbound.packets_repaired, 9);
         assert_eq!(inbound.nack_sent, 11);
         assert_eq!(inbound.rtx_requested, 11);
         assert_eq!(inbound.rtx_succeeded, 9);
@@ -368,7 +395,7 @@ mod tests {
         assert_eq!(outbound.nack_received, 11);
         let audio = report.inbound_audio.as_ref().unwrap();
         assert_eq!(audio.packets_received, 1_000);
-        assert_eq!(audio.packets_lost, 4);
+        assert_eq!(audio.packets_lost, Some(4));
         assert_eq!(audio.packets_late, 6);
         assert_eq!(audio.jitter_ms, 18.0);
         assert_eq!(audio.jitterbuffer_packets_pushed, 990);
@@ -402,7 +429,7 @@ mod tests {
             .field("inbound-audio-id", inbound)
             .build();
 
-        let report = parse_webrtc_stats(&stats);
+        let report = parse_webrtc_stats(&stats, |_| None);
 
         assert_eq!(
             report.inbound_audio.as_ref().unwrap().packets_received,
@@ -425,7 +452,7 @@ mod tests {
             .field("inbound-mystery-id", inbound)
             .build();
 
-        let report = parse_webrtc_stats(&stats);
+        let report = parse_webrtc_stats(&stats, |_| None);
 
         assert!(report.inbound_audio.is_none());
         assert!(report.inbound_video.is_none());

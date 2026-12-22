@@ -507,7 +507,7 @@ async fn stun_check() -> CheckResult {
     }
 }
 
-fn parse_stun_endpoint(endpoint: &str) -> Option<(&str, u16)> {
+pub(crate) fn parse_stun_endpoint(endpoint: &str) -> Option<(&str, u16)> {
     let rest = endpoint.strip_prefix("stun://")?;
     let (host, port_text) = rest.rsplit_once(':')?;
     if host.is_empty() {
@@ -635,7 +635,7 @@ async fn probe_stun_ipv4_endpoints(
     }
 }
 
-fn random_transaction_id() -> [u8; 12] {
+pub(crate) fn random_transaction_id() -> [u8; 12] {
     let mut id = [0u8; 12];
     for chunk in id.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&gst::glib::random_int().to_be_bytes());
@@ -643,7 +643,7 @@ fn random_transaction_id() -> [u8; 12] {
     id
 }
 
-fn stun_binding_request(transaction_id: [u8; 12]) -> [u8; 20] {
+pub(crate) fn stun_binding_request(transaction_id: [u8; 12]) -> [u8; 20] {
     let mut packet = [0u8; 20];
     packet[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
     packet[2..4].copy_from_slice(&0u16.to_be_bytes());
