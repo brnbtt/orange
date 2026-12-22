@@ -19,6 +19,23 @@ const INBOUND_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const INBOUND_MESSAGE_LIMIT: usize = 256;
 const ROOM_VIEWER_CAPACITY: usize = MAX_CO_VIEWERS + 1;
 
+/// How a peer that vanished without closing its socket is noticed.
+///
+/// A sleeping laptop or a dropped network leaves the connection open here, and
+/// a host in that state stayed listed as live. The relay sends the pings
+/// because every WebSocket client answers them, including releases that do not
+/// send their own.
+#[derive(Clone, Copy)]
+struct Keepalive {
+    ping: std::time::Duration,
+    idle: std::time::Duration,
+}
+
+const KEEPALIVE: Keepalive = Keepalive {
+    ping: std::time::Duration::from_secs(25),
+    idle: std::time::Duration::from_secs(80),
+};
+
 mod avatar;
 mod roster;
 use roster::{RosterSubscriber, ViewerProfile};
@@ -669,17 +686,19 @@ pub(crate) async fn handle_peer(
     auth: auth::Auth,
     usage: Option<Arc<Meter>>,
 ) -> Result<()> {
-    handle_peer_with_avatar_fetch(socket, rooms, auth, usage, avatar::fetch).await
+    handle_peer_with(socket, rooms, auth, usage, KEEPALIVE, avatar::fetch).await
 }
 
-// The fetch boundary is injectable so the socket lifecycle can be exercised
-// deterministically without making Discord requests. The peer loop still
-// validates each URL before calling the fetcher.
-async fn handle_peer_with_avatar_fetch<F, Fut>(
+// The fetch boundary and the timings are injectable so the socket lifecycle
+// can be exercised deterministically without making Discord requests or
+// waiting out production timeouts. The peer loop still validates each URL
+// before calling the fetcher.
+async fn handle_peer_with<F, Fut>(
     socket: WebSocket,
     rooms: Rooms,
     auth: auth::Auth,
     usage: Option<Arc<Meter>>,
+    keepalive: Keepalive,
     fetch_avatar: F,
 ) -> Result<()>
 where
@@ -697,6 +716,9 @@ where
 
     let writer_disconnect = tx.disconnect.clone();
     let writer = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(keepalive.ping);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ping.tick().await;
         loop {
             let msg = tokio::select! {
                 // StreamInfo and media signaling must not queue behind roster churn.
@@ -710,6 +732,7 @@ where
                     let Some(roster) = roster else { continue };
                     Message::Text(Signal::WatchRoster { roster }.to_json())
                 }
+                _ = ping.tick() => Message::Ping(Vec::new()),
             };
             if sink.send(msg).await.is_err() {
                 writer_disconnect.send_replace(true);
@@ -726,6 +749,9 @@ where
         count: 0,
     };
 
+    let idle = tokio::time::sleep(keepalive.idle);
+    tokio::pin!(idle);
+
     let session_result: Result<()> = async {
         loop {
             let msg = tokio::select! {
@@ -738,8 +764,10 @@ where
                 }
                 msg = source.next() => {
                     let Some(msg) = msg else { break };
+                    idle.as_mut().reset(tokio::time::Instant::now() + keepalive.idle);
                     msg
                 }
+                () = &mut idle => bail!("peer stopped responding"),
                 photo = async {
                     match avatar_fetch.as_mut() {
                         Some(fetch) => fetch.await,
@@ -952,6 +980,12 @@ where
                     let Some((code, role)) = &joined else {
                         bail!("message before joining a room");
                     };
+                    // Only negotiation is routed between peers. Everything
+                    // else is the relay's to say: forwarded as sent, a viewer
+                    // could announce invented viewers or a different room code.
+                    if other.peer_id().is_none() {
+                        continue;
+                    }
                     let rooms = rooms.lock().await;
                     let Some(room) = rooms.get(code) else {
                         continue;

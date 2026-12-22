@@ -63,7 +63,10 @@ pub(crate) enum Error {
     Forbidden,
     Conflict,
     NotFound,
+    /// The account's friend list or request history is full.
     Capacity,
+    /// Throttled or queued too long. Trying again shortly can succeed.
+    Busy,
     Storage(anyhow::Error),
 }
 
@@ -150,11 +153,14 @@ pub(crate) struct Social {
     requests: Arc<tokio::sync::Semaphore>,
     presence_waiters: Arc<tokio::sync::Semaphore>,
     mutations: Arc<Mutex<()>>,
+    /// Shares the account table; recorded by the handlers, never read here.
+    pub(crate) versions: crate::versions::Versions,
 }
 
 impl Social {
     pub(crate) fn new(store: Option<TableStore>) -> Self {
         Self {
+            versions: crate::versions::Versions::new(store.clone()),
             store,
             memory: Default::default(),
             requests: Arc::new(tokio::sync::Semaphore::new(32)),
@@ -199,7 +205,7 @@ impl Social {
         self.requests
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Error::Capacity)
+            .map_err(|_| Error::Busy)
     }
 
     pub(crate) fn admit_presence_waiter(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -214,8 +220,8 @@ impl Social {
             self.requests.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| Error::Capacity)?
-        .map_err(|_| Error::Capacity)
+        .map_err(|_| Error::Busy)?
+        .map_err(|_| Error::Busy)
     }
 
     pub(crate) async fn admit_read(&self, id: &str) -> Result<(), Error> {
@@ -224,14 +230,14 @@ impl Social {
             .reads
             .retain(|_, (since, _)| since.elapsed() < std::time::Duration::from_secs(60));
         if memory.reads.len() >= 4096 && !memory.reads.contains_key(id) {
-            return Err(Error::Capacity);
+            return Err(Error::Busy);
         }
         let (_, count) = memory
             .reads
             .entry(id.into())
             .or_insert_with(|| (std::time::Instant::now(), 0));
         if *count >= 60 {
-            return Err(Error::Capacity);
+            return Err(Error::Busy);
         }
         *count += 1;
         Ok(())
@@ -311,14 +317,14 @@ impl Social {
                 .changes
                 .retain(|_, (since, _)| since.elapsed() < std::time::Duration::from_secs(60));
             if memory.changes.len() >= 4096 && !memory.changes.contains_key(&identity.id) {
-                return Err(Error::Capacity);
+                return Err(Error::Busy);
             }
             let (_, count) = memory
                 .changes
                 .entry(identity.id.clone())
                 .or_insert_with(|| (std::time::Instant::now(), 0));
             if *count >= 30 {
-                return Err(Error::Capacity);
+                return Err(Error::Busy);
             }
             *count += 1;
         }
@@ -329,7 +335,7 @@ impl Social {
         let _mutation =
             tokio::time::timeout(std::time::Duration::from_secs(2), self.mutations.lock())
                 .await
-                .map_err(|_| Error::Capacity)?;
+                .map_err(|_| Error::Busy)?;
         self.register(identity).await?;
         let key = pair_key(&identity.id, &change.target_id);
         for _ in 0..4 {
@@ -589,14 +595,33 @@ mod tests {
         // does not consume one of the relay's WebSocket permits.
         let social = Social::new(None);
         let permits: Vec<_> = (0..32).map(|_| social.admit().unwrap()).collect();
-        assert!(matches!(social.admit(), Err(Error::Capacity)));
+        assert!(matches!(social.admit(), Err(Error::Busy)));
         drop(permits);
         assert!(social.admit().is_ok());
         for _ in 0..60 {
             social.admit_read("1").await.unwrap();
         }
-        assert!(matches!(social.admit_read("1").await, Err(Error::Capacity)));
+        assert!(matches!(social.admit_read("1").await, Err(Error::Busy)));
         assert!(social.admit_read("2").await.is_ok());
+    }
+
+    /// The desktop shows the relay's text. A throttled account was told its
+    /// friend list was full, which no amount of waiting would have fixed.
+    #[tokio::test]
+    async fn a_throttled_change_is_not_reported_as_a_full_friend_list() {
+        let social = Social::new(None);
+        let a = identity("1");
+        let request = change(Action::Request, "2", None);
+        for _ in 0..30 {
+            assert!(matches!(
+                social.change(&a, &request).await,
+                Err(Error::NotFound)
+            ));
+        }
+        assert!(matches!(
+            social.change(&a, &request).await,
+            Err(Error::Busy)
+        ));
     }
 
     #[tokio::test]

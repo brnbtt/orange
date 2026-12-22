@@ -17,8 +17,8 @@ $gst = @(
     $_ -and (Test-Path (Join-Path $_ "bin\gstreamer-1.0-0.dll"))
 } | Select-Object -First 1
 
-if (-not (Test-Path $gst)) {
-    Write-Error "GStreamer not found at $gst. Install with: winget install gstreamerproject.gstreamer"
+if (-not $gst) {
+    Write-Error "GStreamer not found. Install with: winget install gstreamerproject.gstreamer"
     return
 }
 

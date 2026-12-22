@@ -3,10 +3,8 @@
 #   .\ship.ps1 -Notes "Fixes audio dropping out when the game loses focus."
 #   .\ship.ps1 -Minor -Notes "Adds a settings screen."
 #
-# Versions are plain MAJOR.MINOR.PATCH. The leading 0 already says "not
-# production ready" in semver, so there is no -beta suffix duplicating it; the
-# update manifest carries the channel instead. 1.0.0 is where this arrives, not
-# a change of scheme.
+# Versions are plain MAJOR.MINOR.PATCH, with no -beta suffix: the update
+# manifest carries the channel instead.
 #
 # Order matters. Everything that can fail cheaply runs before anything mutates
 # the repo, so a failure never leaves you with a committed-and-pushed version
@@ -35,11 +33,12 @@ Push-Location $root
 try {
     # Capture before dot-sourcing: publish-beta.ps1's param() block executes in
     # this scope and would otherwise overwrite $Notes and $Version with its own
-    # defaults.
+    # defaults. -SkipTests was missed once, and every skipped suite still ran.
     $shipNotes = $Notes
     $shipVersion = $Version
     $shipMinor = [bool]$Minor
     $shipMajor = [bool]$Major
+    $shipSkipTests = [bool]$SkipTests
     . (Join-Path $root "publish-beta.ps1") -LibraryOnly
 
     function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -87,6 +86,15 @@ try {
     }
 
     Invoke-Git fetch origin main
+    # The push below sends the local `main` ref. From another branch, or behind
+    # origin, the bump would be committed first and the push or publish would
+    # fail afterwards.
+    $branch = "$(& git rev-parse --abbrev-ref HEAD)".Trim()
+    if ($branch -cne "main") { throw "Ship from main, not '$branch'. Nothing was changed." }
+    & git merge-base --is-ancestor origin/main HEAD
+    if ($LASTEXITCODE -ne 0) {
+        throw "main does not contain origin/main. Update it first. Nothing was changed."
+    }
     $build = (& git rev-parse HEAD).Trim()
     Assert-Publishable -Version $shipVersion -Build $build -Notes $shipNotes
 
@@ -98,10 +106,10 @@ try {
     # --- tests before any mutation -------------------------------------------
     # publish-beta.ps1 is invoked with -SkipTests below because this covers it.
     # Running here means a test failure costs nothing to recover from.
-    if (-not $SkipTests) {
+    if (-not $shipSkipTests) {
         Step "Running the workspace test suite"
         . (Join-Path $root "dev.ps1")
-        cargo test --locked --workspace
+        Invoke-Native { cargo test --locked --workspace }
         if ($LASTEXITCODE -ne 0) { throw "Workspace tests failed. Nothing was changed." }
     }
 
@@ -118,7 +126,7 @@ try {
     [IO.File]::WriteAllText($manifestPath, $bumped, (New-Object Text.UTF8Encoding($false)))
 
     # Every build is --locked, so a stale lock is a hard build failure.
-    cargo update --workspace --quiet
+    Invoke-Native { cargo update --workspace --quiet }
     if ($LASTEXITCODE -ne 0) { throw "Could not update Cargo.lock" }
 
     Invoke-Git add Cargo.toml Cargo.lock

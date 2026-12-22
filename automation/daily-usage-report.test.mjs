@@ -26,76 +26,73 @@ const manifest = {
   ok: true,
   json: async () => ({ schema: 1, channel: 'beta', version: '1.1.0' }),
 };
-const installer = (version, count) => ({
-  name: `orange-setup-${version}.exe`, state: 'uploaded', download_count: count,
-});
-const release = (tag, assets, draft = false) => ({ tag_name: tag, assets, draft });
-const releasePage = (rows, link) => ({
-  ok: true,
-  headers: new Headers(link ? { link } : undefined),
-  json: async () => rows,
-});
-const fetchRelease = async (url) => url === config.manifestUrl
-  ? manifest
-  : releasePage([release('v1.1.0', [installer('1.1.0', 2)])]);
+const fetchRelease = async (url) => {
+  assert.equal(url, config.manifestUrl);
+  return manifest;
+};
 
 function cardField(embed, name) {
   return embed.fields.find((field) => field.name.endsWith(name));
 }
 
-test('counts only published GitHub installer assets across pages, including a measured zero', async () => {
-  const requests = [];
-  const pages = [
-    releasePage([
-      release('v1.1.0', [installer('1.1.0', 0), { name: 'orange-beta.json', download_count: 600 }]),
-      release('v2.0.0', [installer('2.0.0', 300)], true),
-      release('alpha-latest', [{ name: 'orange-alpha-launcher.zip', download_count: 200 }]),
-      release('v0.9.9', [installer('0.9.8', 100)]),
-    ], '<https://example.invalid/untrusted>; rel="next"'),
-    releasePage([release('v1.0.0', [installer('1.0.0', 1234)])]),
-  ];
+const day = (date) => String(Date.parse(`${date}T00:00:00Z`) / 1000);
+const seen = (RowKey, Version, date) => ({ RowKey, Version, LastSeenDay: day(date) });
+const countingSince = (date) => ({ RowKey: 'collecting-since', Since: day(date) });
+
+// The report runs at 02:59 UTC on September 8, so the window starts on the 2nd.
+async function versionCard(rows, { released = true } = {}) {
   const data = await collectUsage({
-    now, config: { ...config, workspace: '' }, runAz: () => emptyPage,
-    fetchImpl: async (url) => {
-      if (url === config.manifestUrl) return manifest;
-      requests.push(url);
-      return pages.shift();
+    now, config: { ...config, workspace: '' },
+    runAz: (args) => {
+      if (!args.includes("PartitionKey eq 'client'")) return emptyPage;
+      if (rows instanceof Error) throw rows;
+      return { items: rows, nextMarker: {} };
     },
+    fetchImpl: released ? fetchRelease : async () => ({ ok: false }),
   });
-  assert.deepEqual(requests, [1, 2].map((page) =>
-    `https://api.github.com/repos/brnbtt/orange/releases?per_page=100&page=${page}`));
-  assert.deepEqual(data.downloads, { total: 1234, current: 0 });
-  const field = cardField(buildCard(data).embeds[0], 'GitHub installer downloads');
-  assert.match(field.value, /\*\*1,234\*\* across releases · \*\*0\*\* on v1\.1\.0/);
-  assert.match(field.value, /Website and in-app downloads use Azure/);
+  return cardField(buildCard(data).embeds[0], 'On the latest version').value;
+}
+
+test('counts each recently seen account once, on the version it last reported', async () => {
+  const value = await versionCard([
+    countingSince('2026-08-01'),
+    seen('1', '1.1.0', '2026-09-08'),
+    seen('2', '1.1.0', '2026-09-02'),
+    // Compared as numbers: 1.0.10 is newer than 1.0.9.
+    seen('3', '1.0.9', '2026-09-07'), seen('4', '1.0.10', '2026-09-07'),
+    seen('5', '1.0.8', '2026-09-07'), seen('6', '1.0.7', '2026-09-07'), seen('7', '1.0.6', '2026-09-07'),
+    seen('8', '1.2.0', '2026-09-07'),
+    // Outside the window, or not a row the relay writes.
+    seen('9', '1.1.0', '2026-09-01'), seen('00042', '1.1.0', '2026-09-07'), seen('10', 'dev', '2026-09-07'),
+    { RowKey: '11', Version: '1.1.0' },
+  ]);
+  assert.equal(value, [
+    '**2 of 8** people on v1.1.0',
+    'Older: v1.0.10 (1) · v1.0.9 (1) · v1.0.8 (1) · earlier (2)',
+    'Newer than the release: v1.2.0 (1)',
+    'Signed-in accounts that had Orange open since September 2 (7 days, UTC). People who are not signed in cannot be counted.',
+  ].join('\n'));
 });
 
-test('does not present a partial, malformed, or missing GitHub count as zero', async () => {
-  const first = releasePage([release('v1.0.0', [installer('1.0.0', 4)])], '<next>; rel="next"');
-  for (const second of [
-    { ok: false },
-    releasePage([release('v1.0.0', [installer('1.0.0', 4)])]),
-    releasePage([release('v1.1.0', [installer('1.1.0', -1)])]),
+test('says when version counts are missing or partial instead of showing zero', async () => {
+  for (const [rows, expected] of [
+    [[], /^Nothing recorded yet/],
+    [new Error('test storage error'), /^Version records could not be read/],
+    // Rows without the start marker cannot say what period they cover.
+    [[seen('1', '1.1.0', '2026-09-07')], /^Version records could not be read/],
+    [[countingSince('2026-09-06')], /^No signed-in account has had Orange open since September 6, when counting began/],
   ]) {
-    const pages = [first, second];
-    const data = await collectUsage({
-      now, config: { ...config, workspace: '' }, runAz: () => emptyPage,
-      fetchImpl: async (url) => url === config.manifestUrl ? manifest : pages.shift(),
-    });
-    assert.equal(data.downloads, null);
-    const [embed] = buildCard(data).embeds;
-    assert.match(cardField(embed, 'GitHub installer downloads').value, /^GitHub counts unavailable/);
-    assert.match(cardField(embed, 'Windows beta').value, /^\*\*v1\.1\.0\*\*/);
+    const value = await versionCard(rows);
+    assert.match(value, expected);
+    assert.doesNotMatch(value, /\*\*0/);
   }
-  const data = await collectUsage({
-    now, config: { ...config, workspace: '' }, runAz: () => emptyPage,
-    fetchImpl: async (url) => url === config.manifestUrl ? manifest
-      : releasePage([release('v1.0.0', [installer('1.0.0', 4)])]),
-  });
-  assert.deepEqual(data.downloads, { total: 4, current: null });
-  assert.doesNotMatch(cardField(buildCard(data).embeds[0], 'GitHub installer downloads').value, /v1\.1\.0/);
-});
+  const rows = (start) => [countingSince(start), seen('1', '1.1.0', '2026-09-07')];
+  assert.match(await versionCard(rows('2026-09-02')), /^\*\*1 of 1\*\* person .*\n.*September 2, when counting began\. That is not a full week yet/);
+  assert.match(await versionCard(rows('2026-09-01')), /since September 2 \(7 days, UTC\)/);
 
+  const unreleased = await versionCard(rows('2026-08-01'), { released: false });
+  assert.match(unreleased, /^The latest version is unknown today.*\nv1\.1\.0 \(1\)/);
+});
 test('fails on malformed or looping Table pagination instead of posting partial counts', () => {
   const query = (runAz) => queryTableRows({
     account: config.account,
@@ -125,6 +122,7 @@ test('uses the completed Curitiba day, real pagination, and canonical distinct D
   const calls = [];
   const runAz = (args) => {
     calls.push(args);
+    if (args.includes("PartitionKey eq 'client'")) return emptyPage;
     if (args.includes("PartitionKey eq 'profile'")) {
       return args.includes('--marker')
         ? { items: [{ RowKey: id }, { RowKey: otherId }, { RowKey: 'invalid' }], nextMarker: {} }
@@ -159,7 +157,7 @@ test('uses the completed Curitiba day, real pagination, and canonical distinct D
   assert.deepEqual(data.end, end);
   assert.deepEqual(calls[1].slice(-3), ['--marker', 'nextpartitionkey=profile', 'nextrowkey=continuation=']);
   assert.deepEqual(calls[2].slice(calls[2].indexOf('--select') + 1, -2), ['PartitionKey', 'Id', 'CreatedAt']);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.equal(data.registeredProfiles, 2);
   assert.equal(data.validSessionAccounts, 5);
   assert.equal(data.loginAccounts, 2);
@@ -172,11 +170,11 @@ test('uses the completed Curitiba day, real pagination, and canonical distinct D
   assert.equal(cardField(embed, 'On air').value, '**1h 18m** hosted');
   assert.equal(cardField(embed, 'In the audience').value, '**1h 30m** viewer time');
   assert.equal(cardField(embed, 'With company').value, '**40m** with a viewer\n51% of hosted time');
-  assert.match(cardField(embed, 'Room activity').value, /23:00–24:00 BRT.*\nPartial day · .*18h of 24h.*sampled/);
-  assert.match(cardField(embed, 'Accounts · snapshot').value, /2.*saved profiles\n.*5.*unexpired session/);
-  assert.match(cardField(embed, 'Yesterday’s sign-ins').value, /2.*Discord accounts\n.*5.*saved sign-ins/);
-  assert.match(cardField(embed, 'Windows beta').value, /^\*\*v1\.1\.0\*\*\n\[Get Orange\]/);
-  assert.match(cardField(embed, 'GitHub installer downloads').value, /\*\*2\*\* across releases · \*\*2\*\* on v1\.1\.0/);
+  assert.match(cardField(embed, 'Room activity').value, /23:00–24:00.*\nRelay logs cover .*18h of 24h.*not counted/);
+  assert.equal(cardField(embed, 'Accounts').value, '**2** saved in total\n**5** signed in within 30 days');
+  assert.match(cardField(embed, 'Yesterday’s sign-ins').value, /2.*Discord accounts\n.*5.*sign-ins/);
+  assert.match(cardField(embed, 'Latest version').value, /^\*\*v1\.1\.0\*\* for Windows\n\[Get Orange\]/);
+  assert.ok(!JSON.stringify(embed).includes(id), 'the card must not name accounts');
 });
 
 test('separates unavailable streams, collecting, and a sampled day with no streams', async () => {
@@ -196,15 +194,15 @@ test('separates unavailable streams, collecting, and a sampled day with no strea
     roomMs: 0, viewerMs: 0, watchedRoomMs: 0, streamsStarted: 0,
     viewerJoins: 0, peakRooms: 0, peakViewers: 0, coverageMs: 86_400_000,
   });
-  assert.match(unavailable.fields[0].value, /unavailable/);
-  assert.match(unconfigured.fields[0].value, /unavailable/);
-  assert.match(collecting.fields[0].value, /No relay samples yet/);
-  assert.match(invalid.fields[0].value, /No relay samples yet/);
+  assert.match(unavailable.fields[0].value, /could not be read/);
+  assert.match(unconfigured.fields[0].value, /could not be read/);
+  assert.match(collecting.fields[0].value, /logged no usage/);
+  assert.match(invalid.fields[0].value, /logged no usage/);
   assert.equal(cardField(idle, 'On air').value, '**0m** hosted');
   assert.equal(cardField(idle, 'In the audience').value, '**0m** viewer time');
-  assert.match(cardField(idle, 'Room activity').value, /\*\*24h\*\* sampled/);
+  assert.match(cardField(idle, 'Room activity').value, /cover the full day/);
   assert.doesNotMatch(cardField(idle, 'Room activity').value, /Busiest/);
-  assert.match(cardField(unavailable, 'Windows beta').value, /^Version unavailable/);
+  assert.match(cardField(unavailable, 'Latest version').value, /^Unknown today/);
 });
 
 test('rejects non-Discord webhook URLs', () => {

@@ -20,6 +20,7 @@
 use crate::auth::Identity;
 mod diagnostics;
 mod social;
+mod versions;
 use anyhow::{Context, Result};
 use base64::Engine;
 pub(crate) use diagnostics::DiagnosticsStore;
@@ -35,6 +36,22 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Every session shares one partition. The table holds thousands of rows, not
 /// millions, and a single partition keeps every lookup a point query.
 const PARTITION: &str = "session";
+
+/// Storage errors are logged, and reqwest prints the request address in them.
+/// Ours name accounts, so every storage request drops it.
+fn anonymous(error: reqwest::Error) -> reqwest::Error {
+    error.without_url()
+}
+
+/// Say where a row could not be read without quoting it, as serde would.
+fn unreadable(error: serde_json::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{:?} error at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
 
 #[derive(Clone)]
 pub(crate) struct TableStore {
@@ -162,8 +179,10 @@ impl TableStore {
             .json(&body)
             .send()
             .await
+            .map_err(anonymous)
             .context("could not reach table storage")?
             .error_for_status()
+            .map_err(anonymous)
             .context("table storage rejected the session write")?;
         Ok(())
     }
@@ -180,16 +199,22 @@ impl TableStore {
             .request(reqwest::Method::GET, &path)?
             .send()
             .await
+            .map_err(anonymous)
             .context("could not reach table storage")?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let row: SessionRow = response
+        let body = response
             .error_for_status()
+            .map_err(anonymous)
             .context("table storage rejected the session read")?
-            .json()
+            .bytes()
             .await
+            .map_err(anonymous)
+            .context("table storage did not finish the session read")?;
+        let row: SessionRow = serde_json::from_slice(&body)
+            .map_err(unreadable)
             .context("table storage returned an unreadable session row")?;
 
         let created_at = SystemTime::UNIX_EPOCH
@@ -215,12 +240,14 @@ impl TableStore {
             .header("If-Match", "*")
             .send()
             .await
+            .map_err(anonymous)
             .context("could not reach table storage")?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
         }
         response
             .error_for_status()
+            .map_err(anonymous)
             .context("table storage rejected the session delete")?;
         Ok(())
     }
@@ -278,6 +305,109 @@ mod tests {
             store().entity_path("abc"),
             "sessions(PartitionKey='session',RowKey='abc')"
         );
+    }
+
+    /// The relay logs these errors with their whole chain. reqwest puts the
+    /// request address in them, which held Discord ids, and serde quotes the
+    /// value it could not read. Neither belongs in Log Analytics.
+    #[tokio::test]
+    async fn no_storage_error_names_an_account_or_the_request_address() {
+        use axum::{http::StatusCode, response::IntoResponse, Router};
+
+        const ID: &str = "424242424242";
+        const OTHER: &str = "535353535353";
+        let identity = |id: &str| Identity {
+            id: id.into(),
+            name: "Private Name".into(),
+            avatar_url: None,
+        };
+        let relationship = crate::social::Relationship {
+            sender: identity(ID),
+            recipient: identity(OTHER),
+            revision: "r".into(),
+            state: crate::social::RelationshipState::Pending,
+        };
+        let seen = crate::versions::Seen {
+            version: crate::versions::Version::parse("1.5.9").unwrap(),
+            day: 0,
+        };
+
+        // A row whose fields hold account data where something else belongs.
+        let unreadable = format!(
+            r#"{{"Id":"{ID}","Name":["{OTHER}"],"Data":"{{\"id\":\"{ID}\",\"name\":{ID},\"state\":\"{OTHER}\"}}","value":[{{"Data":"\"{ID}\""}}]}}"#
+        );
+        let serve = |status: StatusCode, body: String| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().fallback(move || {
+                let body = body.clone();
+                async move { (status, [("etag", "\"1\"")], body).into_response() }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (endpoint, server)
+        };
+        let (failing, first) = serve(StatusCode::SERVICE_UNAVAILABLE, String::new()).await;
+        let (garbled, second) = serve(StatusCode::OK, unreadable).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+
+        let mut errors = Vec::new();
+        for endpoint in [&failing, &garbled, &unreachable] {
+            let store = TableStore::for_test(endpoint);
+            let pair = format!("{ID}-{OTHER}");
+            let blobs = DiagnosticsStore::for_test("acct", "a2V5", "diagnostics", endpoint);
+            let me = identity(ID);
+            // At once: Windows takes two seconds to refuse each connection.
+            let results = tokio::join!(
+                store.put_session(ID, &me, SystemTime::now()),
+                store.get_session(ID),
+                store.delete_session(ID),
+                store.put_profile(&me),
+                store.get_profile(ID),
+                store.get_relationship(&pair),
+                store.save_relationship(&pair, &relationship, None),
+                store.save_relationship(&pair, &relationship, Some("1")),
+                store.relationships(ID),
+                store.start_client_versions(0),
+                store.get_client_version(ID),
+                store.put_client_version(ID, seen),
+                blobs.put_report(ID, &"report"),
+            );
+            let failed = [
+                results.0.err(),
+                results.1.err(),
+                results.2.err(),
+                results.3.err(),
+                results.4.err(),
+                results.5.err(),
+                results.6.err(),
+                results.7.err(),
+                results.8.err(),
+                results.9.err(),
+                results.10.err(),
+                results.11.err(),
+                results.12.err(),
+            ];
+            errors.extend(failed.into_iter().flatten().map(|e| format!("{e:#}")));
+        }
+        // Every call fails against two of the servers. The garbled one fails
+        // the four that parse a row, and the upload, which insists on a 201.
+        assert_eq!(errors.len(), 13 * 2 + 5, "{errors:#?}");
+        for error in errors {
+            for private in [
+                ID,
+                OTHER,
+                "Private Name",
+                "http",
+                "127.0.0.1",
+                "PartitionKey",
+            ] {
+                assert!(!error.contains(private), "{private:?} in {error:?}");
+            }
+        }
+        first.abort();
+        second.abort();
     }
 
     /// Absent configuration has to mean "in memory", not "broken". Local runs

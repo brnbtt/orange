@@ -84,6 +84,7 @@ impl DiagnosticsStore {
             .body(body)
             .send()
             .await
+            .map_err(super::anonymous)
             .context("could not reach diagnostics blob storage")?;
 
         let status = response.status();

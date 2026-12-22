@@ -1,4 +1,5 @@
-//! Anonymous room occupancy in completed UTC minutes. No media or identity data.
+//! Anonymous room occupancy per UTC minute, logged as each minute completes and
+//! once more when the relay stops. No media or identity data.
 
 use serde::Serialize;
 use std::{
@@ -37,6 +38,20 @@ impl Meter {
                 .unwrap_or_else(|error| error.into_inner())
                 .advance(unix_ms(), emit);
         }
+    }
+}
+
+/// Logs the unfinished minute when the server stops. Every deploy used to drop
+/// it, along with any room opened or viewer joined since the last boundary.
+pub(crate) struct FlushOnDrop(pub(crate) Arc<Meter>);
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        self.0
+             .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .flush(unix_ms(), emit);
     }
 }
 
@@ -123,6 +138,19 @@ impl Timeline {
         self.accrue(now);
     }
 
+    fn flush(&mut self, now: u64, mut emit: impl FnMut(Bucket)) {
+        self.advance(now, &mut emit);
+        let end = self.measured_until;
+        if end > self.bucket.start_ms {
+            let next = self.new_bucket(end);
+            let last = std::mem::replace(&mut self.bucket, next);
+            emit(Bucket {
+                end_ms: end,
+                ..last
+            });
+        }
+    }
+
     fn accrue(&mut self, through: u64) {
         let elapsed = through - self.measured_until;
         self.bucket.room_ms += self.rooms * elapsed;
@@ -198,6 +226,39 @@ mod tests {
                     peak_rooms: 1,
                     peak_viewers: 2,
                     ..Bucket::default()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn stopping_mid_minute_logs_what_was_counted_since_the_last_boundary() {
+        let mut timeline = Timeline::new(0);
+        let mut buckets = Vec::new();
+        let mut emit = |bucket| buckets.push(bucket);
+        timeline.record(70_000, Change::RoomOpened, &mut emit);
+        timeline.record(80_000, Change::ViewerJoined { first: true }, &mut emit);
+        timeline.flush(95_000, &mut emit);
+        // Nothing has elapsed since, so a second flush has nothing to say.
+        timeline.flush(95_000, &mut emit);
+        assert_eq!(
+            buckets,
+            vec![
+                Bucket {
+                    start_ms: 0,
+                    end_ms: 60_000,
+                    ..Bucket::default()
+                },
+                Bucket {
+                    start_ms: 60_000,
+                    end_ms: 95_000,
+                    room_ms: 25_000,
+                    viewer_ms: 15_000,
+                    watched_room_ms: 15_000,
+                    streams_started: 1,
+                    viewer_joins: 1,
+                    peak_rooms: 1,
+                    peak_viewers: 1,
                 },
             ]
         );

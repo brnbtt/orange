@@ -14,9 +14,33 @@ async fn main() -> Result<()> {
 
     tokio::select! {
         result = orange_signal::serve(&addr) => result,
-        _ = tokio::signal::ctrl_c() => {
+        stopped = stop_requested() => {
+            stopped?;
             println!("shutting down");
             Ok(())
         }
     }
+}
+
+/// Ctrl-C, or SIGTERM where it exists.
+///
+/// Containers are stopped with SIGTERM, and the relay is process 1 there. The
+/// kernel ignores a signal process 1 has no handler for, so without this every
+/// deploy left the old relay running until the platform killed it.
+#[cfg(unix)]
+async fn stop_requested() -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted?,
+        _ = terminate.recv() => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn stop_requested() -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }

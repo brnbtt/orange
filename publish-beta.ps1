@@ -10,6 +10,7 @@ $ErrorActionPreference = "Stop"
 $script:BetaStorageAccount = "orangealpha0d8d5893e69a3"
 $script:BetaContainer = "releases"
 $script:Repository = "brnbtt/orange"
+. (Join-Path $PSScriptRoot "packaging\windows\build-environment.ps1")
 
 function New-BetaManifest {
     param(
@@ -90,13 +91,13 @@ function Get-OptionalNativeJson {
 }
 
 function Get-WorkspaceVersion {
-    $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+    $metadata = Invoke-Native { cargo metadata --no-deps --format-version 1 } | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "Could not read the workspace version" }
     ($metadata.packages | Where-Object name -eq "orange-client").version
 }
 
-# Fails in seconds on the two mistakes that otherwise surface only after a full
-# release build: forgetting to bump the version, and forgetting -Notes.
+# Fails in seconds on the mistakes that otherwise surface only after ship.ps1 has
+# pushed the version bump and finished a full release build.
 function Assert-Publishable {
     param(
         [Parameter(Mandatory = $true)][string]$Version,
@@ -113,6 +114,22 @@ function Assert-Publishable {
     if ([Text.Encoding]::UTF8.GetByteCount($Notes) -gt 500) {
         throw "Release notes exceed the 500 byte client limit."
     }
+    if (@($Notes.ToCharArray() | Where-Object { [char]::IsControl($_) }).Count -ne 0) {
+        throw "Release notes must be one line without tabs or other control characters."
+    }
+
+    # A signed-out az looks the same as an unpublished version below, so ask for
+    # something that must exist first. Not `az account show`: windows.yml ships
+    # with AZURE_STORAGE_KEY and no az login.
+    $container = Get-OptionalNativeJson -Command "az" -Arguments @(
+        "storage", "container", "show", "--account-name", $script:BetaStorageAccount,
+        "--name", $script:BetaContainer, "--auth-mode", "key", "--output", "json", "--only-show-errors"
+    )
+    if ($null -eq $container) {
+        throw "Could not read the release storage. Run: az login"
+    }
+    Invoke-Native { gh api "repos/$script:Repository" --silent 2>&1 } | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not read $script:Repository on GitHub. Run: gh auth login" }
 
     $existing = Get-OptionalNativeJson -Command "az" -Arguments @(
         "storage", "blob", "show", "--account-name", $script:BetaStorageAccount,

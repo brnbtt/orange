@@ -22,6 +22,19 @@ test('weights room and viewer time, deduplicates samples and unions coverage', (
   });
 });
 
+// A relay that is stopped mid-minute logs what it had, and its replacement
+// starts partway through the same minute. Only spans crossing a boundary are bad.
+test('counts the unfinished minute a stopping relay logs', () => {
+  const values = { room_ms: 20_000, peak_rooms: 1, streams_started: 1 };
+  const total = summarizeStreamUsage([
+    sample('old', 60_000, 80_000, values), sample('new', 90_000, 120_000),
+    sample('bad', 100_000, 130_000, values),
+  ], 0, 240_000);
+  assert.equal(total.streamsStarted, 1);
+  assert.equal(total.roomMs, 20_000);
+  assert.equal(total.coverageMs, 50_000);
+});
+
 test('finds the busiest local hour by combined viewer time, with the earliest hour winning ties', () => {
   const start = Date.parse('2026-12-03T03:00:00Z');
   const hourMs = 3_600_000;

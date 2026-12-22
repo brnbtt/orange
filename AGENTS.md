@@ -38,11 +38,9 @@ if (-not $git) { $git = "$env:ProgramFiles\Git\cmd\git.exe" }
 `. .\dev.ps1` is required before any `cargo` or `gst-inspect-1.0` invocation. It
 is idempotent and cheap; just run it.
 
-For the native UI capture scripts, bare `python` currently resolves to the
-Microsoft Store alias. The interpreter at
-`%LOCALAPPDATA%\Temp\opencode\orange-preview-tools\python\python.exe` has Pillow
-(no numpy) and runs `website/capture/prepare.py` and `capture.py`; the
-`vtracer-env` interpreter earlier notes pointed to no longer exists. Build the
+For the native UI capture scripts, bare `python` resolves to the Microsoft Store
+alias, and the temporary interpreters earlier notes pointed to are gone.
+`website/capture/prepare.py` and `capture.py` need a Python with Pillow. Build the
 prepared fixture with its own `CARGO_TARGET_DIR` so the patched entry point
 never lands in your worktree's normal build.
 
@@ -84,17 +82,41 @@ yours:
 cargo test --locked --workspace
 ```
 
+**On revisions before a0bba43 ("Keep client tests out of the real Orange
+profile"), `orange-client` tests write to the real `%APPDATA%\orange`.** On
+2026-12-22 a baseline run deleted the user's `session.json` and replaced their
+`preferences.json` with a test account. Check with `git merge-base --is-ancestor
+a0bba43 HEAD`; if it fails, redirect both folders first, after `dev.ps1`, which
+needs the real one to find GStreamer:
+
+```powershell
+$sandbox = Join-Path $env:TEMP "orange-test-profile"
+New-Item -ItemType Directory -Force "$sandbox\Roaming", "$sandbox\Local" | Out-Null
+$env:APPDATA = "$sandbox\Roaming"; $env:LOCALAPPDATA = "$sandbox\Local"
+```
+
+**Worktrees share one test binary.** Cargo gives a crate the same file name in
+`target\worktree-shared` from every worktree, so another session can replace the
+executable you are about to run, or fail to link because yours is running. For a
+gate whose result matters, such as testing combined branches, set your own
+directory before `dev.ps1`, which keeps one that is already set:
+
+```powershell
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\Temp\opencode\orange-gate-target"
+. .\dev.ps1
+```
+
 ## Releasing
 
 `ship.ps1` bumps the version, commits, pushes `origin main`, builds the
 installer, uploads it to Azure and cuts the GitHub release. Read its header
 comment; it is accurate.
 
-Five things that are not obvious:
+Seven things that are not obvious:
 
 1. **It pushes `origin main`, so `main` must be checked out and must already
-   contain your work.** From a topic-branch worktree it will push the *local*
-   `main` ref, not your branch. Fast-forward `main` onto your branch in the root
+   contain your work.** It refuses to run from another branch, or when `main` is
+   behind `origin/main`. Fast-forward `main` onto your branch in the root
    checkout and ship from there.
 2. **It refuses a dirty tracked tree.** It only commits the version bump.
    Untracked files are fine.
@@ -104,16 +126,14 @@ Five things that are not obvious:
    immediately with `CommandNotFoundException` at "Checking the working tree".
    Prepend the discovered executable's directory first:
    `$env:PATH = "$(Split-Path $git);$env:PATH"`.
-5. **Never pipe it through `2>&1 |`.** It sets `ErrorActionPreference = "Stop"`,
-   and merging a native command's stderr into the pipeline turns cargo's
-   ordinary `Compiling ...` progress into a terminating error. It will die
-   mid-run for no real reason. Let it write to the console.
+5. **New native calls in these scripts go through a wrapper.** They set
+   `ErrorActionPreference = "Stop"`, and redirected native stderr then becomes a
+   terminating error: piping `ship.ps1` died on cargo's `Compiling ...`, and
+   `deploy/azure.ps1` died on the warning `az containerapp up` prints every run.
+   `2>$null` triggers it too, even unpiped. Use `Invoke-Native { ... }`
+   (`packaging/windows/build-environment.ps1`) or `Invoke-Az`, then check
+   `$LASTEXITCODE`. `test-ship.ps1` and `test-azure-script.ps1` run both piped.
 
-   **`deploy/azure.ps1` has the same defect**, and it is easier to trip because
-   the trigger is instant: `az containerapp up` writes `WARNING: The behavior of
-   this command has been altered by the following extension: containerapp` to
-   stderr on every single run. Piped, the deploy dies on that line before it
-   builds anything.
    A root-checkout deploy also stalled before any ACR run was created; its
    source tree contained 15 old installers under `dist/` and a full build cache.
    `.dockerignore` now excludes release artifacts and the local agent library,
@@ -124,12 +144,10 @@ Five things that are not obvious:
    version, the commits and the remote untouched. Verify with `git log` and
    `Cargo.toml` rather than guessing.
 
-7. **`ship.ps1 -SkipTests` currently still runs the tests.** Dot-sourcing
-   `publish-beta.ps1 -LibraryOnly` resets the shared `$SkipTests` parameter to
-   false. This repeated the parallel suite after a passing serial release gate
-   and hit the subprocess deadlines again. Set `$env:RUST_TEST_THREADS = "1"`
-   for the shipping process when using the serial workaround below; it also
-   applies to that extra test run. Do not assume the switch skipped it.
+7. **Dot-sourcing `publish-beta.ps1` resets same-named parameters.** Its
+   `param()` block runs in the caller's scope, which is how `ship.ps1
+   -SkipTests` kept running the suite. `ship.ps1` copies every parameter to a
+   `$ship*` variable first; do the same for any you add.
 
 If the *publish* fails partway, do **not** re-run `ship.ps1` — it would bump the
 version a second time. Re-run the idempotent publisher instead:
@@ -208,8 +226,7 @@ rather than reasoning from the source alone.
   `cargo test --workspace` that printed `test result: ok` still came back as
   failure. Redirect to a file and read it instead:
   `cargo test ... > "$env:TEMP\out.txt" 2>&1; $LASTEXITCODE` then
-  `Select-String`/`Get-Content -Tail`. This is the same defect called out for
-  `ship.ps1` and `deploy/azure.ps1`, but it bites any cargo invocation.
+  `Select-String`/`Get-Content -Tail`.
 
 ## Flaky Under Load
 
@@ -255,7 +272,7 @@ returning *nothing* is a failure, not a success, when you meant to keep some.
   --all-features -- -D warnings`, `cargo fmt --all -- --check`.
 - The PowerShell contract tests are part of that gate for any packaging or
   deployment change: `packaging\windows\test-installer.ps1`,
-  `test-package-provenance.ps1`, `test-beta-publish.ps1`,
+  `test-package-provenance.ps1`, `test-beta-publish.ps1`, `test-ship.ps1`,
   `deploy\test-azure-script.ps1`. `test-package-provenance.ps1` shells out to a
   bare `git`, so in sessions without Git on `PATH` it fails with
   `CommandNotFoundException` until you prepend the discovered executable:

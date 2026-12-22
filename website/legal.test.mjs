@@ -25,6 +25,11 @@ test('privacy page describes actual data flows and current retention behavior', 
     'not automatically uploaded',
     'up to three recent filtered diagnostic logs',
     'no automatic expiration configured',
+    'stores one record with your Discord account ID, the newest Orange version',
+    'Sign-in, profile, and app version records have no automatic expiry',
+    'These totals include people who are not signed in',
+    'Signing out does not delete it',
+    'Hide from co-viewers',
   ]) {
     assert.ok(privacy.toLowerCase().includes(statement.toLowerCase()), `privacy page missing: ${statement}`);
   }

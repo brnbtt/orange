@@ -57,8 +57,7 @@ async fn authenticated_host_fetch_supplies_only_host_pixels_to_roster_viewers() 
                         };
                         // Closing a test client can reset the socket during the
                         // relay writer shutdown; production treats it as a disconnect.
-                        let _ =
-                            handle_peer_with_avatar_fetch(socket, rooms, auth, None, fetch).await;
+                        let _ = handle_peer_with(socket, rooms, auth, None, KEEPALIVE, fetch).await;
                     })
             }
         }),
@@ -1984,5 +1983,180 @@ async fn waited_presence_rechecks_relationships_before_returning_after_candidate
     assert_eq!(result["friends"][0]["state"], "offline");
     assert!(result["friends"][0].get("code").is_none());
 
+    relay.abort();
+}
+
+/// Only the relay may tell a host who arrived or left, or what its room code
+/// is. A viewer's copy of those messages used to be forwarded as sent, so
+/// anyone holding a room code could make the host build a WebRTC branch for
+/// each invented viewer or show a share code of the viewer's choosing.
+#[tokio::test]
+async fn a_viewer_cannot_forge_relay_messages_to_the_host() {
+    let app = server::router(server::AppState {
+        rooms: Rooms::default(),
+        auth: auth::Auth::new(None),
+        social: crate::social::Social::new(None),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut host = crate::connect(&url).await.unwrap();
+    host.outgoing
+        .send(Signal::Host { visible_to: vec![] })
+        .unwrap();
+    let Signal::Hosting { code, .. } = receive_client_signal(&mut host).await else {
+        panic!("expected a room")
+    };
+    let mut viewer = crate::connect(&url).await.unwrap();
+    viewer
+        .outgoing
+        .send(Signal::Join {
+            code,
+            watch_roster: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        receive_client_signal(&mut viewer).await,
+        Signal::StreamInfo { .. }
+    ));
+    let Signal::ViewerJoined { peer, .. } = receive_client_signal(&mut host).await else {
+        panic!("expected the viewer to join")
+    };
+
+    for forged in [
+        Signal::ViewerJoined {
+            peer: "forged".into(),
+            name: Some("Someone else".into()),
+            id: Some("1".into()),
+            avatar_url: None,
+        },
+        Signal::ViewerLeft { peer: peer.clone() },
+        Signal::Hosting {
+            code: "BAD-222".into(),
+            diagnostic_session: None,
+        },
+        Signal::Error {
+            message: "forged".into(),
+        },
+        Signal::Ice {
+            peer: "forged".into(),
+            mline: 0,
+            candidate: "genuine".into(),
+        },
+    ] {
+        viewer.outgoing.send(forged).unwrap();
+    }
+
+    // The candidate is the first thing to arrive, stamped with the real peer.
+    let received = receive_client_signal(&mut host).await;
+    assert!(
+        matches!(&received, Signal::Ice { peer: from, candidate, .. }
+            if *from == peer && candidate == "genuine"),
+        "host received {received:?}"
+    );
+
+    viewer.close().await;
+    host.close().await;
+    relay.abort();
+}
+
+/// A message is capped at 64 KiB, but a frame was not: the relay buffered up
+/// to 16 MiB per connection before it noticed. The header alone must be enough
+/// to refuse it.
+#[tokio::test]
+async fn an_oversized_frame_is_refused_from_its_header() {
+    use tokio::io::AsyncWriteExt;
+
+    let app = server::router(server::AppState {
+        rooms: Rooms::default(),
+        auth: auth::Auth::new(None),
+        social: crate::social::Social::new(None),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (mut peer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+    // Final text frame, masked, 64-bit length of 1 MiB, then no payload.
+    let mut header = vec![0x81, 0xff];
+    header.extend_from_slice(&(1024_u64 * 1024).to_be_bytes());
+    header.extend_from_slice(&[0; 4]);
+    peer.get_mut().write_all(&header).await.unwrap();
+    peer.get_mut().flush().await.unwrap();
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), peer.next())
+        .await
+        .expect("the relay kept waiting for an oversized payload");
+    assert!(!matches!(
+        ended,
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))
+    ));
+    relay.abort();
+}
+/// A host whose machine slept or lost its network never closes its socket.
+/// Nothing noticed, so friends kept seeing a live stream nobody could join.
+/// A peer that is merely quiet must survive the same wait by answering pings.
+#[tokio::test]
+async fn a_silent_host_is_dropped_while_a_quiet_one_stays() {
+    use axum::{extract::ws::WebSocketUpgrade, routing::get, Router};
+
+    let rooms = Rooms::default();
+    let served = rooms.clone();
+    let keepalive = Keepalive {
+        ping: Duration::from_millis(100),
+        idle: Duration::from_millis(600),
+    };
+    let app = Router::new().route(
+        "/ws",
+        get(move |ws: WebSocketUpgrade| {
+            let rooms = served.clone();
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    let auth = auth::Auth::new(None);
+                    let _ =
+                        handle_peer_with(socket, rooms, auth, None, keepalive, avatar::fetch).await;
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut quiet = crate::connect(&url).await.unwrap();
+    quiet
+        .outgoing
+        .send(Signal::Host { visible_to: vec![] })
+        .unwrap();
+    let Signal::Hosting { code, .. } = receive_client_signal(&mut quiet).await else {
+        panic!("expected a room")
+    };
+    // Kept open but never read again, so it answers no pings.
+    let (mut silent, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    silent
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            Signal::Host { visible_to: vec![] }.to_json(),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        receive_signal(&mut silent).await,
+        Signal::Hosting { .. }
+    ));
+    assert_eq!(rooms.lock().await.len(), 2);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rooms.lock().await.len() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the silent host's room was never removed");
+    tokio::time::sleep(keepalive.idle * 2).await;
+    assert!(rooms.lock().await.contains_key(&code));
+
+    quiet.close().await;
+    drop(silent);
     relay.abort();
 }

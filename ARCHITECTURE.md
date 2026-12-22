@@ -111,7 +111,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/friends.rs` | Serialized friend snapshot/mutation polling, cancellable account resets, request revision tracking |
 | `crates/orange-client/src/view/requests.rs` | Home request inbox, incoming Accept/Decline and outgoing Pending/Cancel |
 | `crates/orange-client/src/capture.rs` | `PrintWindow` window stills, primary-screen stills, BGRA buffers, GPUI image conversion |
-| `crates/orange-client/src/supervisor.rs` | Finds GStreamer (bundled copy first), launches `orange.exe`, bounds/cancels window enumeration and owns its output readers, parses child stdout/stderr, resolution/frame-rate choices, diagnostic retention |
+| `crates/orange-client/src/supervisor.rs` | Finds GStreamer (bundled copy first), launches `orange.exe`, bounds/cancels window enumeration and owns its output readers, parses child stdout/stderr, resolution/frame-rate choices, diagnostic retention. Puts host and watch children in a kill-on-close job so they end with the client |
 | `crates/orange-client/src/supervisor_list_tests.rs` | Real-child tests of enumeration output, cancellation, deadlines and errors |
 | `crates/orange-client/src/troubleshoot.rs` | On-demand Settings checks, owned diagnostic and repair child jobs, schema 1/2 report validation, last-connection summary and copyable results |
 | `crates/orange-client/src/troubleshoot/history.rs` | Bounded recent JSONL tails, per-connection historical outcomes and sanitized build/timestamp evidence |
@@ -121,7 +121,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/i18n/en.rs`, `i18n/pt_br.rs` | The two catalogs. Adding a field to `Catalog` is a compile error until both files fill it |
 | `crates/orange-client/src/session.rs` | Reads CLI session JSON including the relay token; atomically reads/writes client preferences and the friend roster |
 | `crates/orange-client/src/client.rs` | Native notification icon, message-only HWND/thread, events, bounded cleanup, fail-fast ownership policy |
-| `crates/orange-client/src/update.rs` | Beta checks, fixed-host/manifest validation, SHA-256 download verification, jobs, updater handoff |
+| `crates/orange-client/src/update.rs` | Beta checks, fixed-host/manifest validation, SHA-256 download verification, jobs, updater handoff, and noticing a failed install from the updater's `%LOCALAPPDATA%\orange\update-error.txt` |
 | `crates/orange-client/src/update_tests.rs` | The `update.rs` test module, in a sibling file because it outgrew the module |
 
 The client requests automatic zero-copy encoder selection and leaves bitrate selection to the media child after output resolution and frame rate are known. The measured automatic policy anchors at 18 Mbps for 1080p60, scales sublinearly with pixels and linearly with frame rate, and caps at 80 Mbps with a client-visible quality warning. A default `--max-bitrate` of 20 Mbps then lowers it silently, because the stream has no congestion control and one encoder feeds every viewer: 1440p, 4K and 120 fps rates exceeded slower viewers' links and arrived as low FPS. 1080p60 is unaffected. Selection prefers H.265 (Media Foundation, then NVIDIA) and falls back to H.264 (Media Foundation, then NVIDIA). The CLI defaults to explicit Media Foundation H.265; `--bitrate` remains an advanced override.
@@ -169,7 +169,7 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/targets.rs` | Capturable-window enumeration/filtering, HWND-to-PID and executable lookup, late-join redraw request |
 | `crates/orange/src/follow.rs` | Which windows count as one game (League's client and its match window), and when the host moves the stream between them |
 | `crates/orange/src/audio_scope.rs` | Which process tree the host's audio keeps or leaves out, including finding Discord's root process for whole-screen sharing |
-| `crates/orange/src/text.rs` | System font loading (Segoe UI, Bahnschrift, Cascadia Mono) and glyph rasterization for the overlay and connection surface |
+| `crates/orange/src/text.rs` | System font loading (Segoe UI, Bahnschrift, Cascadia Mono), with a fallback font chosen by script for characters those lack, and glyph rasterization for the overlay and connection surface. Fallbacks load on first use, because the CJK ones are 10-20 MB each |
 | `crates/orange/src/connection.rs` | Privacy-safe connection progress stages and failures shared by signalling, WebRTC and playback |
 | `crates/orange/src/troubleshoot.rs` | Diagnostic command: media component availability, signalling, STUN, isolated ICE gathering and Windows firewall inspection |
 | `crates/orange/src/network_diagnostics.rs` | Bounded metadata-only candidate lifecycle events, selected-route stats correlation, native runtime version and isolated ICE gathering probe |
@@ -188,6 +188,9 @@ animation gate as the grid and logo aura.
 | `crates/orange-signal/src/protocol.rs` | Serde-tagged `Signal` protocol and relay-controlled peer routing IDs |
 | `crates/orange-signal/src/client.rs` | WebSocket tasks/channels, heartbeat, graceful-close request, task await/reap, abort fallback |
 | `crates/orange-signal/src/relay.rs` | Room codes, in-memory rooms, role rules, routing, viewer cap, queues and rate limit |
+| `crates/orange-signal/src/relay/roster.rs`, `relay/avatar.rs` | Co-viewer snapshots and profile visibility; bounded Discord avatar download and normalization |
+| `crates/orange-signal/src/usage.rs` | Anonymous room and viewer occupancy, logged per minute and on shutdown for the daily report |
+| `crates/orange-signal/src/versions.rs`, `crates/orange-signal/src/store/versions.rs` | Newest client version and last-seen day per account, for the daily report; written in the background only when one changes |
 | `crates/orange-signal/src/relay_tests.rs` | The `relay.rs` test module, in a sibling file because it outgrew the module |
 | `crates/orange-signal/src/server.rs` | Axum routes, 512-connection semaphore, OAuth HTTP endpoints, `/ws` |
 | `crates/orange-signal/src/auth.rs` | Discord OAuth exchange, pending attempts, opaque sessions cached in memory over a durable store, expiration and capacities |
@@ -195,7 +198,7 @@ animation gate as the grid and logo aura.
 | `crates/orange-signal/src/diagnostics.rs`, `crates/orange-signal/src/store/diagnostics.rs` | Support upload validation/admission and private Azure Blob persistence using server-only account credentials |
 | `crates/orange-signal/src/social.rs` | Canonical mutual relationships, request transitions, revisions and account admission bounds |
 | `crates/orange-signal/src/store/social.rs` | Profile and friendship entities in the existing table, ETag conditional writes and paginated queries |
-| `crates/orange-relay/src/main.rs` | Production relay entry, `PORT`, Ctrl-C shutdown selection |
+| `crates/orange-relay/src/main.rs` | Production relay entry, `PORT`, Ctrl-C and SIGTERM shutdown |
 | `crates/orange-updater/src/main.rs` | Updater argument parser, parent wait, checksum, silent installer, restart/failure record |
 
 ## Friends And Presence
@@ -457,6 +460,10 @@ webrtcbin OPUS pad
   creator threads. Incomplete native cleanup is fail-fast; detaching a thread
   with unprovable HWND/context ownership is not allowed.
 - `SignalClient::close` requests graceful WebSocket close and awaits/reaps tasks; abort handles unfinished work and drop fallback. Other workers are cancelled/disconnected and joined.
+- Host and watch children also belong to a kill-on-close job object held by the
+  client, because an abort or a kill from Task Manager runs no drops and used to
+  leave a host streaming with nothing to stop it. `orange login` is left out: a
+  browser it opens could join the job and be closed with Orange.
 - Requested `webrtcbin` and tee pads are owned by branch guards and released.
   Temporary block/idle and bitrate probes are removed on rollback or teardown.
 - Teardown combines primary and cleanup errors rather than hiding either one.
@@ -468,7 +475,9 @@ listed below. Ordinary Windows location variables (`APPDATA`, `LOCALAPPDATA`,
 `ProgramFiles`, `PATH` and `WINDIR`) and Cargo's standard build variables are
 omitted. Names beginning `ORANGE_TEST_` and not listed here belong to individual
 tests, which use them to mark the child half of a bounded subprocess run; they
-are named in the test that owns them.
+are named in the test that owns them. `orange-client` tests keep their session
+and preferences files in a temporary directory, or in `ORANGE_TEST_DATA_DIR`
+when it is set, never in the real profile.
 
 | Variable | Read by | Meaning |
 | --- | --- | --- |
@@ -485,6 +494,7 @@ are named in the test that owns them.
 | `ORANGE_DIAGNOSTICS_CONTAINER` | `crates/orange-signal/src/store/diagnostics.rs` | Enables private support report uploads using the same `ORANGE_TABLE_ACCOUNT` and `ORANGE_TABLE_KEY`; provisioned as `diagnostics` by `deploy/azure.ps1` |
 | `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI` | `crates/orange-signal/src/auth.rs` | Discord OAuth. Absent leaves identity off and peers anonymous |
 | `ORANGE_GOOGLE_SITE_VERIFICATION` | `crates/orange-signal/src/server.rs` | Optional Google Search Console verification filename, served at its exact root-level path |
+| `ORANGE_USAGE_LOGS` | `crates/orange-signal/src/usage.rs` | `1` logs anonymous occupancy per minute. Set in the `Dockerfile`; absent elsewhere |
 | `PORT` | `crates/orange-relay/src/main.rs` | Listen port, injected by Container Apps. Defaults to 9000 |
 
 ## Compatibility Contracts
@@ -496,6 +506,7 @@ are named in the test that owns them.
 | Client window discovery JSON from `orange list --json` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --show-cursor --visible-to`; `watch --code --server --cascade --profile` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
 | `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; `wait`/`since` opt into bounded waiting and a response `revision`, `watching=true` opts into the `watching` state | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |
+| `User-Agent: orange/<version>` on signed-in `/friends` and `/presence` requests, and the `client` table rows made from it | producer: `crates/orange-client/src/presence.rs`; consumers: `crates/orange-signal/src/versions.rs`, `automation/daily-usage-report.mjs` |
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Watch stdout markers `[watch-status] ended`, `[watch-host] <json>` and exact `[watch] ice: Failed/Connected/Completed` lines; normal exit 1 qualifies initial ICE failure for one client retry | producer: `crates/orange/src/peer.rs`, `peer/watch.rs`; consumer: `crates/orange-client/src/supervisor.rs` and `main.rs` |
@@ -542,7 +553,7 @@ are named in the test that owns them.
 | Which GStreamer elements ship in the installer | `packaging/windows/stage-gstreamer.ps1` |
 | Release procedure (bump, test, commit, push, publish) | `ship.ps1` |
 | Pre-push gate | `packaging/hooks/pre-push.ps1` |
-| Continuous integration | `.github/workflows/ci.yml` |
+| Continuous integration | `.github/workflows/ci.yml`, `.github/workflows/windows.yml` |
 | Application icon or logo | `assets/` |
 | Azure single-replica deployment | `deploy/azure.ps1` |
 | Public website and live Windows download | `website/`, `deploy/website.ps1`; hosting and preview instructions in `website/README.md` |
@@ -617,17 +628,20 @@ The fast subset of the source gates runs automatically on `git push` once
 `git config core.hooksPath packaging/hooks` is set. See
 `packaging/hooks/pre-push.ps1` for what it covers and what it deliberately
 leaves to the full matrix above. `.github/workflows/ci.yml` runs the same
-subset on GitHub so the gate holds whether or not that hook is installed; it
-cannot cover `orange` or `orange-client`, which need GStreamer and Win32.
+subset on GitHub so the gate holds whether or not that hook is installed.
+`.github/workflows/windows.yml` runs the whole workspace suite on pull requests,
+covering the crates that need GStreamer and Win32.
 
 Direct PowerShell contract tests do not publish or deploy:
 
 ```powershell
 .\deploy\test-azure-script.ps1
+.\deploy\test-website-script.ps1
 .\packaging\windows\test-build-environment.ps1
 .\packaging\windows\test-installer.ps1
 .\packaging\windows\test-package-provenance.ps1
 .\packaging\windows\test-beta-publish.ps1
+.\packaging\windows\test-ship.ps1
 ```
 
 External gates are installed interactive media acceptance on required GPU
@@ -637,13 +651,14 @@ not a source-level result.
 
 ## Deployment Model And Boundaries
 
-- The public landing page is plain HTML/CSS/JavaScript in the existing release storage account's `$web` container. `deploy/website.ps1` uploads sixteen allowlisted assets, including self-hosted identity fonts and native gaming/friend-flow captures with demo data, and adds an origin-scoped Blob CORS rule. The browser resolves the latest download from the live beta manifest. Each site deploy also snapshots that manifest's public Azure installer into the HTML for failed checks or disabled JavaScript; GitHub releases are private. Normal browser downloads follow app releases automatically; redeploying refreshes the fallback snapshot. Hosting has no fixed compute charge, with storage, operations and bandwidth metered.
+- The public landing page is plain HTML/CSS/JavaScript in the existing release storage account's `$web` container. `deploy/website.ps1` uploads twenty-one allowlisted assets, including self-hosted identity fonts and native gaming/friend-flow captures with demo data, and adds an origin-scoped Blob CORS rule. The browser resolves the latest download from the live beta manifest. Each site deploy also snapshots that manifest's public Azure installer into the HTML for failed checks or disabled JavaScript; the Azure copy is the one the app updates from, so the site does not depend on GitHub. Normal browser downloads follow app releases automatically; redeploying refreshes the fallback snapshot. Hosting has no fixed compute charge, with storage, operations and bandwidth metered.
 - Azure is deliberately pinned to one always-on replica in `deploy/azure.ps1`.
 - Sessions are durable in Azure Table Storage, so a deploy no longer signs users out. Memory is a read-through cache in front of it; the store is consulted only on a miss. Login and durable restoration share the same 4,096-entry eviction policy; replacing a cached token neither evicts another entry nor renews its original expiration.
 - Rooms and pending OAuth attempts are still in memory. A revision switch, deploy, or restart interrupts every active room. There is no horizontal-scaling claim: rooms are per-process, so two replicas behind one ingress could put host and viewer on different instances.
-- Unreachable session storage degrades rather than fails: a lookup returns nothing but is never treated as proof that a session is absent, and a login that cannot be persisted still succeeds for the life of the process.
+- Unreachable session storage degrades rather than fails: a failed lookup leaves a WebSocket peer anonymous and answers HTTP requests with 503, never as proof that a session is absent, and a login that cannot be persisted still succeeds for the life of the process.
 - The process accepts at most 512 concurrent WebSocket connections and each room accepts at most 16 viewers.
-- Each peer has a 64-message outbound queue. Inbound signalling permits 256 text messages per 10-second fixed window; WebSocket messages cap at 64 KiB.
+- Each peer has a 64-message outbound queue. Inbound signalling permits 256 text messages per 10-second fixed window; WebSocket messages and frames cap at 64 KiB. The relay pings every 25 seconds and drops a peer after 80 seconds without any frame, so a host that vanished stops being listed.
+- Only SDP and ICE are routed between peers. Every other message type is the relay's own and is ignored when a peer sends it.
 - Auth memory is bounded to 1,024 pending attempts and 4,096 cached sessions, with 10-minute pending and 30-day session lifetimes. The session bound is a cache limit, not a user limit: eviction drops the memory copy and the row survives.
 - Presence uses bounded HTTP long-polls independently of the 512 streaming WebSocket permits. Up to 512 presence waits may be idle; the 32 social I/O permits still bound authentication and relationship reads. Updated clients renew a completed wait immediately, with 15-second retry/legacy fallback. Discovery latency includes the 250 ms room check, HTTP/storage latency and the client's 500 ms UI tick.
 - Direct ICE and public Google STUN are configured; no TURN configuration exists, so TURN-required networks are unsupported.

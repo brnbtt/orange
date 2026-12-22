@@ -30,7 +30,7 @@ jobs:
         with:
           node-version: '24'
       - name: website and usage automation behavior
-        run: node --test website/release.test.mjs website/i18n.test.mjs automation/daily-usage-report.test.mjs
+        run: node --test website/release.test.mjs website/i18n.test.mjs website/legal.test.mjs automation/daily-usage-report.test.mjs automation/stream-usage.test.mjs
 
   gate:
     runs-on: ubuntu-latest

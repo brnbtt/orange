@@ -74,3 +74,37 @@ test('network and HTTP failures leave downloads reachable', async () => {
     assert.match(result.status.textContent, /0\.9\.2/);
   }
 });
+
+// The EN/PT buttons rewrite every translated element, including the version
+// line. Switching language used to erase the version, or the failure notice,
+// and switching back did not restore it.
+test('switching language keeps the version line and the failure notice', async () => {
+  const [i18n, release] = await Promise.all(['i18n.js', 'release.js']
+    .map((name) => readFile(new URL(`./${name}`, import.meta.url), 'utf8')));
+  for (const [fetch, english, portuguese] of [
+    [async () => ({ ok: true, json: async () => manifest }), /^Version 1\.0\.0 /, /^Versão 1\.0\.0 /],
+    [async () => { throw new Error('Offline'); }, /^Update check unavailable.*0\.9\.2/, /^Não foi possível.*0\.9\.2/],
+  ]) {
+    const links = [{ href: fallback, textContent: '' }];
+    const status = { dataset: { i18n: 'download.platforms' }, textContent: '' };
+    const sandbox = {
+      fetch, AbortSignal,
+      navigator: { language: 'en-US' },
+      localStorage: { getItem: () => null, setItem() {} },
+      document: {
+        documentElement: {}, querySelector: () => null,
+        querySelectorAll: (selector) => selector === '[data-download]' ? links
+          : selector === '[data-i18n]' ? [status] : [],
+        getElementById: (id) => id === 'release-status' ? status : { textContent: '' },
+      },
+    };
+    sandbox.window = sandbox;
+    runInNewContext(i18n, sandbox);
+    await runInNewContext(release, sandbox);
+    assert.match(status.textContent, english);
+    sandbox.orangeI18n.set('pt-BR');
+    assert.match(status.textContent, portuguese);
+    sandbox.orangeI18n.set('en');
+    assert.match(status.textContent, english);
+  }
+});

@@ -27,6 +27,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 const CONNECTION_CAPACITY: usize = 512;
+const MAX_SIGNAL_BYTES: usize = 64 * 1024;
 static CONNECTIONS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(CONNECTION_CAPACITY)));
 
@@ -66,7 +67,10 @@ pub async fn serve(addr: &str) -> Result<()> {
         router(state),
         std::env::var("ORANGE_GOOGLE_SITE_VERIFICATION").ok(),
     );
-    let app = if let Some(usage) = crate::usage::Meter::from_env() {
+    let usage = crate::usage::Meter::from_env();
+    // Held for as long as this future is, so stopping the server flushes it.
+    let _flush = usage.clone().map(crate::usage::FlushOnDrop);
+    let app = if let Some(usage) = usage {
         tokio::spawn(usage.clone().flush_completed_minutes());
         app.layer(axum::Extension(usage))
     } else {
@@ -287,12 +291,16 @@ async fn auth_callback(
         return auth_page("Discord sign-in failed", "Discord did not return a code.");
     };
 
-    match app.auth.complete(&state, &code).await {
-        Ok(_) => auth_page(
+    // Closing the tab cancels this handler. On its own task the exchange still
+    // finishes, so the desktop is not left polling an attempt that nobody will
+    // complete and the session is still written to storage.
+    let completion = tokio::spawn(async move { app.auth.complete(&state, &code).await });
+    match completion.await {
+        Ok(Ok(_)) => auth_page(
             "Signed in to Orange",
             "You can close this tab and return to the desktop app.",
         ),
-        Err(_) => auth_page(
+        _ => auth_page(
             "Discord sign-in failed",
             "Return to Orange and start sign-in again.",
         ),
@@ -442,6 +450,9 @@ async fn presence(
         None
     };
 
+    app.social
+        .versions
+        .record(&identity.id, user_agent(&headers));
     if let Err(error) = app.social.admit_read(&identity.id).await {
         return social_error(error);
     }
@@ -625,6 +636,9 @@ async fn friends(State(app): State<AppState>, headers: HeaderMap) -> Response {
         Ok(identity) => identity,
         Err(response) => return *response,
     };
+    app.social
+        .versions
+        .record(&identity.id, user_agent(&headers));
     if let Err(error) = app.social.admit_read(&identity.id).await {
         return social_error(error);
     }
@@ -673,6 +687,10 @@ fn social_error(error: crate::social::Error) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             "friend or request limit reached",
         ),
+        Error::Busy => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests right now; try again shortly",
+        ),
         Error::Storage(error) => {
             eprintln!("[friends] storage operation failed: {error:#}");
             (
@@ -697,6 +715,10 @@ async fn authenticated_identity(
         )),
         Err(error) => Err(Box::new(social_error(crate::social::Error::Storage(error)))),
     }
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::USER_AGENT)?.to_str().ok()
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -726,7 +748,10 @@ fn ws_upgrade_with_limit(
     let Ok(permit) = connections.try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    ws.max_message_size(64 * 1024)
+    // The message limit alone is checked after a frame has been buffered, and
+    // frames default to 16 MiB.
+    ws.max_message_size(MAX_SIGNAL_BYTES)
+        .max_frame_size(MAX_SIGNAL_BYTES)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             handle_socket(socket, app, usage).await;
