@@ -16,6 +16,7 @@ const LIST_AVATAR: f32 = 16.0;
 const LIST_NAME: f32 = LIST_INSET + LIST_AVATAR + 7.0;
 const GAP: f32 = 8.0;
 const CHIP_TOP: f32 = MARGIN + BUTTON + GAP;
+pub(super) const LIST_TOP: f32 = CHIP_TOP + CHIP_HEIGHT + GAP;
 
 fn profile_action(sharing_profile: bool) -> (&'static str, &'static str) {
     if sharing_profile {
@@ -25,27 +26,17 @@ fn profile_action(sharing_profile: bool) -> (&'static str, &'static str) {
     }
 }
 
-pub(super) fn render(
-    state: &OverlayState,
-    panels: &mut Vec<Panel>,
-    hits: &mut Vec<Hit>,
-    layout: Layout,
-) -> Option<Panel> {
-    let Layout {
-        frame: (fw, fh),
-        render_scale,
-        raster_scale,
-        alpha,
-        now,
-    } = layout;
-    let roster = state.displayed_watch_roster()?;
-    let width = fw / render_scale - MARGIN * 2.0;
-    let height = fh / render_scale - CHIP_TOP - (MARGIN + BUTTON + GAP);
-    if width < CHIP_HEIGHT || height < CHIP_HEIGHT {
-        return None;
-    }
+/// The room between the margins, and between the chip's top and the bottom
+/// controls.
+fn space(layout: Layout) -> Option<(f32, f32)> {
+    let width = layout.logical_width() - MARGIN * 2.0;
+    let height = layout.frame.1 / layout.render_scale - CHIP_TOP - (MARGIN + BUTTON + GAP);
+    (width >= CHIP_HEIGHT && height >= CHIP_HEIGHT).then_some((width, height))
+}
 
-    let n = roster.others.len();
+/// How many avatars the chip for `n` co-viewers has room for, whether it
+/// counts the rest, and how wide that makes it.
+fn chip(n: usize, width: f32) -> (usize, bool, f32) {
     let has_text = text::available();
     let icon_space = |icons: usize| AVATAR + icons.saturating_sub(1) as f32 * (AVATAR - OVERLAP);
     let icons = (1..=n.clamp(1, MAX_ICONS))
@@ -61,6 +52,43 @@ pub(super) fn render(
     } else {
         CHIP_PAD * 2.0 + icon_space(icons) + if badge { BADGE } else { 0.0 }
     };
+    (icons, badge, chip_width)
+}
+
+/// The chip's width when there is one, whether or not the controls show it.
+pub(super) fn chip_width(state: &OverlayState, layout: Layout) -> Option<f32> {
+    let roster = state.displayed_watch_roster()?;
+    let (width, _) = space(layout)?;
+    Some(chip(roster.others.len(), width).2)
+}
+
+pub(super) fn render(
+    state: &OverlayState,
+    panels: &mut Vec<Panel>,
+    hits: &mut Vec<Hit>,
+    layout: Layout,
+    chip_room: f32,
+) -> Option<Panel> {
+    if chip_room <= 0.0 {
+        return None;
+    }
+    let layout = Layout {
+        alpha: layout.alpha * chip_room,
+        ..layout
+    };
+    let Layout {
+        frame: (fw, _),
+        render_scale,
+        raster_scale,
+        alpha,
+        now,
+    } = layout;
+    let roster = state.displayed_watch_roster()?;
+    let (width, height) = space(layout)?;
+
+    let n = roster.others.len();
+    let has_text = text::available();
+    let (icons, badge, chip_width) = chip(n, width);
     let x = fw - (MARGIN + chip_width) * render_scale;
     let y = CHIP_TOP * render_scale;
     let panel_width = width.min(LIST_WIDTH);
@@ -164,7 +192,7 @@ pub(super) fn render(
     let x = fw - (MARGIN + panel_width) * render_scale;
     // The list drops a few pixels into place as it fades in, and lifts
     // back toward the chip as it closes.
-    let y = (CHIP_TOP + CHIP_HEIGHT + GAP - 6.0 * (1.0 - reveal)) * render_scale;
+    let y = (LIST_TOP - 6.0 * (1.0 - reveal)) * render_scale;
     let alpha = alpha * reveal;
     let share_hover = state.hover(Control::ShareViewerProfile, now);
     let list = cluster(

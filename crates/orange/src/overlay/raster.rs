@@ -8,6 +8,7 @@ use crate::connection::ConnectionStage;
 use crate::text::{self, Weight};
 use crate::window::connection_surface::rounded as rounded_rect;
 
+mod notice;
 mod reveal;
 mod roster;
 mod vignette;
@@ -139,6 +140,36 @@ fn status_expanded(hovered: bool) -> bool {
 
 fn status_max_width(logical_width: f32) -> f32 {
     (logical_width - MARGIN * 2.0 - BUTTON - 8.0).max(0.0)
+}
+
+/// The backdrop of a status pill, dimmed to `alpha` with its ink at `ink`.
+fn pill(
+    pixmap: &mut Pixmap,
+    (x, y, w, h): (f32, f32, f32, f32),
+    r: f32,
+    scale: f32,
+    alpha: f32,
+    ink: f32,
+) {
+    // The backdrop dims less than the ink, so a dimmed cluster keeps its
+    // contrast over bright picture instead of washing out.
+    let backing = 0.4 + 0.6 * alpha;
+    // A soft shadow, built from a few faint rings, separates the pill from
+    // bright picture without a hard outline.
+    for ring in 1..=4 {
+        let grow = ring as f32 * scale;
+        fill_round(
+            pixmap,
+            x - grow,
+            y - grow + scale,
+            w + grow * 2.0,
+            h + grow * 2.0,
+            r + grow,
+            rgba((0.0, 0.0, 0.0), 0.05 * backing),
+        );
+    }
+    fill_round(pixmap, x, y, w, h, r, rgba(PANEL, 0.74 * backing));
+    outline(pixmap, (x, y, w, h), r, scale, rgba(CREAM, 0.10 * ink));
 }
 
 /// A panel with text of its own: the co-viewer list. `scale` is raster
@@ -538,11 +569,18 @@ fn render_controls(state: &mut OverlayState) -> Option<gst_video::VideoOverlayCo
         status_cluster(state, connection, layout, pulse),
     );
     let status_end = panels.len();
+    let mut chip_room = 1.0;
+    if connection.is_none() {
+        if let Some((notice, room)) = notice::render(state, layout) {
+            panels.push(notice);
+            chip_room = room;
+        }
+    }
     if alpha > 0.0 {
         close_button(state, layout, &mut panels, &mut hits);
     }
     let roster_menu = if connection.is_none() && alpha > 0.0 {
-        roster::render(state, &mut panels, &mut hits, layout)
+        roster::render(state, &mut panels, &mut hits, layout, chip_room)
     } else {
         None
     };
@@ -657,17 +695,20 @@ fn status_cluster(
             text::width(&n.to_string(), count_size, Weight::Mono) / ps
         })
     };
-    let show_viewers = viewers.is_some() && has_text;
+    let max_w = status_max_width(layout.logical_width()).max(h);
     let divider_x = live_x + live_w + 10.0;
     let eye_x = divider_x + 10.0;
     let count_x = eye_x + EYE + 5.0;
+    // The narrowest windows have room for LIVE beside the close button and
+    // nothing else; half an eye hanging off the pill says less than none.
+    let show_viewers =
+        viewers.is_some() && has_text && count_x + count_width(viewers) + STATUS_PAD <= max_w;
     let end = if show_viewers {
         count_x + count_width(viewers).max(count_width(previous) * (1.0 - turn))
     } else {
         live_x + live_w
     };
     let base = end + STATUS_PAD;
-    let max_w = status_max_width(layout.logical_width()).max(h);
     let detail_size = 12.0 * ps;
     let detail_room = max_w - base - DETAIL_LEAD;
 
@@ -705,26 +746,8 @@ fn status_cluster(
         outer_h * ps,
         |pixmap| {
             let o = shadow * ps;
-            // The backdrop dims less than the ink, so a dimmed cluster keeps
-            // its contrast over bright picture instead of washing out.
-            let backing = 0.4 + 0.6 * sa;
             let (pw, ph) = (w * ps, h * ps);
-            // A soft shadow, built from a few faint rings, separates the pill
-            // from bright picture without a hard outline.
-            for ring in 1..=4 {
-                let grow = ring as f32 * ps;
-                fill_round(
-                    pixmap,
-                    o - grow,
-                    o - grow + ps,
-                    pw + grow * 2.0,
-                    ph + grow * 2.0,
-                    ph / 2.0 + grow,
-                    rgba((0.0, 0.0, 0.0), 0.05 * backing),
-                );
-            }
-            fill_round(pixmap, o, o, pw, ph, ph / 2.0, rgba(PANEL, 0.74 * backing));
-            outline(pixmap, (o, o, pw, ph), ph / 2.0, ps, rgba(CREAM, 0.10 * sa));
+            pill(pixmap, (o, o, pw, ph), ph / 2.0, ps, sa, sa);
             let mid = o + ph / 2.0;
             live_mark(pixmap, (o + mark_x * ps, mid), LIVE_MARK * ps, beat, sa);
             if !has_text {
@@ -2090,6 +2113,33 @@ mod tests {
             width < limit - 0.1 && width > limit - 12.0,
             "{width} of {limit}"
         );
+    }
+
+    #[test]
+    fn the_viewer_count_is_whole_or_absent_in_the_narrowest_window() {
+        gst::init().unwrap();
+        let pill = |client: (u32, u32), viewers: Option<usize>| {
+            let mut state = populated_state();
+            state.video = client;
+            state.client = client;
+            state.viewers = viewers;
+            state.pinned = true;
+            state.animations_enabled = false;
+            render(&mut state).unwrap();
+            let find = |control| {
+                *state
+                    .hits
+                    .iter()
+                    .find(|hit| hit.control == control)
+                    .unwrap()
+            };
+            let (stats, close) = (find(Control::Stats), find(Control::Close));
+            assert!(stats.x + stats.w < close.x);
+            stats.w
+        };
+        // Too narrow: exactly the pill of a stream with no count to show.
+        assert_eq!(pill((128, 228), Some(3)), pill((128, 228), None));
+        assert!(pill((228, 128), Some(3)) > pill((228, 128), None));
     }
 
     #[test]
