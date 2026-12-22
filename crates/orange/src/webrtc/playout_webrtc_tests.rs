@@ -104,6 +104,9 @@ fn marker_separation(delay_ms: u64, stress: bool) -> i64 {
         .property_from_str("bundle-policy", "max-bundle")
         .build()
         .unwrap();
+    for bin in [&sender, &receiver] {
+        crate::test_support::keep_on_loopback(bin);
+    }
     configure_receive_transport(&receiver, true).unwrap();
     send_pipeline
         .add_many([video.upcast_ref(), audio.upcast_ref(), &sender])
