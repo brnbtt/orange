@@ -8,6 +8,20 @@ use std::io;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
+/// Keep a test's peer connection on this PC.
+///
+/// Listening on every address makes Windows ask to open the firewall for each
+/// newly built test binary, and the answer stays behind as permanent rules.
+pub(crate) fn keep_on_loopback(webrtcbin: &gstreamer::Element) {
+    use gstreamer::prelude::*;
+    // Reading the address needs Windows sockets, which std starts on first use.
+    drop(std::net::UdpSocket::bind("127.0.0.1:0"));
+    let accepted = webrtcbin
+        .property::<gstreamer::glib::Object>("ice-agent")
+        .emit_by_name::<bool>("add-local-ip-address", &[&"127.0.0.1"]);
+    assert!(accepted, "the peer connection refused the loopback address");
+}
+
 pub(crate) fn run_in_bounded_subprocess(env: &str, test: &str) -> bool {
     if std::env::var_os(env).is_some() {
         return false;

@@ -201,8 +201,8 @@ fn build_av1_depayloader(diagnostic_role: &str) -> Result<ReceiveElement> {
     build_video_depayloader(Codec::Av1, diagnostic_role)
 }
 
-fn build_live_video_queue(diagnostic_role: &str) -> Result<ReceiveElement> {
-    build_receive_element(diagnostic_role, "video-playout-queue", "queue", || {
+fn build_live_queue(diagnostic_role: &str, name: &'static str) -> Result<ReceiveElement> {
+    build_receive_element(diagnostic_role, name, "queue", || {
         gst::ElementFactory::make("queue")
             .property("max-size-buffers", 0u32)
             .property("max-size-bytes", 16_000_000u32)
@@ -212,7 +212,7 @@ fn build_live_video_queue(diagnostic_role: &str) -> Result<ReceiveElement> {
             )
             .property_from_str("leaky", "downstream")
             .build()
-            .context("video presentation queue is unavailable")
+            .context("presentation queue is unavailable")
     })
 }
 
@@ -353,6 +353,7 @@ pub fn build_receive_branch(
         })?;
     }
 
+    let mut live_queue = None;
     let tail: Vec<ReceiveElement> = match output {
         ReceiveOutput::Window(playback) => {
             if let Some(rate) = advertised_rate {
@@ -375,6 +376,11 @@ pub fn build_receive_branch(
             crate::overlay::attach(&composition.element, &playback)?;
             let sink = build_video_sink(diagnostic_role)?;
             playout.attach(&sink.element, false, diagnostic_role)?;
+            // Clocked presentation needs a reservoir. Queue compressed access
+            // units so waiting for audio does not retain a pile of GPU surfaces.
+            let queue = build_live_queue(diagnostic_role, "video-playout-queue")?;
+            playout.observe_arrival(&queue.element, &sink.element, false)?;
+            live_queue = Some(queue);
             attach_video_sink_to_playback(&sink, &playback)?;
             // This measures sink input, before clock scheduling and device
             // buffering. It is progress telemetry, not acoustic lip-sync.
@@ -420,11 +426,7 @@ pub fn build_receive_branch(
     };
 
     let mut all = vec![depay, parse];
-    if window_playback.is_some() {
-        // Clocked presentation needs a reservoir. Queue compressed access
-        // units so waiting for audio does not retain a pile of GPU surfaces.
-        all.push(build_live_video_queue(diagnostic_role)?);
-    }
+    all.extend(live_queue);
     all.push(dec);
     all.extend(tail);
 
@@ -480,6 +482,10 @@ pub(crate) fn build_audio_branch(
     })?;
     let sink = build_audio_sink(diagnostic_role)?;
     playout.attach(&sink.element, true, diagnostic_role)?;
+    // Without a queue the sink holds up the jitterbuffer, and how early packets
+    // really arrive, which decides whether delay can be given back, is hidden.
+    let queue = build_live_queue(diagnostic_role, "audio-playout-queue")?;
+    playout.observe_arrival(&queue.element, &sink.element, true)?;
 
     if let Some(progress) = progress {
         let decoder_input = dec
@@ -514,7 +520,8 @@ pub(crate) fn build_audio_branch(
         );
     }
 
-    let all = [depay, dec, convert, resample, volume, sink];
+    let volume_control = volume.element.clone();
+    let all = [depay, queue, dec, convert, resample, volume, sink];
     attach_receive_elements(
         pipeline,
         pad,
@@ -526,12 +533,7 @@ pub(crate) fn build_audio_branch(
     )?;
 
     let worker = overlay.as_ref().and_then(|overlay| {
-        match AudioControlWorker::spawn(
-            all[4].element.clone(),
-            overlay,
-            initial_volume,
-            diagnostic_role,
-        ) {
+        match AudioControlWorker::spawn(volume_control, overlay, initial_volume, diagnostic_role) {
             Ok(worker) => Some(worker),
             Err(error) => {
                 eprintln!("[{diagnostic_role}] audio controls disabled: {error}");
@@ -881,7 +883,7 @@ mod tests {
     #[test]
     fn playout_queue_bounds_compressed_media_while_waiting_for_audio() {
         gst::init().unwrap();
-        let queue = build_live_video_queue("test").unwrap();
+        let queue = build_live_queue("test", "video-playout-queue").unwrap();
 
         assert_eq!(queue.element.property::<u32>("max-size-buffers"), 0);
         assert_eq!(queue.element.property::<u32>("max-size-bytes"), 16_000_000);

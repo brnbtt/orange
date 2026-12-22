@@ -645,10 +645,13 @@ impl ProbeReport {
 }
 
 fn probe_webrtcbin() -> anyhow::Result<gst::Element> {
-    Ok(gst::ElementFactory::make("webrtcbin")
+    let bin = gst::ElementFactory::make("webrtcbin")
         .name("ice-probe")
         .property_from_str("bundle-policy", "max-bundle")
-        .build()?)
+        .build()?;
+    #[cfg(test)]
+    crate::test_support::keep_on_loopback(&bin);
+    Ok(bin)
 }
 
 fn probe_webrtcbin_with_stun(stun_server: Option<&str>) -> anyhow::Result<gst::Element> {
@@ -1051,32 +1054,16 @@ mod tests {
         response
     }
 
-    fn local_ipv4_for_stun_uri() -> Ipv4Addr {
-        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0));
-        let Ok(probe) = probe else {
-            return Ipv4Addr::LOCALHOST;
-        };
-        if probe.connect((Ipv4Addr::new(1, 1, 1, 1), 53)).is_ok() {
-            if let Ok(std::net::SocketAddr::V4(local)) = probe.local_addr() {
-                if !local.ip().is_loopback() {
-                    return *local.ip();
-                }
-            }
-        }
-        Ipv4Addr::LOCALHOST
-    }
-
     async fn spawn_local_stun_server() -> (
         String,
         Arc<AtomicU32>,
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let address = socket.local_addr().unwrap();
-        let stun_host = local_ipv4_for_stun_uri();
         let requests = Arc::new(AtomicU32::new(0));
         let requests_for_worker = requests.clone();
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
@@ -1102,12 +1089,7 @@ mod tests {
                 }
             }
         });
-        (
-            format!("stun://{}:{}", stun_host, address.port()),
-            requests,
-            stop_tx,
-            worker,
-        )
+        (format!("stun://{address}"), requests, stop_tx, worker)
     }
 
     #[tokio::test]
