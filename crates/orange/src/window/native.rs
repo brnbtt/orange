@@ -1,7 +1,7 @@
 use super::{
     connection_surface, fail_fast_native_cleanup, finish_window_startup, CleanupFailure,
     CleanupResult, NativeWindowState, PlaybackProfile, ShutdownEvent, WorkerFinish, ASPECT_MESSAGE,
-    CONNECTION_MESSAGE, PIN_MESSAGE, REVEAL_MESSAGE,
+    CONNECTION_MESSAGE, PIN_MESSAGE, REVEAL_MESSAGE, SHUTDOWN_MESSAGE,
 };
 use crate::overlay::Activation;
 use anyhow::{bail, Result};
@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MonitorFromWindow, ScreenToClient, SetDIBitsToDevice, UpdateWindow, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    MonitorFromRect, MonitorFromWindow, ScreenToClient, SetDIBitsToDevice, UpdateWindow,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
@@ -60,6 +60,23 @@ const WAIT_FOR_MESSAGES: u32 = WAIT_OBJECT_0.0 + 1;
 /// crate does not otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
+
+/// The shortest side a viewer can drag the window to, in logical pixels.
+/// Below this the overlay's corner controls run into each other.
+const MIN_SHORT_SIDE: f32 = 128.0;
+/// The same for the joining surface, which has no aspect to keep: the size
+/// its ring and copy shrink to before they would be cut off.
+const MIN_JOINING: (f32, f32) = (312.0, 176.0);
+
+// `SetThreadExecutionState`, which the `windows` crate also files under a
+// feature this crate does not otherwise need.
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
 
 pub(super) fn animations_enabled() -> bool {
     let mut enabled = BOOL(0);
@@ -170,6 +187,10 @@ struct WindowContext {
     envelope: std::cell::Cell<(i32, i32)>,
     source: std::cell::Cell<(u32, u32)>,
     size_move_start: std::cell::Cell<(i32, i32)>,
+    /// Whether this thread is asking Windows to keep the display on.
+    display_held: std::cell::Cell<bool>,
+    /// Where the last hit test was, on screen.
+    pointer: std::cell::Cell<Option<(i32, i32)>>,
     /// Style and bounds to put back when leaving fullscreen. `Some` means we
     /// are currently fullscreen.
     restore: std::cell::Cell<Option<(WINDOW_STYLE, RECT)>>,
@@ -253,14 +274,53 @@ fn reshape_keeping_area(current: (i32, i32), source: (u32, u32), bounds: (i32, i
     (new_width.round() as i32, new_height.round() as i32)
 }
 
-unsafe fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
+/// The smallest window a stream of this shape may be given, in physical
+/// pixels. `source` is zero until the stream's size is known.
+fn min_window_size(source: (u32, u32), scale: f32) -> (i32, i32) {
+    let (width, height) = (source.0 as f32, source.1 as f32);
+    let (w, h) = if width <= 0.0 || height <= 0.0 {
+        MIN_JOINING
+    } else if width >= height {
+        (MIN_SHORT_SIDE * width / height, MIN_SHORT_SIDE)
+    } else {
+        (MIN_SHORT_SIDE, MIN_SHORT_SIDE * height / width)
+    };
+    ((w * scale).round() as i32, (h * scale).round() as i32)
+}
+
+unsafe fn monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
         .as_bool()
-        .then_some(info.rcWork)
+        .then_some(info)
+}
+
+unsafe fn monitor_work_area(hwnd: HWND) -> Option<RECT> {
+    monitor_info(hwnd).map(|info| info.rcWork)
+}
+
+unsafe fn is_fullscreen(hwnd: HWND) -> bool {
+    with_context(hwnd, |ctx| ctx.restore.get().is_some()).unwrap_or(false)
+}
+
+/// Fit a fullscreen window to its monitor again, after the monitor's
+/// resolution or scaling changed underneath it.
+unsafe fn cover_monitor(hwnd: HWND) {
+    let Some(screen) = monitor_info(hwnd).map(|info| info.rcMonitor) else {
+        return;
+    };
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        screen.left,
+        screen.top,
+        screen.right - screen.left,
+        screen.bottom - screen.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 unsafe fn resize_to_video_aspect(hwnd: HWND, width: u32, height: u32) {
@@ -289,32 +349,35 @@ unsafe fn resize_to_video_aspect(hwnd: HWND, width: u32, height: u32) {
     let work = monitor_work_area(hwnd).unwrap_or(rect);
     let bounds = (work.right - work.left, work.bottom - work.top);
     let first_size = previous == (0, 0);
-    let (new_w, new_h) = if first_size {
+    let (mut new_w, mut new_h) = if first_size {
         fit_aspect(envelope.0, envelope.1, width, height)
     } else {
         reshape_keeping_area(old, (width, height), bounds)
     };
+    let smallest = min_window_size((width, height), window_scale(hwnd));
+    if new_w < smallest.0 && smallest.0 <= bounds.0 && smallest.1 <= bounds.1 {
+        (new_w, new_h) = smallest;
+    }
     // The same shape at another resolution: the window already fits it, and
     // re-centering a rounded size would only nudge it about.
-    if !first_size && (new_w - old.0).abs() <= 2 && (new_h - old.1).abs() <= 2 {
+    let slack = if first_size { 0 } else { 2 };
+    if (new_w - old.0).abs() <= slack && (new_h - old.1).abs() <= slack {
         return;
     }
-    let (x, y) = if first_size {
-        playback_position(profile, new_w, new_h)
+    // Reshape around where the window is now, on the monitor it is on. The
+    // viewer may have moved it while joining.
+    let (x, y) = if profile == PlaybackProfile::LiveMonitor {
+        (rect.right - new_w, rect.bottom - new_h)
     } else {
-        let (x, y) = if profile == PlaybackProfile::LiveMonitor {
-            (rect.right - new_w, rect.bottom - new_h)
-        } else {
-            (
-                rect.left + (old.0 - new_w) / 2,
-                rect.top + (old.1 - new_h) / 2,
-            )
-        };
         (
-            x.clamp(work.left, (work.right - new_w).max(work.left)),
-            y.clamp(work.top, (work.bottom - new_h).max(work.top)),
+            rect.left + (old.0 - new_w) / 2,
+            rect.top + (old.1 - new_h) / 2,
         )
     };
+    let (x, y) = (
+        x.clamp(work.left, (work.right - new_w).max(work.left)),
+        y.clamp(work.top, (work.bottom - new_h).max(work.top)),
+    );
     let _ = SetWindowPos(
         hwnd,
         None,
@@ -351,6 +414,10 @@ unsafe fn constrain_sizing(hwnd: HWND, edge: usize, rect: &mut RECT) -> bool {
         _ => return false,
     }
     true
+}
+
+unsafe fn window_scale(hwnd: HWND) -> f32 {
+    GetDpiForWindow(hwnd).max(96) as f32 / 96.0
 }
 
 /// Tell the overlay what display scaling it is being shown at.
@@ -436,7 +503,18 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
     };
     let was_fullscreen = restore.is_some();
 
-    if let Some((style, bounds)) = restore {
+    if let Some((style, mut bounds)) = restore {
+        // The monitor the window came from may have been unplugged since.
+        if MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL).is_invalid() {
+            if let Some(work) = monitor_work_area(hwnd) {
+                let width = (bounds.right - bounds.left).min(work.right - work.left);
+                let height = (bounds.bottom - bounds.top).min(work.bottom - work.top);
+                bounds.left = (work.left + work.right - width) / 2;
+                bounds.top = (work.top + work.bottom - height) / 2;
+                bounds.right = bounds.left + width;
+                bounds.bottom = bounds.top + height;
+            }
+        }
         SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
         let _ = SetWindowPos(
             hwnd,
@@ -452,14 +530,9 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
         let mut bounds = RECT::default();
         let _ = GetWindowRect(hwnd, &mut bounds);
 
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        let Some(info) = monitor_info(hwnd) else {
             return;
-        }
+        };
 
         if with_context(hwnd, |ctx| ctx.restore.set(Some((style, bounds)))).is_none() {
             return;
@@ -729,6 +802,8 @@ unsafe fn create_window(
         envelope: std::cell::Cell::new(envelope),
         source: std::cell::Cell::new((0, 0)),
         size_move_start: std::cell::Cell::new((0, 0)),
+        display_held: std::cell::Cell::new(false),
+        pointer: std::cell::Cell::new(None),
         restore: std::cell::Cell::new(None),
         surface: std::cell::RefCell::new(connection_surface::Timeline::new(Instant::now())),
         surface_frames: std::cell::Cell::new(false),
@@ -988,6 +1063,32 @@ unsafe fn controls_visible(hwnd: HWND) -> bool {
     overlay.lock().ok().map(|o| o.visible()).unwrap_or(true)
 }
 
+/// Keep the display on while a friend's stream is on screen.
+///
+/// Watching is not input, so Windows would otherwise turn the display off
+/// mid-stream after its idle timeout. The request belongs to this thread and
+/// ends with it. The host's own monitor window does not hold it.
+unsafe fn hold_display(hwnd: HWND) {
+    let shown = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+    let change = with_context(hwnd, |ctx| {
+        let wanted = shown
+            && ctx.profile != PlaybackProfile::LiveMonitor
+            && ctx
+                .connection
+                .snapshot()
+                .is_some_and(|stage| stage.is_connected());
+        (ctx.display_held.replace(wanted) != wanted).then_some(wanted)
+    });
+    if let Some(wanted) = change.flatten() {
+        let held = if wanted {
+            ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            0
+        };
+        SetThreadExecutionState(ES_CONTINUOUS | held);
+    }
+}
+
 unsafe fn connection_close_hit_test(hwnd: HWND, x: f32, y: f32) -> bool {
     if connecting_stage(hwnd).is_none() {
         return false;
@@ -1098,10 +1199,13 @@ fn should_drain_another_message(processed: usize) -> bool {
     processed < MESSAGE_BATCH_LIMIT
 }
 
-unsafe fn drain_window_messages() -> bool {
+unsafe fn drain_window_messages(shutdown: &ShutdownEvent) -> bool {
     let mut msg = MSG::default();
     let mut processed = 0;
+    // Stop at a shutdown request rather than at the end of the batch: a click
+    // queued behind it would start a drag that nothing is left to end.
     while should_drain_another_message(processed)
+        && !shutdown.is_requested()
         && PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool()
     {
         processed += 1;
@@ -1137,7 +1241,7 @@ unsafe fn run_message_loop(
                 break;
             }
             WaitResult::Messages => {
-                if !drain_window_messages() {
+                if !drain_window_messages(shutdown) {
                     state.observe_message_loop_end();
                     native.alive.store(false, Ordering::Release);
                 }
@@ -1272,6 +1376,29 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 apply_always_on_top(hwnd, wparam.0 != 0);
                 LRESULT(0)
             }
+            // Losing the capture is what ends a drag or resize in progress,
+            // which returns control to our message loop to see the shutdown.
+            SHUTDOWN_MESSAGE => {
+                let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            // The surface paints every pixel itself. Letting Windows erase
+            // first showed the bare background between resize steps.
+            WM_ERASEBKGND if connecting_stage(hwnd).is_some() => LRESULT(1),
+            WM_GETMINMAXINFO => {
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if let Some(source) = with_context(hwnd, |ctx| ctx.source.get()) {
+                    if !is_fullscreen(hwnd) {
+                        let (width, height) = min_window_size(source, window_scale(hwnd));
+                        let limits = &mut *(lparam.0 as *mut MINMAXINFO);
+                        limits.ptMinTrackSize = POINT {
+                            x: width,
+                            y: height,
+                        };
+                    }
+                }
+                result
+            }
             WM_PAINT => {
                 if connecting_stage(hwnd).is_some() {
                     // Picks up a host name that arrived without its own
@@ -1388,7 +1515,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // the controls would be impossible to press.
             WM_NCHITTEST => {
                 let screen = mouse_point(lparam);
+                // Hit tests also come from other programs asking what is under
+                // a point, and those must not count as the pointer moving.
+                let moved = with_context(hwnd, |ctx| {
+                    ctx.pointer.replace(Some((screen.x, screen.y))) != Some((screen.x, screen.y))
+                })
+                .unwrap_or(true);
                 if let Some(hit) = resize_hit_test(hwnd, screen.x, screen.y) {
+                    // An edge covers whatever control reaches under it.
+                    if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+                        if let Ok(mut overlay) = overlay.lock() {
+                            overlay.on_mouse_leave();
+                        }
+                    }
                     return hit;
                 }
                 let mut point = screen;
@@ -1416,7 +1555,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             client_to_video(hwnd, point.x as f32, point.y as f32, video)
                         {
                             with_context(hwnd, |_| ())?;
-                            overlay.on_mouse_move(vx, vy);
+                            if moved {
+                                overlay.on_mouse_move(vx, vy);
+                            } else {
+                                overlay.retarget(vx, vy);
+                            }
                         }
                         Some(overlay.hovered())
                     })
@@ -1449,6 +1592,16 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             WM_LBUTTONDOWN => {
                 handle_click(hwnd, mouse_point(lparam));
                 LRESULT(0)
+            }
+            // A press on the picture wakes the controls even when the pointer
+            // has not moved; Windows still drags the window with it.
+            WM_NCLBUTTONDOWN => {
+                if let Some(overlay) = with_context(hwnd, |ctx| ctx.overlay.clone()) {
+                    if let Ok(mut overlay) = overlay.lock() {
+                        overlay.wake();
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_MOUSEMOVE => {
                 let point = mouse_point(lparam);
@@ -1483,7 +1636,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         overlay.end_volume_drag();
                     }
                 }
-                LRESULT(0)
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             // Keep the overlay's idea of the window in step, so the controls
             // stay the same size on screen as the window is resized.
@@ -1534,9 +1687,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // viewer otherwise. Quitting outright would be a nasty surprise.
             WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
                 if lparam.0 & (1 << 30) == 0 {
-                    let fullscreen =
-                        with_context(hwnd, |ctx| ctx.restore.get().is_some()).unwrap_or(false);
-                    if fullscreen {
+                    if is_fullscreen(hwnd) {
                         toggle_fullscreen(hwnd);
                     } else {
                         close_from_input(hwnd);
@@ -1563,14 +1714,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // the rectangle the window should occupy at the new scale; taking
             // it keeps the video at native resolution on both displays.
             WM_DPICHANGED => {
+                // Before the resize, so the new size is never laid out at the
+                // old scaling.
+                sync_dpi(hwnd);
+                if is_fullscreen(hwnd) {
+                    cover_monitor(hwnd);
+                    return LRESULT(0);
+                }
                 let suggested = &*(lparam.0 as *const RECT);
                 let _ = with_context(hwnd, |ctx| {
-                    if ctx.restore.get().is_none() {
-                        ctx.envelope.set((
-                            suggested.right - suggested.left,
-                            suggested.bottom - suggested.top,
-                        ));
-                    }
+                    ctx.envelope.set((
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                    ));
                 });
                 let _ = SetWindowPos(
                     hwnd,
@@ -1581,13 +1737,18 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                     suggested.bottom - suggested.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                sync_dpi(hwnd);
                 LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                if is_fullscreen(hwnd) {
+                    cover_monitor(hwnd);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             // The pointer hides along with the controls, and comes back with
             // them. Windows asks about the cursor on movement; the timer
             // handles the case where the mouse has simply stopped.
-            WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            WM_SETCURSOR if matches!((lparam.0 & 0xFFFF) as u32, HTCLIENT | HTCAPTION) => {
                 if controls_visible(hwnd) {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 } else {
@@ -1596,6 +1757,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 }
             }
             WM_TIMER if wparam.0 == CURSOR_TIMER => {
+                hold_display(hwnd);
                 if !controls_visible(hwnd) && cursor_inside(hwnd) {
                     let _ = SetCursor(None);
                 }
@@ -1646,9 +1808,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
 mod tests {
     use super::{
         aspect_locked_size, classify_wait_result, cleanup_decision, complete_destroyed_window,
-        fit_aspect, message_result, reshape_keeping_area, should_drain_another_message,
-        CleanupDecision, CompletionAck, MessageResult, NativeWindowState, WaitResult,
-        WindowLoopState, MESSAGE_BATCH_LIMIT, WAIT_FOR_MESSAGES, WINDOW_WAIT_MS,
+        fit_aspect, message_result, min_window_size, reshape_keeping_area,
+        should_drain_another_message, CleanupDecision, CompletionAck, MessageResult,
+        NativeWindowState, WaitResult, WindowLoopState, MESSAGE_BATCH_LIMIT, WAIT_FOR_MESSAGES,
+        WINDOW_WAIT_MS,
     };
     use crate::window::{
         join_after_worker_completion, CleanupFailure, CleanupResult, WorkerFinish,
@@ -1743,6 +1906,27 @@ mod tests {
             reshape_keeping_area((1280, 720), (1080, 1920), (1920, 1032)),
             fit_aspect(1920, 1032, 1080, 1920)
         );
+    }
+
+    #[test]
+    fn the_smallest_window_keeps_the_streams_shape_and_room_for_its_controls() {
+        // Windows allowed 136x39, where the controls lay on top of each
+        // other and the joining ring was cut in half.
+        for source in [(1920, 1080), (3440, 1440), (1080, 1920), (1080, 1080)] {
+            for scale in [1.0, 1.5, 2.0] {
+                let (w, h) = min_window_size(source, scale);
+                assert_eq!(w.min(h), (128.0 * scale) as i32);
+                let (actual, wanted) = (w as f64 / h as f64, source.0 as f64 / source.1 as f64);
+                assert!((actual - wanted).abs() < 0.02, "{source:?}: {w}x{h}");
+            }
+        }
+        // The live monitor's own opening sizes are all allowed.
+        for source in [(1920, 1080), (2560, 1080), (3840, 1080), (1080, 1920)] {
+            let opening = fit_aspect(480, 270, source.0, source.1);
+            let (w, h) = min_window_size(source, 1.0);
+            assert!(opening.0 >= w && opening.1 >= h, "{source:?}");
+        }
+        assert_eq!(min_window_size((0, 0), 1.0), (312, 176));
     }
 
     #[test]

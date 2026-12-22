@@ -337,7 +337,9 @@ impl OverlayState {
             fade_in_at: Instant::now(),
             fade_in_from: 0.0,
             animations_enabled: true,
-            focused: true,
+            // The live monitor is shown without being activated, so no
+            // message ever says it is not the active window.
+            focused: profile != crate::window::PlaybackProfile::LiveMonitor,
             transitions: Transitions::new(),
             born: Instant::now(),
             hot: None,
@@ -458,6 +460,18 @@ impl OverlayState {
         self.hot = None;
     }
 
+    /// As if the pointer rested on a control, without rendering a layout.
+    #[cfg(test)]
+    pub(crate) fn hover_for_tests(&mut self) {
+        self.hot = Some(Control::Mute);
+    }
+
+    /// As if nothing had happened for long enough to hide the controls.
+    #[cfg(test)]
+    pub(crate) fn idle_for_tests(&mut self) {
+        self.shown_at = Instant::now() - HIDE_AFTER * 2;
+    }
+
     /// Whether the co-viewer list is open, by click, key or hover.
     fn roster_open(&self) -> bool {
         self.displayed_watch_roster().is_some() && (self.watch_roster_open || self.roster_hover)
@@ -480,6 +494,11 @@ impl OverlayState {
             if now.saturating_duration_since(left) >= ROSTER_GRACE {
                 self.roster_hover = false;
                 self.roster_left_at = None;
+                // Closing brings back the shorter idle time, which may already
+                // have passed. Fade from here rather than from back then.
+                if let Some(earliest) = now.checked_sub(self.hide_after()) {
+                    self.shown_at = self.shown_at.max(earliest);
+                }
             }
         }
         let open = self.roster_open();
@@ -730,6 +749,16 @@ impl OverlayState {
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
         let visible = self.visible();
         self.wake();
+        self.point_at(x, y, visible)
+    }
+
+    /// Find what is under a pointer that has not moved, without waking the
+    /// controls for it.
+    pub(crate) fn retarget(&mut self, x: f32, y: f32) {
+        self.point_at(x, y, self.visible());
+    }
+
+    fn point_at(&mut self, x: f32, y: f32, visible: bool) -> bool {
         let previous = self.hot;
         let next = self.hit_at(x, y, visible).map(|h| h.control);
         // The closed audio control carries a latent corridor where its slider
@@ -826,7 +855,14 @@ impl OverlayState {
     }
 
     pub fn end_volume_drag(&mut self) -> bool {
-        std::mem::take(&mut self.volume_dragging)
+        let dragging = std::mem::take(&mut self.volume_dragging);
+        if dragging {
+            // Holding the knob still keeps the controls up however long it
+            // lasts. Start their idle clock at the release, or a long hold
+            // has already spent it and they vanish instead of fading.
+            self.shown_at = Instant::now();
+        }
+        dragging
     }
 
     fn connection_stage(&self) -> Option<ConnectionStage> {
@@ -847,16 +883,27 @@ impl OverlayState {
         if w == 0 || h == 0 {
             return String::from("connecting");
         }
+        let fps = self
+            .fps
+            .filter(|fps| *fps > 0.0)
+            .map(|fps| fps.round() as u32);
         let name = match h {
-            2160 => String::from("4K"),
-            1440 => String::from("1440p"),
-            1080 => String::from("1080p"),
-            720 => String::from("720p"),
-            _ => format!("{w}x{h}"),
+            2160 => "4K",
+            1440 => "1440p",
+            1080 => "1080p",
+            720 => "720p",
+            // A shared window can be any size, and "1406x90060" is not one.
+            _ => {
+                let size = format!("{w}x{h}");
+                return match fps {
+                    Some(fps) => format!("{size}  \u{00b7}  {fps} fps"),
+                    None => size,
+                };
+            }
         };
-        match self.fps {
-            Some(fps) if fps > 0.0 => format!("{name}{}", fps.round() as u32),
-            _ => name,
+        match fps {
+            Some(fps) => format!("{name}{fps}"),
+            None => name.to_owned(),
         }
     }
 
@@ -868,7 +915,11 @@ impl OverlayState {
         }
         let mut parts = Vec::new();
         if let Some(kbps) = self.bitrate_kbps {
-            parts.push(format!("{:.0} Mbps", kbps as f32 / 1000.0));
+            // A still desktop needs very little; "0 Mbps" reads as a fault.
+            parts.push(match (kbps as f32 / 1000.0).round_ties_even() as u32 {
+                0 => String::from("<1 Mbps"),
+                mbps => format!("{mbps} Mbps"),
+            });
         }
         if let Some(host) = &self.host {
             parts.push(host.clone());
@@ -922,8 +973,8 @@ impl OverlayState {
                 .filter(|fps| *fps > 0.0)
                 .map(|fps| fps.round() as u32)
                 .hash(&mut hasher);
-            // {:.0} rounds ties to even, unlike f32::round. Retain the f32
-            // division used in the label so half-Mbps boundaries agree.
+            // Rounded exactly as the label rounds it, so the two agree on
+            // half-Mbps boundaries.
             self.bitrate_kbps
                 .map(|kbps| (kbps as f32 / 1000.0).round_ties_even() as u32)
                 .hash(&mut hasher);
@@ -933,6 +984,10 @@ impl OverlayState {
     }
 
     fn needs_idle_redraw(&self) -> bool {
+        // A minimised window has no client area to show the beat in.
+        if self.client.0 == 0 || self.client.1 == 0 {
+            return false;
+        }
         let live_beat = raster::live_beat_step(self.live_phase());
         self.revealing()
             || self.roster_close_due(Instant::now())
@@ -1307,6 +1362,76 @@ mod tests {
         state.hot = None;
         state.sync_transitions(settled);
         assert_eq!(state.hover(Control::Mute, settled), 0.0);
+    }
+
+    #[test]
+    fn releasing_a_long_held_slider_fades_the_controls_instead_of_cutting_them() {
+        // Holding the knob still outlasts the idle time without hiding
+        // anything, so the release used to find the fade already over.
+        let mut state = state();
+        state.volume_dragging = true;
+        state.fade_in_at = Instant::now() - FADE_IN;
+        state.shown_at = Instant::now() - HIDE_AFTER * 3;
+        assert_eq!(state.opacity(), 1.0);
+        assert!(state.end_volume_drag());
+        assert!(state.opacity() > 0.99, "{}", state.opacity());
+        assert!(state.visible());
+        // Losing the capture without a drag is not activity.
+        state.shown_at = Instant::now() - HIDE_AFTER * 3;
+        assert!(!state.end_volume_drag());
+        assert!(!state.visible());
+    }
+
+    #[test]
+    fn closing_a_hovered_list_fades_the_controls_from_where_they_are() {
+        // An open list allows six idle seconds. A pointer leaving the window
+        // after five closed it, which put the controls past the usual idle
+        // time and its whole fade at once.
+        let mut state = state();
+        with_co_viewer(&mut state);
+        let start = Instant::now();
+        state.wake_at(start);
+        state.hot = Some(Control::WatchRoster);
+        state.sync_transitions(start);
+        let left = start + Duration::from_secs(5);
+        state.on_mouse_leave();
+        state.sync_transitions(left);
+        let closed = left + ROSTER_GRACE;
+        assert_eq!(state.opacity_at(closed), 1.0);
+        state.sync_transitions(closed);
+        assert!(!state.roster_open());
+        assert_eq!(state.opacity_at(closed), 1.0);
+        let fading = state.opacity_at(closed + FADE_OUT / 4);
+        assert!(fading > 0.0 && fading < 1.0, "{fading}");
+        assert_eq!(state.opacity_at(closed + FADE_OUT), 0.0);
+    }
+
+    #[test]
+    fn a_minimised_window_does_not_redraw_for_the_live_beat() {
+        gstreamer::init().unwrap();
+        let mut state = state();
+        raster::render(&mut state).unwrap();
+        state.born = Instant::now() - BREATH / 3;
+        assert!(state.needs_idle_redraw());
+        state.client = (0, 0);
+        assert!(!state.needs_idle_redraw());
+    }
+
+    #[test]
+    fn receive_labels_read_as_quantities_for_any_window_and_any_rate() {
+        // A shared window of 1406x900 at 60 fps was labelled "1406x90060",
+        // and a still desktop "0 Mbps".
+        let mut state = state();
+        state.fps = Some(60.0);
+        assert_eq!(state.quality_label(None), "1080p60");
+        state.video = (1406, 900);
+        assert_eq!(state.quality_label(None), "1406x900  \u{00b7}  60 fps");
+        state.fps = None;
+        assert_eq!(state.quality_label(None), "1406x900");
+        for (kbps, label) in [(120, "<1 Mbps"), (900, "1 Mbps"), (18_000, "18 Mbps")] {
+            state.bitrate_kbps = Some(kbps);
+            assert_eq!(state.detail_label(None).as_deref(), Some(label));
+        }
     }
 
     #[test]
