@@ -140,6 +140,20 @@ async fn run_host_with_relay_limit(
     let tee = gst::ElementFactory::make("tee")
         .property("allow-not-linked", true)
         .build()?;
+    // Counted before the capture queue. The source only hands over a frame when
+    // the shared content has changed, so fewer here than the requested rate
+    // means there was less to capture, and fewer encoded than captured means
+    // Orange dropped them.
+    let captured_frames = Arc::new(AtomicU64::new(0));
+    let captured_frames_for_probe = captured_frames.clone();
+    capture
+        .by_name("stream-capture")
+        .and_then(|source| source.static_pad("src"))
+        .context("capture chain has no source")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            captured_frames_for_probe.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
 
     pipeline.add_many([capture.upcast_ref(), &tee])?;
     capture.link(&tee)?;
@@ -309,6 +323,7 @@ async fn run_host_with_relay_limit(
                         let elapsed = gop_sampled_at.elapsed();
                         gop_sampled_at = Instant::now();
                         let frames = encoded_frames.swap(0, Ordering::Relaxed);
+                        let captured = captured_frames.swap(0, Ordering::Relaxed);
                         if let Some(measured_gop_size) =
                             recovery_gop_size(frames, elapsed, settings.fps)
                         {
@@ -319,6 +334,8 @@ async fn run_host_with_relay_limit(
                                 "host",
                                 serde_json::json!({
                                     "sampled_frames": frames,
+                                    "captured_frames": captured,
+                                    "requested_fps": settings.fps,
                                     "sampled_ms": elapsed.as_millis(),
                                     "measured_gop_size": measured_gop_size,
                                     "active_gop_size": initial_gop_size,
@@ -374,6 +391,7 @@ async fn run_host_with_relay_limit(
                         let first_active_viewer = viewers.is_empty();
                         if first_active_viewer {
                             encoded_frames.store(0, Ordering::Relaxed);
+                            captured_frames.store(0, Ordering::Relaxed);
                             gop_sampled_at = Instant::now();
                             recovery_keyframe.reset();
                         }

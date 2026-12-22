@@ -195,7 +195,11 @@ analysed source had a defect that the build in the log had already fixed.
 
 Useful fields when triaging media: `media-progress` carries per-stage buffer,
 byte, `pts_ms` and `av_offset_ms` values; `webrtc-stats` carries loss, jitter,
-NACK/PLI/FIR and jitterbuffer counters. `av_offset_ms` compares sink-input
+NACK/PLI/FIR and jitterbuffer counters; the host's `encoder-gop` carries
+`captured_frames`, `sampled_frames` (encoded) and `requested_fps` for the same
+`sampled_ms`; `playout-correction` and `playout-recovery` show viewer delay
+being added and given back. A new event or field reaches support reports only
+once `orange-client/src/troubleshoot/logs.rs` allows it. `av_offset_ms` compares sink-input
 timestamps, not physical playback. The native regression uses output capture
 because these probes run before the audio ringbuffer and video presentation.
 Use an output-captured marker comparison to validate playout (see the hardware
@@ -211,9 +215,9 @@ observed:
   not contain the number you need, add it and ship the instrumentation before
   claiming a cause.
 - **Zero packet loss does not mean the transport is healthy.** A host asking for
-  180 fps delivered 53.6 with nothing lost in transit — the encoder simply never
-  produced the frames. Compare what was requested against what arrived, not just
-  the error counters.
+  180 fps delivered 53.6 with nothing lost in transit — the frames were never
+  produced. Compare what was requested against what was captured, encoded and
+  received, not just the error counters.
 
 `.agents/skills/orange-media-debugging` has the layer-by-layer ladder. Use it
 rather than reasoning from the source alone.

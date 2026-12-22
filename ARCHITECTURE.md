@@ -142,6 +142,7 @@ animation gate as the grid and logo aura.
 | --- | --- |
 | `crates/orange/src/main.rs` | CLI schema and dispatch for list, record, loopback, serve, login/logout, host/watch, preview; timed pipeline shutdown |
 | `crates/orange/src/pipeline.rs` | Codec mapping, zero-copy encoder compatibility selection, capture/audio chains, encoded size following the captured shape, encoder settings, record pipeline |
+| `crates/orange/src/capture_interval.rs` | Lifts Windows 11 24H2's default limit of about 60 captured frames a second by setting `MinUpdateInterval` on GStreamer's capture session, which does not expose it |
 | `crates/orange/src/peer.rs` | Peer facade and shared signalling/WebRTC helpers, STUN setting, bus and connection-state reporting |
 | `crates/orange/src/peer/host.rs` | Host session, shared capture/audio tees, viewer map, idle redraw, keyframe cadence, signal loop, final teardown |
 | `crates/orange/src/peer/host_branch.rs` | Per-viewer WebRTC branches, request-pad ownership, offer creation, startup keyframes, blocked branch removal worker |
@@ -150,6 +151,7 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/webrtc.rs` | WebRTC facade, loopback graph, payloaders, output ownership split, accepted-pad dispatch |
 | `crates/orange/src/webrtc/receive.rs` | Transactional dynamic video/audio receive branches, decoder/sink construction, rollback |
 | `crates/orange/src/webrtc/playout.rs` | Shared live playout correction, segment-to-running-time deadlines, audio resynchronization and expired-timeline fallback to unsynchronized output |
+| `crates/orange/src/webrtc/playout/recovery.rs` | When delay added by a stall is no longer needed, and shortening audio without a click to give it back |
 | `crates/orange/src/webrtc/receive_playout_tests.rs`, `crates/orange/src/webrtc/playout_webrtc_tests.rs` | Hardware marker tests comparing D3D presentation with actual process-loopback audio output, through direct RTP and two WebRTC peers |
 | `crates/orange/src/webrtc/workers.rs` | First audio/video pad claims, audio-control and bitrate workers, cancellation, probe removal, joining |
 | `crates/orange/src/webrtc/transport.rs` | RTP payload/caps constants and live jitterbuffer policy |
@@ -352,6 +354,13 @@ d3d11screencapturesrc
 ```
 
 - The shared tee is after the parser: capture and hardware encode happen once.
+- Windows 11 24H2 and later deliver at most about 60 captured frames a second
+  unless the session asks for more, rounded up to a display refresh.
+  `capture_interval.rs` asks for half the stream's frame interval before the
+  source starts. Older Windows has no such limit and is left alone. The
+  `capture-interval` diagnostic records what was applied, and `encoder-gop`
+  records captured, encoded and requested frames, so a source that produced
+  fewer frames can be told from frames Orange dropped.
 - `--scale` is a ceiling, and the client passes the quality tier itself. The
   encoded size is the captured size fitted inside it with square pixels, even
   dimensions and no upscaling, and it follows the window when it is resized.
@@ -415,7 +424,7 @@ webrtcbin RTP pad
   -> overlaycomposition -> clocked d3d11videosink -> owned HWND
 
 webrtcbin OPUS pad
-  -> rtpopusdepay -> opusdec -> audioconvert -> audioresample
+  -> rtpopusdepay -> bounded compressed queue -> opusdec -> audioconvert -> audioresample
   -> volume -> wasapi2sink (fallback: wasapisink)
 ```
 
@@ -431,8 +440,15 @@ webrtcbin OPUS pad
   expired input gives up synchronizing that one output — `sync` is cleared so it
   plays unsynchronized rather than being discarded as late — instead of failing
   the whole session, because a late audio branch used to tear down healthy video.
-  The video reservoir is before decode, bounded to 1.5 seconds / 16 MB of
-  compressed access units, rather than retaining decoded GPU surfaces.
+  The audio and video reservoirs are before decode, each bounded to 1.5 seconds
+  / 16 MB of compressed media, rather than retaining decoded GPU surfaces.
+- A correction is given back once the link has been calm for ten seconds: how
+  early media reaches both reservoirs shows how much delay nothing needed, and
+  playback runs about 2% faster until it is gone. Audio loses 2.5 to 5 ms
+  slices faded into the part they resemble, so neither pitch nor continuity
+  changes, and video follows the same offset. A stall within a minute of giving
+  delay back doubles the calm required, up to 160 seconds, so a link that
+  stalls regularly keeps its delay. `playout-recovery` records start and end.
 - `media-progress.av_offset_ms` subtracts the last sink-input PTS values. It
   precedes rendering and device buffering and is not a perceptual lip-sync
   measurement. `playout-correction` records the observed running time, buffer
@@ -617,6 +633,11 @@ cargo build --locked --release --workspace --all-features
 # D3D presentation, 60/120 fps, and two WebRTC peers including high-bitrate H.265.
 cargo test --locked -p orange delayed_audio_is_audible -- --ignored --nocapture --test-threads=1
 cargo test --locked -p orange webrtc_audio_is_audible -- --ignored --nocapture --test-threads=1
+
+# Viewer delay given back after a stall (a quiet 40 second tone), and capture at the
+# requested rate (needs a display above 120 Hz and Windows 11 24H2).
+cargo test --locked -p orange delay_from_a_stall -- --ignored --nocapture --test-threads=1
+cargo test --locked -p orange capture_reaches_the_requested_rate -- --ignored --nocapture --test-threads=1
 
 # Overlay acceptance: screen-captured D3D11 hover pixels and native hit testing
 # with non-square source pixels, letterboxing and 100-200% overlay scaling.

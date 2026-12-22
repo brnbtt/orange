@@ -223,7 +223,10 @@ pub fn list_windows() -> Result<Vec<CaptureTarget>> {
 ///
 /// Only marks it for painting. `RDW_UPDATENOW` waited for the other process to
 /// paint, so a game that had stopped answering messages held up the host's
-/// event loop, and with it every viewer, for as long as it hung.
+/// event loop, and with it every viewer, for as long as it hung. Measured with
+/// a visible window of another process: 13.8 s of a 14 s hang. It returns at
+/// once only when the window is hidden or Windows had already marked it as
+/// not responding, about five seconds in.
 pub fn request_redraw(hwnd: isize) {
     if hwnd == 0 {
         return;

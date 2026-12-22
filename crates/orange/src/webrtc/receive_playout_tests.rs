@@ -303,3 +303,284 @@ fn delayed_marker_at_frame_rate(fps: u32) {
         "audio/video marker separation was {offset_ms}ms"
     );
 }
+
+#[test]
+#[ignore = "requires Windows audio loopback and a D3D11 hardware encoder; plays a very quiet tone for 40 seconds"]
+fn delay_from_a_stall_is_given_back_in_sync_without_clicks_or_gaps() {
+    // Every stall used to add delay for the rest of the session. Taking it back
+    // must not be heard or seen: listen to the device while it happens.
+    const STALL: std::ops::Range<u64> = 4_000..4_500;
+    // The silence outlasts any delay, so what follows it is the marker.
+    const TONE_ENDS_MS: u64 = 38_500;
+    const MARKER_MS: u64 = 40_000;
+    gst::init().unwrap();
+    let owner = crate::window::PlaybackWindow::spawn(
+        "orange stall recovery acceptance",
+        crate::window::PlaybackProfile::FriendViewer { cascade: 0 },
+    )
+    .unwrap();
+    let pipeline = gst::Pipeline::new();
+    let _stop = StopPipeline(pipeline.clone());
+    let playout = LivePlayout::new(&pipeline);
+    let link = "queue name=link max-size-buffers=0 max-size-bytes=0 max-size-time=0";
+    let video = gst::parse::bin_from_description(
+        &format!("videotestsrc name=marker-video is-live=true pattern=black \
+         ! video/x-raw,format=BGRA,width=320,height=180,framerate=60/1 \
+         ! d3d11upload ! d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12 \
+         ! mfh264enc bitrate=2000 low-latency=true ! h264parse ! rtph264pay config-interval=-1 ! {link} \
+         ! capsfilter caps=\"application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000\""), true,
+    ).unwrap();
+    let audio = gst::parse::bin_from_description(
+        &format!(
+            "audiotestsrc name=tone is-live=true samplesperbuffer=480 freq=440 volume=0.006 \
+             ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! audioconvert \
+             ! opusenc frame-size=10 ! rtpopuspay pt=111 ! {link}"
+        ),
+        true,
+    )
+    .unwrap();
+    pipeline.add_many([&video, &audio]).unwrap();
+    for sender in [&video, &audio] {
+        // Everything sent during the stall arrives together at its end.
+        let clock = pipeline.downgrade();
+        sender
+            .by_name("link")
+            .unwrap()
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                while clock
+                    .upgrade()
+                    .and_then(|pipeline| pipeline.current_running_time())
+                    .is_some_and(|now| STALL.contains(&now.mseconds()))
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                gst::PadProbeReturn::Ok
+            });
+    }
+    video
+        .by_name("marker-video")
+        .unwrap()
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data {
+                if buffer.pts().is_some_and(|pts| pts.mseconds() >= MARKER_MS) {
+                    let buffer = buffer.make_mut();
+                    buffer.map_writable().unwrap().as_mut_slice().fill(255);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    audio
+        .by_name("tone")
+        .unwrap()
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if let Some(gst::PadProbeData::Buffer(buffer)) = &mut info.data {
+                if buffer
+                    .pts()
+                    .is_some_and(|pts| (TONE_ENDS_MS..MARKER_MS).contains(&pts.mseconds()))
+                {
+                    let buffer = buffer.make_mut();
+                    buffer.map_writable().unwrap().as_mut_slice().fill(0);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let video_pad = video.static_pad("src").unwrap();
+    video_pad.set_active(true).unwrap();
+    video_pad
+        .store_sticky_event(&gst::event::StreamStart::new("stall-test"))
+        .unwrap();
+    video_pad
+        .store_sticky_event(&gst::event::Caps::new(&video_pad.query_caps(None)))
+        .unwrap();
+    build_receive_branch(
+        &pipeline,
+        &video_pad,
+        ReceiveOutput::Window(owner.handle()),
+        None,
+        &playout,
+        "stall-test",
+    )
+    .unwrap();
+    build_audio_branch(
+        &pipeline,
+        &audio.static_pad("src").unwrap(),
+        None,
+        None,
+        &playout,
+        "stall-test",
+    )
+    .unwrap();
+
+    let video_sink = pipeline
+        .children()
+        .into_iter()
+        .find(|element| {
+            element
+                .factory()
+                .is_some_and(|factory| factory.name() == "d3d11videosink")
+        })
+        .unwrap();
+    video_sink.set_property("emit-present", true);
+    let presents = Arc::new(std::sync::Mutex::new((Vec::new(), None)));
+    let presents_seen = presents.clone();
+    let weak = pipeline.downgrade();
+    video_sink.connect("present", false, move |values| {
+        let now = weak.upgrade()?.current_running_time()?.mseconds();
+        let mut presents = presents_seen.lock().unwrap();
+        presents.0.push(now);
+        if presents.1.is_none() && now >= MARKER_MS {
+            let sink = values[0].get::<gst::Element>().unwrap();
+            let sample = sink.property::<Option<gst::Sample>>("last-sample")?;
+            let info = gstreamer_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+            let frame =
+                gstreamer_video::VideoFrameRef::from_buffer_ref_readable(sample.buffer()?, &info)
+                    .ok()?;
+            if frame.plane_data(0).ok()?[..64]
+                .iter()
+                .all(|luma| *luma > 200)
+            {
+                presents.1 = Some(now);
+            }
+        }
+        None
+    });
+
+    let capture = gst::parse::launch(&format!(
+        "wasapi2src loopback=true loopback-mode=include-process-tree loopback-target-pid={} \
+         ! audioconvert ! audio/x-raw,format=F32LE,rate=48000,channels=2 \
+         ! appsink name=heard emit-signals=true sync=false",
+        std::process::id(),
+    ))
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let _stop_capture = StopPipeline(capture.clone());
+    // Each captured buffer's end time with its left channel.
+    let heard = Arc::new(std::sync::Mutex::new(Vec::<(u64, Vec<f32>)>::new()));
+    let heard_in_callback = heard.clone();
+    let weak = pipeline.downgrade();
+    capture
+        .by_name("heard")
+        .unwrap()
+        .connect("new-sample", false, move |values| {
+            let sink = values[0].get::<gst::Element>().unwrap();
+            let sample = sink.emit_by_name::<gst::Sample>("pull-sample", &[]);
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            let left = map
+                .as_slice()
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|frame| f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]))
+                .collect();
+            if let Some(now) = weak
+                .upgrade()
+                .and_then(|pipeline| pipeline.current_running_time())
+            {
+                heard_in_callback
+                    .lock()
+                    .unwrap()
+                    .push((now.mseconds(), left));
+            }
+            Some(gst::FlowReturn::Ok.to_value())
+        });
+    let weak = pipeline.downgrade();
+    pipeline.bus().unwrap().set_sync_handler(move |_, message| {
+        if matches!(message.view(), gst::MessageView::Latency(_)) {
+            if let Some(pipeline) = weak.upgrade() {
+                pipeline.call_async(|pipeline| {
+                    let _ = pipeline.recalculate_latency();
+                });
+            }
+        }
+        gst::BusSyncReply::Pass
+    });
+    capture.set_state(gst::State::Playing).unwrap();
+    pipeline.set_state(gst::State::Playing).unwrap();
+
+    let mut delay = Vec::new();
+    while pipeline
+        .current_running_time()
+        .is_none_or(|now| now.mseconds() < MARKER_MS + 1_500)
+    {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Some(now) = pipeline.current_running_time() {
+            delay.push((
+                now.mseconds(),
+                video_sink.property::<i64>("ts-offset") / 1_000_000,
+            ));
+        }
+    }
+    for pipeline in [&capture, &pipeline] {
+        for message in pipeline.bus().unwrap().iter() {
+            if let gst::MessageView::Error(error) = message.view() {
+                panic!("{} ({:?})", error.error(), error.debug());
+            }
+        }
+    }
+    let at = |ms: u64| delay.iter().find(|(now, _)| *now >= ms).unwrap().1;
+    let (before, stalled, recovered) = (at(3_000), at(6_000), at(MARKER_MS));
+    let seconds: Vec<_> = delay.iter().step_by(6).map(|(_, delay)| *delay).collect();
+    eprintln!("delay ms: before {before}, after the stall {stalled}, at the end {recovered}; every 3 s: {seconds:?}");
+
+    let heard = heard.lock().unwrap();
+    let steady: Vec<f32> = heard
+        .iter()
+        .filter(|(at, _)| (7_000..TONE_ENDS_MS - 500).contains(at))
+        .flat_map(|(_, left)| left.iter().copied())
+        .collect();
+    let peak = steady
+        .iter()
+        .fold(0.0f32, |peak, value| peak.max(value.abs()));
+    let steepest = peak * 440.0 * std::f32::consts::TAU / 48_000.0;
+    let step = steady
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0, f32::max);
+    let quietest = steady
+        .as_chunks::<240>()
+        .0
+        .iter()
+        .map(|part| {
+            part.iter()
+                .fold(0.0f32, |peak, value| peak.max(value.abs()))
+        })
+        .fold(f32::MAX, f32::min);
+    let heard_marker = heard
+        .iter()
+        .find(|(at, left)| *at >= MARKER_MS && left.iter().any(|value| value.abs() > peak * 0.5))
+        .expect("the closing tone was never played")
+        .0;
+    let presents = presents.lock().unwrap();
+    let shown_marker = presents.1.expect("the closing frame was never shown");
+    let shown: Vec<_> = presents
+        .0
+        .iter()
+        .filter(|at| (7_000..MARKER_MS).contains(*at))
+        .collect();
+    let longest = shown
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap();
+    let rate = shown.len() as f64 / ((MARKER_MS - 7_000) as f64 / 1_000.0);
+    eprintln!(
+        "sound: steepest step {:.2} times the tone's own, quietest 5 ms {:.0}% of peak; picture: {rate:.1} fps, longest gap {longest} ms; sound minus picture {} ms",
+        step / steepest,
+        100.0 * quietest / peak,
+        heard_marker as i64 - shown_marker as i64
+    );
+
+    assert!(stalled > before + 300, "the stall was not absorbed");
+    assert!(recovered < before + 60, "{recovered} ms of delay remained");
+    assert!(step < steepest * 2.0, "a click was played");
+    assert!(quietest > peak * 0.5, "the sound dropped out");
+    assert!(rate > 58.0 && longest < 100, "the picture was not smooth");
+    assert!(heard_marker.abs_diff(shown_marker) <= 100);
+}

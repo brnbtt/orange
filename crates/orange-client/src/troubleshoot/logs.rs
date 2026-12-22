@@ -168,6 +168,8 @@ fn sanitize_record(record: &Value) -> Option<Value> {
             | "webrtc-stats"
             | "encoder-gop"
             | "playout-correction"
+            | "playout-recovery"
+            | "capture-interval"
             | "pipeline-eos"
             | "pipeline-latency-recalculated"
             | "operation-started"
@@ -293,6 +295,15 @@ fn network_payload(event: &str, value: &Value) -> Option<Value> {
     }
 }
 
+/// Why `orange` could not set the capture interval, as `capture_interval.rs`
+/// words it.
+const CAPTURE_INTERVAL_REASONS: [&str; 4] = [
+    "no capture session",
+    "this Windows version has no capture interval",
+    "the capture class is not in a module",
+    "the capture method table is not writable",
+];
+
 // Export only known diagnostic fields. A blacklist would miss a newly-added
 // credential, raw SDP, URL or address field and upload it without review.
 fn clean_payload(value: &Value, key: &str, depth: usize) -> Option<Value> {
@@ -363,6 +374,8 @@ fn clean_payload(value: &Value, key: &str, depth: usize) -> Option<Value> {
                         | "pli_received"
                         | "fir_received"
                         | "sampled_frames"
+                        | "captured_frames"
+                        | "requested_fps"
                         | "sampled_ms"
                         | "measured_gop_size"
                         | "active_gop_size"
@@ -371,6 +384,11 @@ fn clean_payload(value: &Value, key: &str, depth: usize) -> Option<Value> {
                         | "observed_running_ms"
                         | "buffer_running_ms"
                         | "sink_latency_ms"
+                        | "lowering"
+                        | "spare_ms"
+                        | "requested_us"
+                        | "applied_us"
+                        | "unavailable"
                 ) {
                     if let Some(value) = clean_payload(value, key, depth + 1) {
                         safe.insert(key.clone(), value);
@@ -379,6 +397,11 @@ fn clean_payload(value: &Value, key: &str, depth: usize) -> Option<Value> {
             }
             Some(Value::Object(safe))
         }
+        // The cause Windows gives after the reason is free text.
+        Value::String(text) if key == "unavailable" => CAPTURE_INTERVAL_REASONS
+            .into_iter()
+            .find(|reason| text.starts_with(reason))
+            .map(Value::from),
         Value::String(text) => {
             let accepted = match key {
                 "stage" => matches!(
@@ -585,6 +608,54 @@ mod tests {
         assert!(text.contains("\"packets_lost\":-1"));
         assert!(text.contains("\"pts_ms\":123"));
         assert!(text.contains("\"jitter_ms\":2.5"));
+    }
+
+    #[test]
+    fn low_frame_rate_and_viewer_delay_evidence_reaches_support_without_free_text() {
+        // Reports of a low frame rate or a lagging viewer could not be told
+        // apart from a source that produced fewer frames: the filter drops
+        // every event and field it does not know.
+        let kept = [
+            (
+                "encoder-gop",
+                json!({"sampled_frames":110,"captured_frames":240,"requested_fps":120,"sampled_ms":2000}),
+            ),
+            (
+                "playout-recovery",
+                json!({"lowering":true,"offset_ms":755,"spare_ms":640}),
+            ),
+            (
+                "capture-interval",
+                json!({"requested_us":4166,"applied_us":4166}),
+            ),
+            (
+                "capture-interval",
+                json!({"requested_us":4166,"applied_us":null}),
+            ),
+        ];
+        for (event, payload) in kept {
+            let safe = sanitize_record(&record(1, event, payload.clone())).unwrap();
+            assert_eq!(safe["payload"], payload, "{event}");
+        }
+
+        let source = include_str!("../../../orange/src/capture_interval.rs");
+        for reason in CAPTURE_INTERVAL_REASONS {
+            assert!(source.contains(&format!("\"{reason}\"")), "{reason}");
+            let safe = sanitize_record(&record(
+                1,
+                "capture-interval",
+                json!({"unavailable":format!("{reason}: C:\\Users\\private (0x80004002)")}),
+            ))
+            .unwrap();
+            assert_eq!(safe["payload"], json!({"unavailable":reason}));
+        }
+        let safe = sanitize_record(&record(
+            1,
+            "capture-interval",
+            json!({"unavailable":"private","window_title":"private"}),
+        ))
+        .unwrap();
+        assert_eq!(safe["payload"], json!({}));
     }
 
     #[test]

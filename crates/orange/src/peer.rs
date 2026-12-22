@@ -84,12 +84,15 @@ fn combine_session_and_cleanup(session: Result<()>, cleanup: Result<()>) -> Resu
 }
 
 fn make_webrtcbin(name: &str) -> Result<gst::Element> {
-    gst::ElementFactory::make("webrtcbin")
+    let bin = gst::ElementFactory::make("webrtcbin")
         .name(name)
         .property_from_str("bundle-policy", "max-bundle")
         .property("stun-server", STUN)
         .build()
-        .context("webrtcbin missing")
+        .context("webrtcbin missing")?;
+    #[cfg(test)]
+    crate::test_support::keep_on_loopback(&bin);
+    Ok(bin)
 }
 
 /// Surface pipeline errors.
