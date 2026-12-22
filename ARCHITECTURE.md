@@ -149,6 +149,7 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/webrtc.rs` | WebRTC facade, loopback graph, payloaders, output ownership split, accepted-pad dispatch |
 | `crates/orange/src/webrtc/receive.rs` | Transactional dynamic video/audio receive branches, decoder/sink construction, rollback |
 | `crates/orange/src/webrtc/playout.rs` | Shared live playout correction, segment-to-running-time deadlines, audio resynchronization and expired-timeline fallback to unsynchronized output |
+| `crates/orange/src/webrtc/playout/recovery.rs` | When delay added by a stall is no longer needed, and shortening audio without a click to give it back |
 | `crates/orange/src/webrtc/receive_playout_tests.rs`, `crates/orange/src/webrtc/playout_webrtc_tests.rs` | Hardware marker tests comparing D3D presentation with actual process-loopback audio output, through direct RTP and two WebRTC peers |
 | `crates/orange/src/webrtc/workers.rs` | First audio/video pad claims, audio-control and bitrate workers, cancellation, probe removal, joining |
 | `crates/orange/src/webrtc/transport.rs` | RTP payload/caps constants and live jitterbuffer policy |
@@ -427,8 +428,15 @@ webrtcbin OPUS pad
   expired input gives up synchronizing that one output — `sync` is cleared so it
   plays unsynchronized rather than being discarded as late — instead of failing
   the whole session, because a late audio branch used to tear down healthy video.
-  The video reservoir is before decode, bounded to 1.5 seconds / 16 MB of
-  compressed access units, rather than retaining decoded GPU surfaces.
+  The audio and video reservoirs are before decode, each bounded to 1.5 seconds
+  / 16 MB of compressed media, rather than retaining decoded GPU surfaces.
+- A correction is given back once the link has been calm for ten seconds: how
+  early media reaches both reservoirs shows how much delay nothing needed, and
+  playback runs about 2% faster until it is gone. Audio loses 2.5 to 5 ms
+  slices faded into the part they resemble, so neither pitch nor continuity
+  changes, and video follows the same offset. A stall within a minute of giving
+  delay back doubles the calm required, up to 160 seconds, so a link that
+  stalls regularly keeps its delay. `playout-recovery` records start and end.
 - `media-progress.av_offset_ms` subtracts the last sink-input PTS values. It
   precedes rendering and device buffering and is not a perceptual lip-sync
   measurement. `playout-correction` records the observed running time, buffer

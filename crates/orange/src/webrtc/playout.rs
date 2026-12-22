@@ -1,4 +1,11 @@
 //! Keep both live outputs on one clock, including recovery from late RTP time.
+//!
+//! A late stream delays both outputs together. `recovery` decides when that
+//! delay is no longer needed, and it is then taken back a little at a time.
+
+mod recovery;
+
+use recovery::{Layout, Recovery, Sample};
 
 use anyhow::{Context, Result};
 use gstreamer as gst;
@@ -17,6 +24,131 @@ struct State {
     offset: i64,
     resync_audio: bool,
     expired_since: [Option<gst::ClockTime>; 2],
+    recovery: Recovery,
+    newest_audio: Option<gst::ClockTime>,
+    audio_seen: Option<i64>,
+    /// Time removed from the previous audio buffer. The offset follows on the
+    /// next one, which then starts exactly where the shorter buffer ended.
+    owed: i64,
+    /// How much sooner playback may finish by now without sounding hurried.
+    allowance: i64,
+    video_stepped: Option<i64>,
+}
+
+/// Audio cuts are at most this long; see `recovery::shorten`.
+const LONGEST_CUT: i64 = 5_000_000;
+/// After waiting this many cuts for a good place, take the best there is.
+const CUTS_WAITED: i64 = 4;
+/// Without a sound for this long, the picture sets the pace alone.
+const AUDIO_ABSENT: i64 = 1_000_000_000;
+
+impl State {
+    fn set_offset(&mut self, offset: i64) {
+        self.offset = offset;
+        for output in self.sinks.iter().filter_map(|sink| sink.upgrade()) {
+            output.set_ts_offset(offset);
+        }
+    }
+
+    fn lower(&mut self, by: i64, now: i64) {
+        self.set_offset(self.offset - by);
+        self.recovery.lowered(now);
+    }
+
+    /// The delay nothing recent needed, reporting when that starts and stops.
+    fn spare(&mut self, now: i64, role: &str) -> i64 {
+        let before = self.recovery.lowering();
+        let spare = self.recovery.spare(now, self.offset);
+        if self.recovery.lowering() != before {
+            crate::media_diagnostics::emit_diagnostic(
+                "playout-recovery",
+                role,
+                serde_json::json!({
+                    "lowering": !before,
+                    "offset_ms": self.offset / 1_000_000,
+                    "spare_ms": spare / 1_000_000,
+                }),
+            );
+        }
+        spare
+    }
+
+    /// Give back spare delay through this audio buffer, which plays about two
+    /// percent sooner than it would have.
+    fn hurry_audio(&mut self, pad: &gst::Pad, buffer: &mut gst::Buffer, now: i64, role: &str) {
+        if self.spare(now, role) < LONGEST_CUT {
+            self.allowance = 0;
+            return;
+        }
+        let Some(layout) = pad.current_caps().and_then(|caps| audio_layout(&caps)) else {
+            return;
+        };
+        let nanoseconds = |frames: usize| (frames as i64 * 1_000_000_000) / layout.rate as i64;
+        let frames = buffer.size() / layout.frame();
+        self.allowance += recovery::allowance(nanoseconds(frames));
+        if self.allowance < LONGEST_CUT {
+            return;
+        }
+        let force = self.allowance >= LONGEST_CUT * CUTS_WAITED;
+        let Some((shorter, gone)) = buffer
+            .map_readable()
+            .ok()
+            .and_then(|map| recovery::shorten(&map, layout, force))
+        else {
+            return;
+        };
+        let mut shorter = gst::Buffer::from_mut_slice(shorter);
+        {
+            let shorter = shorter.get_mut().expect("a new buffer is writable");
+            shorter.set_pts(buffer.pts());
+            shorter.set_duration(gst::ClockTime::from_nseconds(
+                nanoseconds(frames - gone) as u64
+            ));
+            shorter.set_flags(buffer.flags());
+        }
+        *buffer = shorter;
+        self.owed = nanoseconds(gone);
+        self.allowance = (self.allowance - self.owed).max(0);
+    }
+
+    /// The same for a stream with no sound to shorten.
+    fn hurry_video(&mut self, now: i64, role: &str) {
+        let elapsed = now - self.video_stepped.replace(now).unwrap_or(now);
+        if self
+            .audio_seen
+            .is_some_and(|seen| now - seen < AUDIO_ABSENT)
+        {
+            return;
+        }
+        let step = recovery::allowance(elapsed.clamp(0, 100_000_000)).min(self.spare(now, role));
+        if step > 0 {
+            self.lower(step, now);
+        }
+    }
+}
+
+fn audio_layout(caps: &gst::CapsRef) -> Option<Layout> {
+    let format = caps.structure(0)?;
+    if format.get::<&str>("layout").ok()? != "interleaved" {
+        return None;
+    }
+    Some(Layout {
+        sample: match format.get::<&str>("format").ok()? {
+            "F32LE" => Sample::F32,
+            "S16LE" => Sample::I16,
+            "S32LE" => Sample::I32,
+            _ => return None,
+        },
+        channels: usize::try_from(format.get::<i32>("channels").ok()?).ok()?,
+        rate: usize::try_from(format.get::<i32>("rate").ok()?).ok()?,
+    })
+}
+
+fn running_time(pad: &gst::Pad, buffer: &gst::BufferRef) -> Option<gst::ClockTime> {
+    pad.sticky_event::<gst::event::Segment>(0)?
+        .segment()
+        .downcast_ref::<gst::ClockTime>()?
+        .to_running_time(buffer.pts()?)
 }
 
 #[derive(Default)]
@@ -67,29 +199,38 @@ impl LivePlayout {
                 let Some(now) = sink.current_running_time() else {
                     return gst::PadProbeReturn::Ok;
                 };
-                let Some(running) = buffer.pts().and_then(|pts| {
-                    pad.sticky_event::<gst::event::Segment>(0)?
-                        .segment()
-                        .downcast_ref::<gst::ClockTime>()?
-                        .to_running_time(pts)
-                }) else {
+                let Some(running) = running_time(pad, buffer) else {
                     return gst::PadProbeReturn::Ok;
                 };
+                let now_ns = now.nseconds() as i64;
                 let mut state = timing.0.lock().unwrap_or_else(|error| error.into_inner());
-                match correction(
+                // After a stall the decoder can stamp several buffers with one
+                // time. The clock runs on, so each looks later than the last,
+                // and one burst added 148 ms of delay that no packet needed.
+                let mut repeated = false;
+                if audio {
+                    state.audio_seen = Some(now_ns);
+                    repeated = state.newest_audio.is_some_and(|newest| running <= newest);
+                    state.newest_audio = state.newest_audio.max(Some(running));
+                    let owed = std::mem::take(&mut state.owed);
+                    if owed > 0 {
+                        state.lower(owed, now_ns);
+                    }
+                }
+                let verdict = correction(
                     state.offset,
                     now,
                     running,
                     sink.latency(),
                     sink.render_delay(),
                     audio,
-                ) {
-                    Ok(Some(offset)) => {
-                        state.offset = offset;
+                );
+                match verdict {
+                    Ok(Some(offset)) if !repeated => {
+                        state.set_offset(offset);
+                        state.recovery.raised(now_ns);
+                        state.allowance = 0;
                         state.resync_audio = true;
-                        for output in state.sinks.iter().filter_map(|sink| sink.upgrade()) {
-                            output.set_ts_offset(offset);
-                        }
                         crate::media_diagnostics::emit_diagnostic(
                             "playout-correction",
                             &role,
@@ -102,7 +243,7 @@ impl LivePlayout {
                             }),
                         );
                     }
-                    Err(()) => {
+                    Ok(Some(_)) | Err(()) => {
                         // Discard isolated obsolete startup/burst buffers. A
                         // continuously invalid timeline used to post a fatal
                         // error here, which tore the whole viewer down: three
@@ -144,10 +285,53 @@ impl LivePlayout {
                     // the new deadline by appending to the previous sample.
                     buffer.make_mut().set_flags(gst::BufferFlags::RESYNC);
                     state.resync_audio = false;
+                } else if audio {
+                    state.hurry_audio(pad, buffer, now_ns, &role);
+                } else {
+                    state.hurry_video(now_ns, &role);
                 }
                 gst::PadProbeReturn::Ok
             })
             .context("could not install playback timing probe")?;
+        Ok(())
+    }
+
+    /// Learn how early buffers reach `queue`, ahead of `output`.
+    ///
+    /// The outputs cannot tell: they hold each buffer until its turn, so what
+    /// follows seems only just in time however long it has been waiting.
+    pub(super) fn observe_arrival(
+        self: &Arc<Self>,
+        queue: &gst::Element,
+        output: &gst::Element,
+        audio: bool,
+    ) -> Result<()> {
+        let output = output
+            .dynamic_cast_ref::<BaseSink>()
+            .context("playback output is not a clocked sink")?
+            .downgrade();
+        let timing = self.clone();
+        queue
+            .static_pad("sink")
+            .context("playback queue has no sink pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                let Some(gst::PadProbeData::Buffer(buffer)) = &info.data else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let arrival = output.upgrade().and_then(|sink| {
+                    let now = sink.current_running_time()?.nseconds() as i64;
+                    let due = running_time(pad, buffer)?.nseconds() as i64
+                        + sink.latency().nseconds() as i64
+                        - sink.render_delay().nseconds() as i64;
+                    Some((now, due - now))
+                });
+                if let Some((now, slack)) = arrival {
+                    let mut state = timing.0.lock().unwrap_or_else(|error| error.into_inner());
+                    state.recovery.arrived(audio, now, slack);
+                }
+                gst::PadProbeReturn::Ok
+            })
+            .context("could not observe arriving media")?;
         Ok(())
     }
 }
@@ -318,6 +502,43 @@ mod tests {
             video_sink.property::<i64>("ts-offset"),
             audio_sink.property::<i64>("ts-offset")
         );
+    }
+
+    #[test]
+    fn repeated_audio_timestamps_do_not_add_delay() {
+        // After a real stall the decoder stamped a burst of buffers with one
+        // time. Each looked later than the last because the clock ran on, and
+        // a viewer gained 148 ms of delay that no packet needed.
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let timing = LivePlayout::new(&pipeline);
+        let (source, sink, played) = input(&pipeline);
+        timing.attach(&sink, true, "test").unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let now = pipeline.clock().unwrap().time();
+        sink.set_base_time(now - gst::ClockTime::from_seconds(2));
+        push(&source, ms(1_500), gst::ClockTime::ZERO);
+        played
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        let after_the_stall = sink.property::<i64>("ts-offset");
+
+        sink.set_base_time(now - ms(2_200));
+        for _ in 0..3 {
+            push(&source, ms(1_500), gst::ClockTime::ZERO);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let after_repeats = sink.property::<i64>("ts-offset");
+        push(&source, ms(1_510), gst::ClockTime::ZERO);
+        played
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        let after_progress = sink.property::<i64>("ts-offset");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert!(after_the_stall > 500_000_000);
+        assert_eq!(after_repeats, after_the_stall);
+        assert!(after_progress > after_the_stall, "real lateness is ignored");
     }
 
     #[test]
