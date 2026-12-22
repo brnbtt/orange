@@ -1,16 +1,18 @@
 //! The viewer's motion vocabulary: one set of durations and curves shared by
 //! the native connection surface and the video overlay.
 //!
-//! Mirrors `orange-client/src/ui/theme.rs::motion`. Every animated value in
-//! this crate resolves to one of these names, so the playback window cannot
-//! drift into a second rhythm the way the client once had five unrelated
-//! durations for the same kind of change.
+//! `QUICK`, `STAGGER` and `BREATH` match `orange-client/src/ui/theme.rs::motion`.
+//! `ENTER` is longer than the client's 220ms on purpose: the overlay rework that
+//! followed feedback on 1.4.0 chose 300ms in and 600ms out. Every animated
+//! value in this crate resolves to one of these names, so the playback window
+//! cannot drift into a second rhythm the way the client once had five
+//! unrelated durations for the same kind of change.
 
 use std::time::{Duration, Instant};
 
 /// A detail changing in place: a hover backdrop, an icon swapping state, a
 /// number ticking over.
-pub(crate) const QUICK: Duration = Duration::from_millis(180);
+pub(crate) const QUICK: Duration = Duration::from_millis(140);
 /// Anything arriving: controls waking, a list opening, a label taking over.
 pub(crate) const ENTER: Duration = Duration::from_millis(300);
 /// Anything leaving. Longer than `ENTER`: an exit that is as fast as an
@@ -129,7 +131,6 @@ mod tests {
     #[test]
     fn exits_are_slower_than_entrances_and_hover_is_quickest() {
         assert!(QUICK < ENTER && ENTER < EXIT);
-        assert!(QUICK >= Duration::from_millis(150) && QUICK <= Duration::from_millis(200));
         assert!(EXIT >= Duration::from_millis(500) && EXIT <= Duration::from_millis(650));
     }
 
