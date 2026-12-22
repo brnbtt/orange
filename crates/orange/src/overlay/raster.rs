@@ -6,6 +6,7 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke
 use super::{Control, Hit, OverlayState};
 use crate::connection::ConnectionStage;
 use crate::text::{self, Weight};
+use crate::window::connection_surface::rounded as rounded_rect;
 
 mod reveal;
 mod roster;
@@ -40,6 +41,10 @@ const STATUS_H: f32 = 28.0;
 const STATUS_PAD: f32 = 11.0;
 const STATUS_SHADOW: f32 = 5.0;
 const EYE: f32 = 15.0;
+/// The space the expanded detail takes before its text, its divider in the
+/// middle, and the least text worth opening the cluster for.
+const DETAIL_LEAD: f32 = 20.0;
+const DETAIL_MIN: f32 = 44.0;
 /// Cascadia Mono small caps, as the client sets its machine labels.
 const MONO: f32 = 10.5;
 const MONO_TRACKING: f32 = 1.2;
@@ -77,22 +82,6 @@ fn mix(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
         a.1 + (b.1 - a.1) * t,
         a.2 + (b.2 - a.2) * t,
     )
-}
-
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    pb.finish()
 }
 
 fn fill(pixmap: &mut Pixmap, path: &tiny_skia::Path, color: Color) {
@@ -152,11 +141,32 @@ fn status_max_width(logical_width: f32) -> f32 {
     (logical_width - MARGIN * 2.0 - BUTTON - 8.0).max(0.0)
 }
 
-/// A panel with text of its own: the co-viewer list.
-fn panel(pixmap: &mut Pixmap, w: f32, h: f32, r: f32, alpha: f32) {
+/// A panel with text of its own: the co-viewer list. `scale` is raster
+/// pixels per logical pixel.
+fn panel(pixmap: &mut Pixmap, w: f32, h: f32, r: f32, scale: f32, alpha: f32) {
     fill_round(pixmap, 0.0, 0.0, w, h, r, rgba(PANEL, 0.92 * alpha));
-    if let Some(path) = rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, r) {
-        stroke(pixmap, &path, rgba(CREAM, 0.14 * alpha), 1.0);
+    outline(
+        pixmap,
+        (0.0, 0.0, w, h),
+        r,
+        scale,
+        rgba(CREAM, 0.14 * alpha),
+    );
+}
+
+/// A hairline just inside a rounded rectangle, one logical pixel thick at
+/// every display scaling like the client's borders.
+fn outline(
+    pixmap: &mut Pixmap,
+    (x, y, w, h): (f32, f32, f32, f32),
+    r: f32,
+    scale: f32,
+    color: Color,
+) {
+    let line = scale.round().max(1.0);
+    let inset = line / 2.0;
+    if let Some(path) = rounded_rect(x + inset, y + inset, w - line, h - line, r - inset) {
+        stroke(pixmap, &path, color, line);
     }
 }
 
@@ -403,12 +413,16 @@ fn cluster(
         raster_h.ceil().max(1.0) as u32,
     )?;
     paint(&mut pixmap);
+    // The texture is a whole number of pixels, so give it that much room.
+    // Squeezing it into the fractional size it was rounded up from resamples
+    // the whole cluster and softens its text.
+    let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
     Some(Panel {
         pixmap,
         x,
         y,
-        render_w,
-        render_h,
+        render_w: w * render_w / raster_w,
+        render_h: h * render_h / raster_h,
     })
 }
 
@@ -653,21 +667,28 @@ fn status_cluster(
         live_x + live_w
     };
     let base = end + STATUS_PAD;
+    let max_w = status_max_width(layout.logical_width()).max(h);
+    let detail_size = 12.0 * ps;
+    let detail_room = max_w - base - DETAIL_LEAD;
 
-    let detail = if expanded {
+    let detail = if expanded && detail_room >= DETAIL_MIN {
         let quality = state.quality_label(connection);
-        Some(match state.detail_label(connection) {
+        let detail = match state.detail_label(connection) {
             Some(detail) => format!("{quality}  \u{00b7}  {detail}"),
             None => quality,
-        })
+        };
+        Some(text::ellipsize(
+            &detail,
+            detail_size,
+            Weight::Regular,
+            detail_room * ps,
+        ))
     } else {
         None
     };
-    let detail_size = 12.0 * ps;
     let extra = detail.as_ref().map_or(0.0, |detail| {
-        6.0 + text::width(detail, detail_size, Weight::Regular) / ps
+        DETAIL_LEAD + text::width(detail, detail_size, Weight::Regular) / ps
     });
-    let max_w = status_max_width(layout.logical_width()).max(h);
     let w = (base + extra * reveal).min(max_w);
 
     let shadow = STATUS_SHADOW;
@@ -703,19 +724,28 @@ fn status_cluster(
                 );
             }
             fill_round(pixmap, o, o, pw, ph, ph / 2.0, rgba(PANEL, 0.74 * backing));
-            if let Some(path) = rounded_rect(o + 0.5, o + 0.5, pw - 1.0, ph - 1.0, ph / 2.0) {
-                stroke(pixmap, &path, rgba(CREAM, 0.10 * sa), 1.0);
-            }
+            outline(pixmap, (o, o, pw, ph), ph / 2.0, ps, rgba(CREAM, 0.10 * sa));
             let mid = o + ph / 2.0;
             live_mark(pixmap, (o + mark_x * ps, mid), LIVE_MARK * ps, beat, sa);
             if !has_text {
                 return;
             }
-            let baseline = |size: f32| mid + text::cap_height(size) / 2.0;
+            let baseline = |size: f32, weight| mid + text::cap_height(size, weight) / 2.0;
+            let divider = |pixmap: &mut Pixmap, x: f32, ink: f32| {
+                fill_round(
+                    pixmap,
+                    o + x * ps,
+                    mid - 6.0 * ps,
+                    ps,
+                    12.0 * ps,
+                    0.5 * ps,
+                    rgba(CREAM, 0.20 * sa * ink),
+                );
+            };
             text::draw_tracked(
                 pixmap,
                 o + live_x * ps,
-                baseline(mono),
+                baseline(mono, Weight::Mono),
                 "LIVE",
                 mono,
                 Weight::Mono,
@@ -724,15 +754,7 @@ fn status_cluster(
             );
             let clip = o + pw - STATUS_PAD * ps * 0.5;
             if show_viewers {
-                fill_round(
-                    pixmap,
-                    o + divider_x * ps,
-                    mid - 6.0 * ps,
-                    ps,
-                    12.0 * ps,
-                    0.5 * ps,
-                    rgba(CREAM, 0.20 * sa),
-                );
+                divider(pixmap, divider_x, 1.0);
                 draw_svg_icon(
                     pixmap,
                     o + eye_x * ps,
@@ -747,7 +769,7 @@ fn status_cluster(
                     text::draw_clipped(
                         pixmap,
                         o + count_x * ps,
-                        baseline(count_size) + dy * ps,
+                        baseline(count_size, Weight::Mono) + dy * ps,
                         &n.to_string(),
                         count_size,
                         Weight::Mono,
@@ -770,10 +792,11 @@ fn status_cluster(
                 }
             }
             if let Some(detail) = &detail {
+                divider(pixmap, end + DETAIL_LEAD / 2.0, reveal);
                 text::draw_clipped(
                     pixmap,
-                    o + (end + 6.0) * ps,
-                    baseline(detail_size),
+                    o + (end + DETAIL_LEAD) * ps,
+                    baseline(detail_size, Weight::Regular),
                     detail,
                     detail_size,
                     Weight::Regular,
@@ -910,12 +933,9 @@ fn audio_cluster(
     let x = MARGIN * render_scale;
     let y = fh - (MARGIN + h) * render_scale;
 
-    let level = if state.muted {
-        0.0
-    } else {
-        state.volume as f32
-    };
     let muted = state.transitions.muted.value(now);
+    // Muting drains the slider as the icon crosses over, not before it.
+    let level = state.volume as f32 * (1.0 - muted);
     let lit = shown.max(state.hover(Control::Mute, now));
 
     let Some(panel) = cluster(
@@ -938,8 +958,8 @@ fn audio_cluster(
                 0.0,
                 w,
                 h,
-                h * 0.36,
-                rgba(CREAM, 0.08 * alpha * lit),
+                CONTROL_RADIUS * raster_scale,
+                rgba(CREAM, 0.10 * alpha * lit),
             );
             let ink = hot_alpha(state, Control::Mute, now) * alpha;
             // Muting cross-fades the cone into the slashed glyph.
@@ -1952,7 +1972,8 @@ mod tests {
                     }
                     // What is drawn is where it is hit: the close button's
                     // texture lands on its hit rectangle, give or take the
-                    // whole display pixel the sink positions it by.
+                    // whole display pixel the sink positions it by and the
+                    // whole window pixel its texture is rounded up to.
                     let close = layout
                         .state
                         .hits
@@ -1964,8 +1985,8 @@ mod tests {
                             let (x, y, w, h) = rect.render_rectangle();
                             (x as f32 - close.x).abs() <= 1.0
                                 && (y as f32 - close.y).abs() <= 1.0
-                                && (w as f32 - close.w).abs() <= 1.0
-                                && (h as f32 - close.h).abs() <= 1.0
+                                && (w as f32 - close.w).abs() <= 1.0 + 1.0 / layout.fit
+                                && (h as f32 - close.h).abs() <= 1.0 + 1.0 / layout.fit
                         }),
                         "{case}: no drawn close button at its hit rectangle"
                     );
@@ -2021,6 +2042,56 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn a_picture_shown_at_its_own_size_never_resamples_the_controls() {
+        // Textures are whole pixels but were placed at the fractional size
+        // they were rounded up from, so the sink squeezed each by up to a
+        // pixel and blurred its text even at one to one.
+        gst::init().unwrap();
+        for size in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            for dpi in [1.0, 1.25, 1.5, 2.0] {
+                let mut layout = place_in_window((size, size), size, dpi);
+                layout.state.vignette = Vignette::Off;
+                layout.state.hot = Some(Control::Stats);
+                layout.state.watch_roster_open = true;
+                let composition = render(&mut layout.state).unwrap();
+                assert!(composition.n_rectangles() >= 6);
+                for rect in composition.iter() {
+                    let (_, _, w, h) = rect.render_rectangle();
+                    let buffer = rect.pixels_unscaled_raw(rect.flags());
+                    let meta = buffer.meta::<gst_video::VideoMeta>().unwrap();
+                    assert_eq!((w, h), (meta.width(), meta.height()), "{size:?} {dpi}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_host_name_is_shortened_before_it_reaches_the_close_button() {
+        // The expanded status was cut off mid-letter at the pill's edge.
+        gst::init().unwrap();
+        let mut state = populated_state();
+        state.client = (480, 270);
+        state.pinned = true;
+        state.animations_enabled = false;
+        state.hot = Some(Control::Stats);
+        state.host = Some("An extraordinarily long display name that keeps going".into());
+        render(&mut state).unwrap();
+        let pill = *state
+            .hits
+            .iter()
+            .find(|hit| hit.control == Control::Stats)
+            .unwrap();
+        // Ending on a whole letter leaves part of one unused; a pill at its
+        // very limit is one whose text was cut to fit.
+        let limit = status_max_width(1920.0 / state.scale());
+        let width = pill.w / state.scale();
+        assert!(
+            width < limit - 0.1 && width > limit - 12.0,
+            "{width} of {limit}"
+        );
+    }
+
     #[test]
     fn live_status_expands_on_hover() {
         assert!(status_expanded(true));
