@@ -7,13 +7,13 @@ const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const BRT_OFFSET_MS = -3 * HOUR_MS;
 const SESSION_TTL_MS = 30 * DAY_MS;
+const VERSION_WINDOW_DAYS = 7;
+const OLDER_VERSIONS_SHOWN = 3;
 const WEBHOOK_TIMEOUT_MS = 15_000;
 const AZURE_TIMEOUT_MS = 60_000;
 const MAX_TABLE_PAGES = 128;
-const MAX_RELEASE_PAGES = 10;
 const EMBED_COLOR = 0xff5a1f;
 const ORANGE_SITE = 'https://orangealpha0d8d5893e69a3.z15.web.core.windows.net/';
-const GITHUB_RELEASES = 'https://api.github.com/repos/brnbtt/orange/releases';
 
 export const DEFAULT_CONFIG = Object.freeze({
   account: 'orangealpha0d8d5893e69a3',
@@ -67,8 +67,8 @@ function streamFields(stream) {
     return [{
       name: '🎬 On air',
       value: stream.status === 'collecting'
-        ? 'No relay samples yet for this day.'
-        : 'Relay telemetry unavailable for this day.',
+        ? 'The relay logged no usage for this day.'
+        : 'Relay usage logs could not be read for this day.',
     }];
   }
 
@@ -77,16 +77,16 @@ function streamFields(stream) {
     : '';
   const activity = [
     `${displayCount(stream.streamsStarted, 'room')} opened · ${displayCount(stream.viewerJoins, 'viewer join')}`,
-    `Single-relay peaks: ${displayCount(stream.peakRooms, 'room')} · ${displayCount(stream.peakViewers, 'viewer')}`,
+    `Most at once: ${displayCount(stream.peakRooms, 'room')} · ${displayCount(stream.peakViewers, 'viewer')}`,
   ];
   if (Number.isInteger(stream.busiestHour) && stream.busiestHour >= 0 && stream.busiestHour < 24) {
     const hour = String(stream.busiestHour).padStart(2, '0');
     const next = String(stream.busiestHour + 1).padStart(2, '0');
-    activity.push(`Busiest sampled hour by viewer time: **${hour}:00–${next}:00 BRT**`);
+    activity.push(`Busiest hour by viewer time: **${hour}:00–${next}:00**`);
   }
   activity.push(stream.coverageMs === DAY_MS
-    ? '**24h** sampled'
-    : `Partial day · **${displayDuration(stream.coverageMs)} of 24h** sampled`);
+    ? 'Relay logs cover the full day'
+    : `Relay logs cover **${displayDuration(stream.coverageMs)} of 24h**; the rest is not counted`);
 
   return [
     { name: '🎬 On air', value: `**${displayDuration(stream.roomMs)}** hosted`, inline: true },
@@ -102,43 +102,79 @@ function streamFields(stream) {
   ];
 }
 
-function downloadField(downloads, release) {
-  const lines = [];
-  if (downloads) {
-    const current = release && downloads.current !== null
-      ? ` · ${displayNumber(downloads.current)} on v${release.version}` : '';
-    lines.push(`${displayNumber(downloads.total)} across releases${current}`);
-  } else {
-    lines.push('GitHub counts unavailable.');
-  }
-  lines.push('Cumulative GitHub counts. Website and in-app downloads use Azure.');
-  return { name: '📦 GitHub installer downloads', value: lines.join('\n') };
+function utcDate(date) {
+  return date.toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
 }
 
+function compareVersions(a, b) {
+  const [left, right] = [a, b].map((version) => version.split('.').map(Number));
+  const part = left.findIndex((value, index) => value !== right[index]);
+  return part < 0 ? 0 : left[part] - right[part];
+}
+
+function versionField(versions, release) {
+  const name = '🔄 On the latest version';
+  if (versions.status !== 'available') {
+    return {
+      name,
+      value: versions.status === 'collecting'
+        ? 'Nothing recorded yet. This fills in once the updated relay is running and people open Orange.'
+        : 'Version records could not be read, so this is unknown today.',
+    };
+  }
+
+  const { total, counts, since, startedOn } = versions;
+  const period = startedOn
+    ? `since ${utcDate(startedOn)}, when counting began. That is not a full week yet`
+    : `since ${utcDate(since)} (${VERSION_WINDOW_DAYS} days, UTC)`;
+  if (total === 0) {
+    return { name, value: `No signed-in account has had Orange open ${period}.` };
+  }
+
+  const list = (entries) => entries.map(({ version, count }) => `v${version} (${count})`).join(' · ');
+  const lines = [];
+  if (release) {
+    const current = counts.find(({ version }) => version === release.version)?.count ?? 0;
+    const people = total === 1 ? 'person' : 'people';
+    lines.push(`**${current} of ${total}** ${people} on v${release.version}`);
+    const older = counts.filter(({ version }) => compareVersions(version, release.version) < 0);
+    const newer = counts.filter(({ version }) => compareVersions(version, release.version) > 0);
+    if (older.length) {
+      const rest = older.slice(OLDER_VERSIONS_SHOWN).reduce((sum, { count }) => sum + count, 0);
+      lines.push(`Older: ${list(older.slice(0, OLDER_VERSIONS_SHOWN))}${rest ? ` · earlier (${rest})` : ''}`);
+    }
+    if (newer.length) lines.push(`Newer than the release: ${list(newer)}`);
+  } else {
+    lines.push('The latest version is unknown today, so this only shows what people use.');
+    lines.push(list(counts.slice(0, OLDER_VERSIONS_SHOWN + 1)));
+  }
+  lines.push(`Signed-in accounts that had Orange open ${period}. People who are not signed in cannot be counted.`);
+  return { name, value: lines.join('\n') };
+}
 export function buildCard(data) {
-  const { asOf, start, release, downloads } = data;
+  const { asOf, start, release } = data;
   const day = brtDate(start, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
   const fields = [
     ...streamFields(data.stream),
+    versionField(data.versions, release),
     {
       name: '🔑 Yesterday’s sign-ins',
       value: `${displayCount(data.loginAccounts, 'Discord account')}\n` +
-        displayCount(data.loginSessions, 'saved sign-in'),
+        displayCount(data.loginSessions, 'sign-in'),
       inline: true,
     },
     {
-      name: '👤 Accounts · snapshot',
-      value: `${displayCount(data.registeredProfiles, 'saved profile')}\n` +
-        `${displayNumber(data.validSessionAccounts)} with an unexpired session`,
+      name: '👤 Accounts',
+      value: `${displayNumber(data.registeredProfiles)} saved in total\n` +
+        `${displayNumber(data.validSessionAccounts)} signed in within 30 days`,
       inline: true,
     },
     {
-      name: '🚀 Windows beta',
-      value: `${release ? `**v${release.version}**` : 'Version unavailable'}\n` +
+      name: '🚀 Latest version',
+      value: `${release ? `**v${release.version}** for Windows` : 'Unknown today'}\n` +
         `[Get Orange](${ORANGE_SITE}#download)`,
       inline: true,
     },
-    downloadField(downloads, release),
   ];
   return {
     username: 'Orange usage',
@@ -151,7 +187,8 @@ export function buildCard(data) {
       fields,
       timestamp: asOf.toISOString(),
       footer: {
-        text: 'Times come from relay connections. Viewer time adds up across viewers.',
+        text: 'Activity and sign-ins are for the day above; versions and accounts are as of this post. ' +
+          'Hosted and viewer time add up across rooms and viewers.',
       },
     }],
   };
@@ -257,17 +294,63 @@ function createdAt(row) {
   return Number.isSafeInteger(seconds) ? seconds * 1000 : Number.NaN;
 }
 
+function isDiscordId(id) {
+  // Keep snowflakes as strings: converting to Number can merge distinct IDs.
+  return typeof id === 'string' && /^[1-9]\d{0,19}$/.test(id) &&
+    (id.length < 20 || id <= '18446744073709551615');
+}
+
 function distinctDiscordIds(rows, property) {
-  const ids = new Set();
-  for (const row of rows) {
-    const id = propertyValue(row, property);
-    // Keep snowflakes as strings: converting to Number can merge distinct IDs.
-    if (typeof id === 'string' && /^[1-9]\d{0,19}$/.test(id) &&
-        (id.length < 20 || id <= '18446744073709551615')) {
-      ids.add(id);
-    }
+  return new Set(rows.map((row) => propertyValue(row, property)).filter(isDiscordId)).size;
+}
+
+function utcDay(value) {
+  if (typeof value !== 'string' || !/^\d{1,12}$/.test(value)) return null;
+  return Number(value) * 1000;
+}
+
+function clientVersions({ config, asOf, runAz }) {
+  let rows;
+  try {
+    rows = queryTableRows({
+      account: config.account,
+      table: config.table,
+      filter: "PartitionKey eq 'client'",
+      select: ['PartitionKey', 'RowKey', 'Version', 'LastSeenDay', 'Since'],
+      runAz,
+    });
+  } catch {
+    // The rest of the card is still worth sending.
+    return { status: 'unavailable' };
   }
-  return ids.size;
+  if (!rows.length) return { status: 'collecting' };
+
+  // Rows hold whole UTC days, so the window does too, today included.
+  const since = Math.floor(asOf.getTime() / DAY_MS) * DAY_MS - (VERSION_WINDOW_DAYS - 1) * DAY_MS;
+  const marker = rows.find((row) => propertyValue(row, 'RowKey') === 'collecting-since');
+  const started = utcDay(propertyValue(marker, 'Since'));
+  if (started === null) return { status: 'unavailable' };
+
+  const counts = new Map();
+  let total = 0;
+  for (const row of rows) {
+    const version = propertyValue(row, 'Version');
+    const day = utcDay(propertyValue(row, 'LastSeenDay'));
+    // The table keys one row per account, so each counts once.
+    if (!isDiscordId(propertyValue(row, 'RowKey')) || day === null || day < since ||
+        typeof version !== 'string' || !/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(version)) continue;
+    counts.set(version, (counts.get(version) ?? 0) + 1);
+    total += 1;
+  }
+  return {
+    status: 'available',
+    total,
+    counts: [...counts].map(([version, count]) => ({ version, count }))
+      .sort((a, b) => compareVersions(b.version, a.version)),
+    since: new Date(since),
+    // The first day began partway through, so it is partial as well.
+    startedOn: started >= since ? new Date(started) : null,
+  };
 }
 
 async function optionalStreamUsage({ config, start, end, runAz, collectStreamUsage }) {
@@ -314,48 +397,6 @@ async function releaseVersion(url, fetchImpl) {
   }
 }
 
-async function githubInstallerDownloads(fetchImpl) {
-  try {
-    const signal = AbortSignal.timeout(10_000);
-    const byVersion = new Map();
-    let total = 0;
-    for (let page = 1; page <= MAX_RELEASE_PAGES; page += 1) {
-      const response = await fetchImpl(`${GITHUB_RELEASES}?per_page=100&page=${page}`, {
-        headers: { accept: 'application/vnd.github+json' },
-        signal,
-      });
-      if (!response.ok) return null;
-      const releases = await response.json();
-      if (!Array.isArray(releases)) return null;
-
-      for (const release of releases) {
-        if (typeof release?.tag_name !== 'string' || typeof release.draft !== 'boolean') return null;
-        const version = /^v(\d+\.\d+\.\d+)$/.exec(release.tag_name)?.[1];
-        if (!version || release.draft) continue;
-        if (!Array.isArray(release.assets) || byVersion.has(version)) return null;
-        const assets = release.assets.filter((asset) => asset?.name === `orange-setup-${version}.exe`);
-        if (assets.length > 1) return null;
-        const installer = assets[0];
-        if (!installer || installer.state === 'open') {
-          byVersion.set(version, null);
-          continue;
-        }
-        const count = installer.download_count;
-        if (installer.state !== 'uploaded' || !Number.isSafeInteger(count) || count < 0) return null;
-        byVersion.set(version, count);
-        total += count;
-        if (!Number.isSafeInteger(total)) return null;
-      }
-
-      // Follow GitHub pagination without fetching an arbitrary URL from a header.
-      if (!/;\s*rel="next"/.test(response.headers.get('link') ?? '')) return { total, byVersion };
-    }
-  } catch {
-    // A partial tally is worse than a temporarily unavailable count.
-  }
-  return null;
-}
-
 export async function collectUsage({
   now = new Date(),
   runAz = runAzJson,
@@ -391,10 +432,10 @@ export async function collectUsage({
     const time = createdAt(row);
     return time > activeCutoff && time <= asOf.getTime();
   });
-  const [stream, release, installerDownloads] = await Promise.all([
+  const versions = clientVersions({ config, asOf, runAz });
+  const [stream, release] = await Promise.all([
     optionalStreamUsage({ config, start, end, runAz, collectStreamUsage }),
     releaseVersion(config.manifestUrl, fetchImpl),
-    githubInstallerDownloads(fetchImpl),
   ]);
   return {
     asOf,
@@ -404,10 +445,7 @@ export async function collectUsage({
     registeredProfiles: distinctDiscordIds(profiles, 'RowKey'),
     loginSessions: recentSessions.length,
     loginAccounts: distinctDiscordIds(recentSessions, 'Id'),
-    downloads: installerDownloads && {
-      total: installerDownloads.total,
-      current: installerDownloads.byVersion.get(release?.version) ?? null,
-    },
+    versions,
     stream,
     release,
   };

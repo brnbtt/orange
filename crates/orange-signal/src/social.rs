@@ -153,11 +153,14 @@ pub(crate) struct Social {
     requests: Arc<tokio::sync::Semaphore>,
     presence_waiters: Arc<tokio::sync::Semaphore>,
     mutations: Arc<Mutex<()>>,
+    /// Shares the account table; recorded by the handlers, never read here.
+    pub(crate) versions: crate::versions::Versions,
 }
 
 impl Social {
     pub(crate) fn new(store: Option<TableStore>) -> Self {
         Self {
+            versions: crate::versions::Versions::new(store.clone()),
             store,
             memory: Default::default(),
             requests: Arc::new(tokio::sync::Semaphore::new(32)),

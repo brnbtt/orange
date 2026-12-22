@@ -20,6 +20,7 @@
 use crate::auth::Identity;
 mod diagnostics;
 mod social;
+mod versions;
 use anyhow::{Context, Result};
 use base64::Engine;
 pub(crate) use diagnostics::DiagnosticsStore;

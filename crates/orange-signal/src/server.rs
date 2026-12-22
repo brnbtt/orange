@@ -450,6 +450,9 @@ async fn presence(
         None
     };
 
+    app.social
+        .versions
+        .record(&identity.id, user_agent(&headers));
     if let Err(error) = app.social.admit_read(&identity.id).await {
         return social_error(error);
     }
@@ -633,6 +636,9 @@ async fn friends(State(app): State<AppState>, headers: HeaderMap) -> Response {
         Ok(identity) => identity,
         Err(response) => return *response,
     };
+    app.social
+        .versions
+        .record(&identity.id, user_agent(&headers));
     if let Err(error) = app.social.admit_read(&identity.id).await {
         return social_error(error);
     }
@@ -709,6 +715,10 @@ async fn authenticated_identity(
         )),
         Err(error) => Err(Box::new(social_error(crate::social::Error::Storage(error)))),
     }
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::USER_AGENT)?.to_str().ok()
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {

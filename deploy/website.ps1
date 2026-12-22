@@ -80,7 +80,7 @@ Get-Command az -ErrorAction Stop | Out-Null
 # site whose mirror then silently stays behind.
 if (-not $SkipMirror) { Get-Command gh -ErrorAction Stop | Out-Null }
 
-# GitHub releases are private. Fetch the public manifest before any mutation so
+# Fetch the public manifest before any mutation, so
 # a failed release lookup cannot replace the site's working download snapshot.
 $releaseBase = 'https://orangealpha0d8d5893e69a3.blob.core.windows.net/releases/'
 $release = Invoke-RestMethod -Uri "${releaseBase}orange-beta.json" -Method Get -TimeoutSec 20

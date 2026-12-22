@@ -18,6 +18,7 @@ mod server;
 mod social;
 mod store;
 mod usage;
+mod versions;
 
 pub use client::{connect, SignalClient};
 pub use protocol::{

@@ -126,7 +126,7 @@ try {
     }
     Write-Host 'PASS: All local assets are checked before Azure is changed'
 
-    # The private GitHub release returned anonymous 404. An unavailable or
+    # An unavailable or
     # untrusted public snapshot must not replace a working deployed download.
     foreach ($case in @(
         @{ field = 'schema'; value = 2 }, @{ field = 'schema'; value = '1' },

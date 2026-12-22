@@ -38,8 +38,8 @@
       document.getElementById('release-notes').textContent = release.notes;
     }
   } catch {
-    // The repository is private. Deploy bakes a public, immutable installer
-    // into the HTML so a failed check still leaves a usable download.
+    // Deploy bakes an immutable installer URL into the HTML, so a failed check
+    // still leaves a usable download.
   }
   showStatus();
   window.orangeReleaseStatus = showStatus;

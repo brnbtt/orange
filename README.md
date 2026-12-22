@@ -407,7 +407,7 @@ not evidence for or against the source or deployment design.
 The optional daily usage report setup is documented in
 [docs/operations/daily-usage-report.md](docs/operations/daily-usage-report.md).
 It reports sign-in and account counts, anonymous relay occupancy (hosted and
-viewer time), and GitHub installer download counts.
+viewer time), and how many signed-in people are on the latest version.
 
 ## Gotchas
 

@@ -88,9 +88,8 @@ deployment**. The distribution manifest still uses the `beta` channel internally
 the website displays its actual version rather than inferring stability from it.
 
 The publisher already uploads and verifies the installer before updating that
-manifest. Public users cannot access the private repository's GitHub releases
-(anonymous requests return HTTP 404). Every site deployment therefore snapshots
-the public Azure installer URL into both HTML buttons. JavaScript failures leave
+manifest. Every site deployment also snapshots the public Azure installer URL
+into both HTML buttons. JavaScript failures leave
 those immutable links working; the failure message names the saved version.
 With JavaScript disabled, a note identifies the version current when the site
 was deployed. Redeploy to refresh that fallback snapshot. The checked-in preview
