@@ -161,7 +161,9 @@ pub struct Home {
     pub signed_out: &'static str,
     pub relay_restarted: &'static str,
     pub could_not_reach_relay: &'static str,
+    pub relay_outdated: &'static str,
     pub of_streaming: &'static str,
+    pub open_watcher: &'static str,
     pub open_watchers: &'static str,
     pub view_active_stream: &'static str,
     pub start_streaming: &'static str,
@@ -189,7 +191,9 @@ pub struct Requests {
 #[derive(Clone, Copy)]
 pub struct Pick {
     pub finding_sources: &'static str,
+    pub source_available: &'static str,
     pub sources_available: &'static str,
+    pub entire_screen: &'static str,
     pub choose_what: &'static str,
     pub click_preview: &'static str,
     pub show_cursor: &'static str,
@@ -300,6 +304,8 @@ pub struct Update {
     pub minutes_ago: &'static str,
     pub hour_ago: &'static str,
     pub hours_ago: &'static str,
+    pub day_ago: &'static str,
+    pub days_ago: &'static str,
     pub could_not_check: &'static str,
     pub download_failed: &'static str,
     pub could_not_start: &'static str,
@@ -343,6 +349,14 @@ pub struct Troubleshoot {
     pub upload_sent: &'static str,
     pub upload_retry: &'static str,
     pub upload_sign_in: &'static str,
+    pub repair_updated: &'static str,
+    pub repair_no_change: &'static str,
+    pub repair_not_local: &'static str,
+    pub repair_failed: &'static str,
+    pub repair_not_run: &'static str,
+    pub repair_declined: &'static str,
+    pub repair_cancelled: &'static str,
+    pub repair_unverified: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -384,6 +398,18 @@ pub struct Notice {
     pub own_stream_code: &'static str,
     pub watch_retry: &'static str,
     pub watch_retry_failed: &'static str,
+    pub login_cancelled: &'static str,
+    pub login_timed_out: &'static str,
+    pub login_failed: &'static str,
+    pub picker_failed: &'static str,
+    pub stream_start_failed: &'static str,
+    pub watch_start_failed: &'static str,
+    pub stream_not_found: &'static str,
+    pub stream_full: &'static str,
+    pub source_closed: &'static str,
+    pub stopped_unexpectedly: &'static str,
+    pub quality_limited: &'static str,
+    pub update_not_applied: &'static str,
 }
 
 impl Catalog {
@@ -445,7 +471,7 @@ impl Catalog {
                     fill(self.update.minutes_ago, n)
                 }
             }
-            _ => {
+            3600..=86_399 => {
                 let n = seconds / 3600;
                 if n == 1 {
                     self.update.hour_ago.to_string()
@@ -453,6 +479,66 @@ impl Catalog {
                     fill(self.update.hours_ago, n)
                 }
             }
+            _ => {
+                let n = seconds / 86_400;
+                if n == 1 {
+                    self.update.day_ago.to_string()
+                } else {
+                    fill(self.update.days_ago, n)
+                }
+            }
+        }
+    }
+
+    /// The same age, able to open a sentence: "Há 1 dia. Esta foi...".
+    pub fn checked_ago_sentence(&self, elapsed: Duration) -> String {
+        let age = self.checked_ago(elapsed);
+        let mut letters = age.chars();
+        match letters.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + letters.as_str(),
+            None => age,
+        }
+    }
+
+    /// Say what a host, watch or login child reported, in the UI's language.
+    ///
+    /// The child prints anyhow's `Error: ...` in English, and that line used to
+    /// be the toast. The outcomes an ordinary session can reach are translated;
+    /// anything else keeps its text, which is the only clue there is.
+    pub fn child_error(&self, message: &str) -> String {
+        let message = message.trim();
+        let message = message.strip_prefix("Error: ").unwrap_or(message);
+        if message.starts_with("no stream with code") {
+            self.notice.stream_not_found.into()
+        } else if message == "could not reach the relay" {
+            self.home.could_not_reach_relay.into()
+        } else if message == "stream is full" {
+            self.notice.stream_full.into()
+        } else if message == "the shared window was closed" {
+            self.notice.source_closed.into()
+        } else if message == "login timed out" || message == "login attempt expired" {
+            self.notice.login_timed_out.into()
+        } else if message.starts_with("Orange exited with") {
+            self.notice.stopped_unexpectedly.into()
+        } else {
+            message.into()
+        }
+    }
+
+    /// The bitrate-cap notice. The child sends one English sentence, so take
+    /// its four numbers; a wording this does not know is shown as it came.
+    pub fn quality_limit(&self, message: &str) -> String {
+        let numbers: Vec<&str> = message
+            .split(|character: char| !character.is_ascii_digit())
+            .filter(|number| !number.is_empty())
+            .collect();
+        match numbers[..] {
+            [_, _, _, _] => numbers
+                .into_iter()
+                .fold(self.notice.quality_limited.to_string(), |text, number| {
+                    fill(&text, number)
+                }),
+            _ => message.to_string(),
         }
     }
 
@@ -533,5 +619,49 @@ mod tests {
         assert_eq!(en.checked_ago(Duration::from_secs(120)), "2 minutes ago");
         let pt = Locale::PtBr.catalog();
         assert_eq!(pt.checked_ago(Duration::from_secs(120)), "há 2 minutos");
+        // Troubleshooting showed "1 days ago", in English in either language.
+        let day = Duration::from_secs(86_400);
+        assert_eq!(en.checked_ago(day), "1 day ago");
+        assert_eq!(en.checked_ago(day * 3), "3 days ago");
+        assert_eq!(pt.checked_ago_sentence(day), "Há 1 dia");
+    }
+
+    #[test]
+    fn child_errors_reach_the_user_translated_and_without_their_prefix() {
+        // Joining a stream that had just ended showed "Error: no stream with
+        // code ABC-234" in a Portuguese window.
+        for locale in Locale::ALL {
+            let copy = locale.catalog();
+            for (line, expected) in [
+                (
+                    "Error: no stream with code ABC-234",
+                    copy.notice.stream_not_found,
+                ),
+                ("Error: stream is full", copy.notice.stream_full),
+                (
+                    "Error: the shared window was closed",
+                    copy.notice.source_closed,
+                ),
+                ("Error: login timed out", copy.notice.login_timed_out),
+                ("Error: something new", "something new"),
+            ] {
+                assert_eq!(copy.child_error(line), expected, "{locale:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bitrate_cap_notice_keeps_its_numbers_in_either_language() {
+        let sent = "Automatic quality is limited to 20 Mbps at 2560x1440 and 120 fps";
+        for locale in Locale::ALL {
+            let notice = locale.catalog().quality_limit(sent);
+            assert!(!notice.contains("{}"), "{notice}");
+            for number in ["20 Mbps", "2560", "1440", "120 fps"] {
+                assert!(notice.contains(number), "{locale:?}: {notice}");
+            }
+        }
+        let pt = Locale::PtBr.catalog();
+        assert_ne!(pt.quality_limit(sent), sent);
+        assert_eq!(pt.quality_limit("Something else"), "Something else");
     }
 }

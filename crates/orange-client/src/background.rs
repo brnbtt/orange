@@ -302,6 +302,8 @@ impl Drop for FriendAvatarJob {
 pub(super) struct FriendAvatarJobs {
     job: Option<FriendAvatarJob>,
     retries: HashMap<String, (String, Instant)>,
+    /// Which URL each delivered picture came from.
+    loaded: HashMap<String, String>,
 }
 
 impl FriendAvatarJobs {
@@ -309,6 +311,12 @@ impl FriendAvatarJobs {
         if let Some(job) = self.job.as_ref() {
             job.cancel.store(true, Ordering::Release);
         }
+    }
+
+    /// Whether the picture last delivered for `id` came from `url`. A friend
+    /// who changes picture keeps their id, so having one is not enough.
+    pub(super) fn is_loaded(&self, id: &str, url: &str) -> bool {
+        self.loaded.get(id).is_some_and(|loaded| loaded == url)
     }
 
     pub(super) fn poll(
@@ -348,6 +356,7 @@ impl FriendAvatarJobs {
                 }
                 if pixels.is_some() {
                     self.retries.remove(&id);
+                    self.loaded.insert(id.clone(), url.clone());
                 } else {
                     self.retries
                         .insert(id.clone(), (url.clone(), now + FRIEND_AVATAR_RETRY));

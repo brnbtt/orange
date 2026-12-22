@@ -93,12 +93,20 @@ pub(crate) const PICKER_PREVIEW_HEIGHT: f32 = PICKER_CARD_WIDTH * 9.0 / 16.0;
 /// The title, process/dimension meta, and cursor checkbox each own a row.
 /// Keep the band tall enough that a long title can ellipsize without compressing
 /// or overlapping the control beneath it.
-pub(crate) const PICKER_DETAILS_HEIGHT: f32 = 64.0;
+///
+/// Three lines of 12 px text at GPUI's 1.618 line height, the checkbox's own
+/// padding and the gaps come to 70. At 64 the column overflowed, and flex took
+/// the difference out of the two text rows, cutting their descenders.
+pub(crate) const PICKER_DETAILS_HEIGHT: f32 = 76.0;
 pub(crate) const PICKER_CARD_HEIGHT: f32 = PICKER_PREVIEW_HEIGHT + PICKER_DETAILS_HEIGHT;
 
 /// The whole-screen entry sits above the grid as a row rather than a card, so
 /// its thumbnail is small and beside the text.
 pub(crate) const SCREEN_THUMB_HEIGHT: f32 = 54.0;
+/// The row itself, shared with its loading placeholder. The placeholder was
+/// sized by its thumbnail alone and stood 17 px shorter than the row that
+/// replaced it, so the grid dropped when enumeration finished.
+pub(crate) const SCREEN_ROW_HEIGHT: f32 = 90.0;
 
 /// The live source preview on the streaming screen.
 ///
@@ -174,7 +182,27 @@ pub(crate) mod motion {
     pub const BREATH: Duration = Duration::from_millis(1_600);
 
     /// Honor Windows' Animation effects preference for client-area motion.
+    ///
+    /// Asked by every entrance and hover in a frame, so the answer is kept for
+    /// a second rather than fetched from Windows each time.
     pub(crate) fn animations_enabled() -> bool {
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        thread_local! {
+            static CHECKED: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
+        }
+        CHECKED.with(|checked| match checked.get() {
+            Some((at, enabled)) if at.elapsed() < Duration::from_secs(1) => enabled,
+            _ => {
+                let enabled = read_animations_enabled();
+                checked.set(Some((Instant::now(), enabled)));
+                enabled
+            }
+        })
+    }
+
+    fn read_animations_enabled() -> bool {
         use windows::core::BOOL;
         use windows::Win32::UI::WindowsAndMessaging::{
             SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
@@ -195,6 +223,34 @@ pub(crate) mod motion {
     }
 }
 
+/// Play `place` from 0 to 1 on the shared entrance curve, or go straight to
+/// the settled element when animation effects are off in Windows.
+///
+/// Hover fills, switches and toasts already honoured that setting while every
+/// screen, row and card kept sliding, so turning it off only half worked.
+fn enter<E>(
+    id: impl Into<SharedString>,
+    duration: Duration,
+    element: E,
+    place: impl Fn(E, f32) -> E + 'static,
+) -> gpui::AnimationElement<E>
+where
+    E: IntoElement + 'static,
+{
+    let still = !motion::animations_enabled();
+    // Not zero: GPUI divides by the duration.
+    let duration = if still {
+        Duration::from_nanos(1)
+    } else {
+        duration
+    };
+    element.with_animation(
+        id.into(),
+        Animation::new(duration).with_easing(gpui::ease_out_quint()),
+        move |element, delta| place(element, if still { 1.0 } else { delta }),
+    )
+}
+
 /// Fade an element in on the shared entrance curve.
 ///
 /// Every arrival in the app goes through here, so how the app feels is one
@@ -207,11 +263,9 @@ pub(crate) fn appear<E>(
 where
     E: IntoElement + Styled + 'static,
 {
-    element.with_animation(
-        id.into(),
-        Animation::new(duration).with_easing(gpui::ease_out_quint()),
-        |element, delta| element.opacity(delta),
-    )
+    enter(id, duration, element, |element, delta| {
+        element.opacity(delta)
+    })
 }
 
 /// How far a rising element travels, in pixels.
@@ -231,11 +285,9 @@ pub(crate) fn rise<E>(
 where
     E: IntoElement + Styled + 'static,
 {
-    element.with_animation(
-        id.into(),
-        Animation::new(duration).with_easing(gpui::ease_out_quint()),
-        |element, delta| element.opacity(delta).top(px(RISE * (1.0 - delta))),
-    )
+    enter(id, duration, element, |element, delta| {
+        element.opacity(delta).top(px(RISE * (1.0 - delta)))
+    })
 }
 
 /// Fade an element in while it slides `from_x` pixels sideways into place.
@@ -252,11 +304,9 @@ pub(crate) fn slide_in<E>(
 where
     E: IntoElement + Styled + 'static,
 {
-    element.with_animation(
-        id.into(),
-        Animation::new(duration).with_easing(gpui::ease_out_quint()),
-        move |element, delta| element.opacity(delta).left(px(from_x * (1.0 - delta))),
-    )
+    enter(id, duration, element, move |element, delta| {
+        element.opacity(delta).left(px(from_x * (1.0 - delta)))
+    })
 }
 
 /// The first `count` items of a list arrive one after another, each a
@@ -269,6 +319,24 @@ pub(crate) fn stagger(index: usize) -> Duration {
 pub(crate) fn label(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     div().text_color(rgb(color)).child(text.into())
 }
+
+/// Hold text to one line that ends in "…" when it does not fit.
+///
+/// Use this rather than `whitespace_nowrap` with `text_ellipsis`. With nowrap,
+/// GPUI 0.2 keeps the size from its first, unconstrained measurement and never
+/// truncates again when flex narrows the box, so long names and window titles
+/// were cut mid-letter instead.
+///
+/// The text has to be what gives the box its width, or sit in one that has a
+/// width already. Beside other text in a row that is itself sized by content,
+/// it can be measured narrow first and stay that way.
+pub(crate) trait OneLine: Styled + Sized {
+    fn one_line(self) -> Self {
+        self.line_clamp(1).text_ellipsis()
+    }
+}
+
+impl<T: Styled> OneLine for T {}
 
 /// Technical microcopy from the identity board: compact, monospaced and used
 /// only for orientation/status so body text remains easy to scan.
@@ -341,7 +409,7 @@ mod tests {
     use super::*;
 
     const _: () = assert!(
-        PICKER_DETAILS_HEIGHT >= 64.0,
+        PICKER_DETAILS_HEIGHT >= 72.0,
         "the fixed picker details band must fit title, meta and checkbox"
     );
 

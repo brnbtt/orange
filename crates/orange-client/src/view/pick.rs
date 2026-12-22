@@ -84,6 +84,9 @@ impl Orange {
             .partition(|target| target.hwnd == 0);
         let count = windows.len();
         let has_display = !displays.is_empty();
+        // The display is a source too: with no windows open the header said
+        // "0 SOURCES AVAILABLE" above a row that could be shared.
+        let sources = count + displays.len();
 
         div()
             .flex()
@@ -105,7 +108,14 @@ impl Orange {
                                 if loading {
                                     copy.pick.finding_sources.to_string()
                                 } else {
-                                    crate::i18n::fill(copy.pick.sources_available, count)
+                                    crate::i18n::fill(
+                                        if sources == 1 {
+                                            copy.pick.source_available
+                                        } else {
+                                            copy.pick.sources_available
+                                        },
+                                        sources,
+                                    )
                                 },
                                 ORANGE,
                             ))
@@ -277,6 +287,7 @@ impl Orange {
             .flex_row()
             .items_center()
             .flex_shrink_0()
+            .h(px(SCREEN_ROW_HEIGHT))
             .gap_3()
             .p_2()
             .rounded_md()
@@ -318,9 +329,9 @@ impl Orange {
                             .text_xs()
                             .text_color(rgb(TEXT))
                             .group_hover(group.clone(), |s| s.text_color(rgb(ORANGE)))
-                            .child(target.title.clone()),
+                            .child(copy.pick.entire_screen),
                     )
-                    .child(label(meta, FAINT).text_xs())
+                    .child(label(meta, FAINT).text_xs().one_line())
                     .child(self.cursor_checkbox(target.hwnd, cx)),
             )
             .child(
@@ -418,6 +429,8 @@ impl Orange {
                             .into_any_element(),
                         (None, false) => label(copy.pick.preview_unavailable, FAINT)
                             .text_xs()
+                            .text_center()
+                            .px_2()
                             .into_any_element(),
                     })
                     // Over the preview rather than beside the title, where an
@@ -451,28 +464,15 @@ impl Orange {
                             .gap_2()
                             .w_full()
                             .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
                             .text_xs()
                             .text_color(rgb(TEXT))
                             .group_hover(group.clone(), |s| s.text_color(rgb(ORANGE)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(title),
-                            ),
+                            .child(div().flex_1().min_w(px(0.0)).one_line().child(title)),
                     )
                     .child(
                         div()
                             .w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
+                            .one_line()
                             .text_xs()
                             .text_color(rgb(FAINT))
                             .child(meta),
@@ -495,6 +495,7 @@ fn display_placeholder(moving: bool) -> gpui::AnyElement {
         .flex_row()
         .items_center()
         .flex_shrink_0()
+        .h(px(SCREEN_ROW_HEIGHT))
         .gap_3()
         .p_2()
         .rounded_md()
@@ -506,7 +507,7 @@ fn display_placeholder(moving: bool) -> gpui::AnyElement {
                 .flex_shrink_0()
                 .h(px(SCREEN_THUMB_HEIGHT))
                 .w(px(SCREEN_THUMB_HEIGHT * 16.0 / 9.0))
-                .rounded_sm()
+                .rounded_md()
                 .bg(rgb(WELL)),
         )
         .child(

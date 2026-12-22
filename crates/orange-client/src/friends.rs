@@ -156,6 +156,9 @@ impl Sync {
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(PresenceError::SignedOut);
             }
+            if response.status() == reqwest::StatusCode::NOT_FOUND && change.is_none() {
+                return Err(PresenceError::Outdated);
+            }
             if !response.status().is_success() {
                 let status = response.status();
                 let mut detail = String::new();
@@ -164,22 +167,16 @@ impl Sync {
                     &mut detail,
                 )
                 .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
-                return Err(PresenceError::Unreachable(
-                    if status == reqwest::StatusCode::NOT_FOUND && change.is_none() {
-                        "This relay needs an update to support friend requests.".into()
-                    } else {
-                        format!(
-                            "{status}: {}",
-                            detail
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                                .chars()
-                                .take(240)
-                                .collect::<String>()
-                        )
-                    },
-                ));
+                return Err(PresenceError::Unreachable(format!(
+                    "{status}: {}",
+                    detail
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(240)
+                        .collect::<String>()
+                )));
             }
             if change.is_some() {
                 return Ok(None);

@@ -274,6 +274,8 @@ pub(crate) enum PresenceError {
     /// action -- sign in again -- and reporting it as a network failure sends
     /// the user looking at their connection instead.
     SignedOut,
+    /// The relay predates what was asked of it.
+    Outdated,
     /// Anything else: no route, TLS, timeout, a 500, malformed JSON.
     Unreachable(String),
 }
@@ -282,6 +284,7 @@ impl std::fmt::Display for PresenceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PresenceError::SignedOut => write!(f, "the relay no longer knows this session"),
+            PresenceError::Outdated => write!(f, "the relay needs an update"),
             PresenceError::Unreachable(detail) => write!(f, "{detail}"),
         }
     }

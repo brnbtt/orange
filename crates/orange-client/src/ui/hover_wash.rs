@@ -24,30 +24,79 @@ struct Transition {
     at: Instant,
     /// Counts transitions, so each one gets a fresh animation key and plays.
     epoch: u32,
+    /// The last frame this control was drawn in.
+    seen: u64,
 }
 
-thread_local! {
-    // GPUI renders and dispatches on one thread, so no synchronization.
-    static HOVERS: RefCell<HashMap<SharedString, Transition>> = RefCell::new(HashMap::new());
+/// GPUI reports hover changes only from mouse movement over a control that is
+/// still on screen. A control clicked to leave its screen never hears that
+/// the pointer left, and neither does one the pointer left by leaving the
+/// window, so both cases are settled here once per frame.
+#[derive(Default)]
+struct Hovers {
+    frame: u64,
+    pointer_inside: bool,
+    by_key: HashMap<SharedString, Transition>,
 }
 
-fn transition(key: &SharedString) -> Option<Transition> {
-    HOVERS.with(|hovers| hovers.borrow().get(key).copied())
-}
+impl Hovers {
+    fn begin_frame(&mut self, pointer_inside: bool) {
+        let last = self.frame;
+        self.frame = last.wrapping_add(1);
+        // Not drawn last frame means taken off screen: forget it, or it comes
+        // back still lit. "Done" did, on every second visit to Settings.
+        self.by_key.retain(|_, hover| hover.seen == last);
+        if self.pointer_inside != pointer_inside {
+            self.pointer_inside = pointer_inside;
+            for hover in self.by_key.values_mut().filter(|hover| hover.hovered) {
+                hover.at = Instant::now();
+                hover.epoch = hover.epoch.wrapping_add(1);
+            }
+        }
+    }
 
-fn record(key: &SharedString, hovered: bool) {
-    HOVERS.with(|hovers| {
-        let mut hovers = hovers.borrow_mut();
-        let epoch = hovers.get(key).map_or(0, |last| last.epoch.wrapping_add(1));
-        hovers.insert(
+    fn transition(&mut self, key: &SharedString) -> Option<Transition> {
+        let hover = self.by_key.get_mut(key)?;
+        hover.seen = self.frame;
+        Some(Transition {
+            hovered: hover.hovered && self.pointer_inside,
+            ..*hover
+        })
+    }
+
+    fn record(&mut self, key: &SharedString, hovered: bool) {
+        let epoch = self
+            .by_key
+            .get(key)
+            .map_or(0, |last| last.epoch.wrapping_add(1));
+        self.by_key.insert(
             key.clone(),
             Transition {
                 hovered,
                 at: Instant::now(),
                 epoch,
+                seen: self.frame,
             },
         );
-    });
+    }
+}
+
+thread_local! {
+    // GPUI renders and dispatches on one thread, so no synchronization.
+    static HOVERS: RefCell<Hovers> = RefCell::default();
+}
+
+/// Call once at the start of each render of the window, before any control.
+pub(crate) fn begin_hover_frame(pointer_inside: bool) {
+    HOVERS.with(|hovers| hovers.borrow_mut().begin_frame(pointer_inside));
+}
+
+fn transition(key: &SharedString) -> Option<Transition> {
+    HOVERS.with(|hovers| hovers.borrow_mut().transition(key))
+}
+
+fn record(key: &SharedString, hovered: bool) {
+    HOVERS.with(|hovers| hovers.borrow_mut().record(key, hovered));
 }
 
 pub(crate) trait HoverWash: StatefulInteractiveElement + ParentElement + Sized {
@@ -68,9 +117,10 @@ pub(crate) trait HoverWash: StatefulInteractiveElement + ParentElement + Sized {
             .bg(rgb(color))
             .group_active(key.clone(), |style| style.opacity(0.0));
         let layer = match transition(&key) {
-            Some(Transition { hovered, at, epoch })
-                if motion::animations_enabled()
-                    && at.elapsed() < if hovered { FADE_IN } else { FADE_OUT } * 2 =>
+            Some(Transition {
+                hovered, at, epoch, ..
+            }) if motion::animations_enabled()
+                && at.elapsed() < if hovered { FADE_IN } else { FADE_OUT } * 2 =>
             {
                 let duration = if hovered { FADE_IN } else { FADE_OUT };
                 layer
@@ -102,3 +152,53 @@ impl<T: StatefulInteractiveElement + ParentElement> HoverWash for T {}
 
 /// The corner radius `rounded_md` resolves to, for controls that use it.
 pub(crate) const RADIUS_MD: Pixels = px(6.0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lit(hovers: &mut Hovers, key: &SharedString) -> bool {
+        hovers.transition(key).is_some_and(|hover| hover.hovered)
+    }
+
+    #[test]
+    fn a_control_that_left_the_screen_while_hovered_comes_back_unlit() {
+        // Clicking "Done" leaves Settings with the pointer still on it. GPUI
+        // drops the control without a hover-out, so it was still lit on the
+        // next visit with the pointer nowhere near it.
+        let done = SharedString::from("back-settings");
+        let mut hovers = Hovers::default();
+        hovers.begin_frame(true);
+        assert!(!lit(&mut hovers, &done));
+        hovers.record(&done, true);
+        hovers.begin_frame(true);
+        assert!(lit(&mut hovers, &done), "a hovered control stays lit");
+
+        hovers.begin_frame(true); // Another screen: "Done" is not drawn.
+        hovers.begin_frame(true);
+        assert!(!lit(&mut hovers, &done));
+        assert!(hovers.by_key.is_empty(), "departed controls accumulate");
+    }
+
+    #[test]
+    fn a_control_the_pointer_left_by_leaving_the_window_goes_dark() {
+        // The titlebar's close button sits in the corner, so the pointer
+        // usually leaves it by leaving the window, which sends no mouse move.
+        let close = SharedString::from("close");
+        let mut hovers = Hovers::default();
+        hovers.begin_frame(true);
+        hovers.record(&close, true);
+        hovers.begin_frame(true);
+        let inside = hovers.transition(&close).unwrap();
+        hovers.begin_frame(false);
+        let outside = hovers.transition(&close).unwrap();
+        assert!(inside.hovered && !outside.hovered);
+        assert_ne!(inside.epoch, outside.epoch, "the fade-out must play");
+
+        hovers.begin_frame(true);
+        assert!(
+            lit(&mut hovers, &close),
+            "returning onto it lights it again"
+        );
+    }
+}

@@ -49,6 +49,20 @@ trait ActivateControl: StatefulInteractiveElement {
 
 impl<T: StatefulInteractiveElement> ActivateControl for T {}
 
+/// Scroll position of a list that only its own screen looks at, kept by the
+/// window while the list is on screen. It is what lets the list show an edge
+/// where rows are hidden; without one they just stopped at a hard cut.
+fn list_scroll(
+    key: &'static str,
+    window: &mut Window,
+    cx: &mut Context<Orange>,
+) -> gpui::ScrollHandle {
+    window
+        .use_keyed_state(key, cx, |_, _| gpui::ScrollHandle::new())
+        .read(cx)
+        .clone()
+}
+
 impl Orange {
     /// Where a choice was a moment ago, if it is the one that just changed.
     fn choice_origin(&self, key: &'static str) -> Option<usize> {
@@ -105,9 +119,13 @@ impl Render for Orange {
         // Decoration is awake only while this window is the one you are
         // looking at. GPUI refreshes the window when activation changes, so
         // reading it here is enough to wake the ambient field or let it
-        // settle, and to start or stop the breathing indicators.
-        self.animate = window.is_window_active();
-        let animate = self.animate;
+        // settle, and to start or stop the breathing indicators. The field
+        // reads Windows' animation setting itself, since it also uses focus
+        // to choose how brightly to sit still.
+        let focused = window.is_window_active();
+        self.animate = focused && motion::animations_enabled();
+        begin_hover_frame(window.is_window_hovered());
+        crate::capture::release_retired_images(window, cx);
         self.dismiss_friend_menu_for_state();
         self.dismiss_friend_menu_if_focus_left(window, cx);
 
@@ -119,10 +137,10 @@ impl Render for Orange {
 
         let body = match self.screen {
             Screen::SignedOut => self.render_signed_out(cx).into_any_element(),
-            Screen::Home => self.render_home(cx).into_any_element(),
+            Screen::Home => self.render_home(window, cx).into_any_element(),
             Screen::PickWindow => self.render_pick(cx).into_any_element(),
-            Screen::Streaming => self.render_streaming(cx).into_any_element(),
-            Screen::Watching => self.render_watching(cx).into_any_element(),
+            Screen::Streaming => self.render_streaming(window, cx).into_any_element(),
+            Screen::Watching => self.render_watching(window, cx).into_any_element(),
             Screen::Settings => self.render_settings(cx).into_any_element(),
         };
         let toasts = self.render_toasts(window, cx);
@@ -178,7 +196,7 @@ impl Render for Orange {
                     .gap_4()
                     // Keep the decorative field behind the content and retain
                     // its position in the animation across screen changes.
-                    .child(ambient_field(animate))
+                    .child(ambient_field(focused))
                     .child(
                         div()
                             .relative()

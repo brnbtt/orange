@@ -36,6 +36,7 @@ impl RecentConnection {
             0..60 => "less than a minute ago".into(),
             60..3600 => format!("{} min ago", seconds / 60),
             3600..86400 => format!("{} h ago", seconds / 3600),
+            86400..172800 => "1 day ago".into(),
             _ => format!("{} days ago", seconds / 86400),
         }
     }

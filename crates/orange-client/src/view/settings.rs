@@ -96,12 +96,7 @@ impl Orange {
                             .flex_col()
                             .gap_0p5()
                             .min_w(px(0.0))
-                            .child(
-                                settings_title(name)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis(),
-                            )
+                            .child(settings_title(name).one_line())
                             .child(micro("DISCORD", FAINT)),
                     ),
             )
@@ -156,11 +151,7 @@ impl Orange {
                 div().h(px(16.0)).child(appear(
                     SharedString::from(format!("{title}/{detail}")),
                     motion::QUICK,
-                    label(detail, MUTED)
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis(),
+                    label(detail, MUTED).text_xs().one_line(),
                 )),
             )
             .into_any_element()
@@ -425,8 +416,9 @@ impl Orange {
                     .min_w(px(0.0))
                     .child(settings_title(copy.settings.troubleshooting))
                     .child(
+                        // Two lines at the 1.618 line height, not two of 16.
                         div()
-                            .h(px(32.0))
+                            .h(px(39.0))
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .child(self.troubleshoot.headline_for(copy)),
@@ -486,27 +478,30 @@ impl Orange {
                 .font_weight(FontWeight::MEDIUM),
             );
 
-        let (last_connection, last_connection_detail, color) =
-            match self.troubleshoot.latest_connection() {
-                Some((LastConnectionStatus::Failed, age)) => (
-                    copy.settings.last_stream_problem,
-                    i18n::fill(copy.settings.last_stream_problem_detail, age),
-                    DANGER,
-                ),
-                Some((LastConnectionStatus::Connected, age)) => (
-                    copy.settings.connection_established,
-                    format!("{age}."),
-                    SUCCESS,
-                ),
-                Some((LastConnectionStatus::Unknown, age)) => {
-                    (copy.settings.no_completed_check, format!("{age}."), MUTED)
-                }
-                None => (
-                    copy.settings.no_completed_check,
-                    copy.settings.try_stream_then.to_string(),
-                    MUTED,
-                ),
-            };
+        let latest = self
+            .troubleshoot
+            .latest_connection()
+            .map(|(status, age)| (status, copy.checked_ago_sentence(age)));
+        let (last_connection, last_connection_detail, color) = match latest {
+            Some((LastConnectionStatus::Failed, age)) => (
+                copy.settings.last_stream_problem,
+                i18n::fill(copy.settings.last_stream_problem_detail, age),
+                DANGER,
+            ),
+            Some((LastConnectionStatus::Connected, age)) => (
+                copy.settings.connection_established,
+                format!("{age}."),
+                SUCCESS,
+            ),
+            Some((LastConnectionStatus::Unknown, age)) => {
+                (copy.settings.no_completed_check, format!("{age}."), MUTED)
+            }
+            None => (
+                copy.settings.no_completed_check,
+                copy.settings.try_stream_then.to_string(),
+                MUTED,
+            ),
+        };
         content = content
             .child(section(copy.settings.last_connection))
             .child(label(last_connection, color).text_xs())
@@ -575,7 +570,7 @@ impl Orange {
             );
         }
 
-        if let Some((message, success)) = self.troubleshoot.repair_message() {
+        if let Some((message, success)) = self.troubleshoot.repair_message_for(copy) {
             content =
                 content.child(label(message, if success { SUCCESS } else { DANGER }).text_xs());
         }

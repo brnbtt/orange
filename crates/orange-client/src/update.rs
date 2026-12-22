@@ -109,6 +109,10 @@ pub(crate) struct UpdateController {
     job: Option<UpdateJob>,
     next_update_check: Instant,
     last_checked: Option<Instant>,
+    /// The update on offer when a periodic re-check began, put back if that
+    /// check fails. Going offline used to replace a working "Update now" with
+    /// "Could not check for updates".
+    offered: Option<UpdateInfo>,
 }
 
 struct UpdateJob {
@@ -162,6 +166,7 @@ impl UpdateController {
             job,
             next_update_check: Instant::now() + UPDATE_CHECK_INTERVAL,
             last_checked: None,
+            offered: None,
         }
     }
 
@@ -186,6 +191,7 @@ impl UpdateController {
                 job.join();
             }
         }
+        let offered = event.is_some().then(|| self.offered.take()).flatten();
         match event {
             Some(Ok(UpdateEvent::Checked(Ok(Some(info))))) => {
                 self.last_checked = Some(Instant::now());
@@ -194,6 +200,9 @@ impl UpdateController {
             Some(Ok(UpdateEvent::Checked(Ok(None)))) => {
                 self.last_checked = Some(Instant::now());
                 self.status = UpdateStatus::Current;
+            }
+            Some(Ok(UpdateEvent::Checked(Err(_)))) | Some(Err(())) if offered.is_some() => {
+                self.status = offered.map_or(UpdateStatus::Current, UpdateStatus::Available);
             }
             Some(Ok(UpdateEvent::Checked(Err(_)))) | Some(Err(())) => {
                 let copy = i18n::Locale::En.catalog();
@@ -252,7 +261,10 @@ impl UpdateController {
     }
 
     fn begin_check(&mut self) {
-        self.status = UpdateStatus::Checking;
+        self.offered = match std::mem::replace(&mut self.status, UpdateStatus::Checking) {
+            UpdateStatus::Available(info) => Some(info),
+            _ => None,
+        };
         self.stop_job();
         self.job = start_check();
         self.next_update_check = Instant::now() + UPDATE_CHECK_INTERVAL;
@@ -373,6 +385,31 @@ pub(crate) fn cleanup_helpers() {
         }
     }
     let _ = std::fs::remove_dir(directory);
+}
+
+/// Whether the updater has just reopened this version because the new one
+/// could not be installed.
+///
+/// The updater has always written `update-error.txt`, but nothing read it: the
+/// app closed, came back on the old version and offered the same update again
+/// without a word. The file is set aside rather than deleted, since its text
+/// is what a bug report needs.
+pub(crate) fn take_recent_failure() -> bool {
+    std::env::var_os("LOCALAPPDATA")
+        .is_some_and(|local| take_recent_failure_in(&PathBuf::from(local).join("orange")))
+}
+
+fn take_recent_failure_in(directory: &Path) -> bool {
+    // The updater reopens the app right after writing this. Older files were
+    // left by failures from before anything read them.
+    const RECENT: Duration = Duration::from_secs(5 * 60);
+    let path = directory.join("update-error.txt");
+    let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
+        return false;
+    };
+    let _ = std::fs::rename(&path, directory.join("update-error.previous.txt"));
+    // A clock set back since then reads as an error, and as just now.
+    modified.elapsed().map_or(true, |age| age < RECENT)
 }
 
 pub(crate) fn current_version() -> &'static str {
@@ -503,6 +540,7 @@ pub(crate) fn download_update(info: &UpdateInfo, cancel: &AtomicBool) -> Result<
     let directory = PathBuf::from(local).join("orange").join("updates");
     std::fs::create_dir_all(&directory)?;
     let filename = format!("orange-setup-{}.exe", info.version);
+    remove_stale_downloads(&directory, &filename);
     let destination = directory.join(filename);
     check_cancelled(cancel)?;
     if destination.is_file() && installer_matches(&destination, &info.sha256)? {
@@ -545,6 +583,24 @@ pub(crate) fn download_update(info: &UpdateInfo, cancel: &AtomicBool) -> Result<
         cancel,
     )?;
     Ok(destination)
+}
+
+/// Drop installers for other versions and downloads a killed process never
+/// finished. Only a successful install deleted its installer, so each failed
+/// or superseded one stayed on disk for good.
+fn remove_stale_downloads(directory: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ours = (name.starts_with("orange-setup-") && name.ends_with(".exe"))
+            || (name.starts_with(".download-") && name.ends_with(".tmp"));
+        if ours && name != keep {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn finish_download(
