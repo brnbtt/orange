@@ -2291,8 +2291,7 @@ mod tests {
     #[test]
     fn rejected_friend_sessions_sign_out_but_storage_outages_keep_the_login() {
         // Automatic logout must clear the real CLI session file, but tests
-        // must never remove the developer's credentials or change APPDATA for
-        // concurrent tests in this process.
+        // sharing this process's data directory could remove it in between.
         const CHILD: &str = "ORANGE_TEST_FRIEND_AUTH";
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
@@ -2303,7 +2302,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("APPDATA", dir.path())
+                .env("ORANGE_TEST_DATA_DIR", dir.path())
                 .spawn()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2320,8 +2319,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        let path = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap())
-            .join("orange/session.json");
+        let path = session::data_directory().unwrap().join("session.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,

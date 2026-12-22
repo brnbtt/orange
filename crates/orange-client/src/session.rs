@@ -142,18 +142,33 @@ impl Default for Preferences {
     }
 }
 
-fn path() -> Option<PathBuf> {
-    let dir = std::env::var("APPDATA").ok()?;
-    Some(PathBuf::from(dir).join("orange").join("session.json"))
+#[cfg(not(test))]
+fn data_directory() -> Result<PathBuf> {
+    let dir = std::env::var("APPDATA").context("APPDATA is not set")?;
+    Ok(PathBuf::from(dir).join("orange"))
+}
+
+/// Never the real profile. State-machine tests sign out and save preferences
+/// through the ordinary paths, and running the suite used to delete the
+/// developer's own sign-in and write a test account over their preferences.
+#[cfg(test)]
+pub(crate) fn data_directory() -> Result<PathBuf> {
+    Ok(std::env::var_os("ORANGE_TEST_DATA_DIR").map_or_else(
+        || std::env::temp_dir().join("orange-client-tests"),
+        PathBuf::from,
+    ))
+}
+
+fn path() -> Result<PathBuf> {
+    Ok(data_directory()?.join("session.json"))
 }
 
 fn preferences_path() -> Result<PathBuf> {
-    let dir = std::env::var("APPDATA").context("APPDATA is not set")?;
-    Ok(PathBuf::from(dir).join("orange").join("preferences.json"))
+    Ok(data_directory()?.join("preferences.json"))
 }
 
 pub fn load() -> Result<Option<Session>> {
-    load_from(&path().context("APPDATA is not set")?)
+    load_from(&path()?)
 }
 
 fn load_from(path: &Path) -> Result<Option<Session>> {
@@ -170,7 +185,7 @@ fn load_from(path: &Path) -> Result<Option<Session>> {
 }
 
 pub fn clear() -> Result<()> {
-    clear_path(&path().context("APPDATA is not set")?)
+    clear_path(&path()?)
 }
 
 fn clear_path(path: &Path) -> Result<()> {
@@ -322,6 +337,15 @@ mod tests {
         assert_eq!(offers.len(), 100);
         assert_eq!(offers.first().unwrap().id, "2");
         assert_eq!(offers.last().unwrap().name, "New");
+    }
+
+    #[test]
+    fn tests_never_reach_the_real_profile() {
+        // One run of this suite signed its developer out of the installed app.
+        let real = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("orange");
+        for path in [path().unwrap(), preferences_path().unwrap()] {
+            assert!(!path.starts_with(&real), "{}", path.display());
+        }
     }
 
     #[test]

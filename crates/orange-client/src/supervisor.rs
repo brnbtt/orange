@@ -118,7 +118,10 @@ pub(super) fn orange_command() -> Result<Command> {
     command.env("ORANGE_UI_PID", std::process::id().to_string());
     if std::env::var_os("ORANGE_MEDIA_DIAGNOSTICS").is_none() {
         if let Some(directory) = diagnostics_directory() {
-            prune_diagnostics(&directory);
+            // Building a command in a test must not tidy the developer's logs.
+            if !cfg!(test) {
+                prune_diagnostics(&directory);
+            }
             command.env("ORANGE_MEDIA_DIAGNOSTICS", directory);
             command.env("ORANGE_TEST_PROFILE", "beta");
             if let Some(build) = option_env!("ORANGE_BUILD_ID") {
