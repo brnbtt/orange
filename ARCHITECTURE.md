@@ -111,7 +111,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/friends.rs` | Serialized friend snapshot/mutation polling, cancellable account resets, request revision tracking |
 | `crates/orange-client/src/view/requests.rs` | Home request inbox, incoming Accept/Decline and outgoing Pending/Cancel |
 | `crates/orange-client/src/capture.rs` | `PrintWindow` window stills, primary-screen stills, BGRA buffers, GPUI image conversion |
-| `crates/orange-client/src/supervisor.rs` | Finds GStreamer (bundled copy first), launches `orange.exe`, bounds/cancels window enumeration and owns its output readers, parses child stdout/stderr, resolution/frame-rate choices, diagnostic retention |
+| `crates/orange-client/src/supervisor.rs` | Finds GStreamer (bundled copy first), launches `orange.exe`, bounds/cancels window enumeration and owns its output readers, parses child stdout/stderr, resolution/frame-rate choices, diagnostic retention. Puts host and watch children in a kill-on-close job so they end with the client |
 | `crates/orange-client/src/supervisor_list_tests.rs` | Real-child tests of enumeration output, cancellation, deadlines and errors |
 | `crates/orange-client/src/troubleshoot.rs` | On-demand Settings checks, owned diagnostic and repair child jobs, schema 1/2 report validation, last-connection summary and copyable results |
 | `crates/orange-client/src/troubleshoot/history.rs` | Bounded recent JSONL tails, per-connection historical outcomes and sanitized build/timestamp evidence |
@@ -121,7 +121,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/i18n/en.rs`, `i18n/pt_br.rs` | The two catalogs. Adding a field to `Catalog` is a compile error until both files fill it |
 | `crates/orange-client/src/session.rs` | Reads CLI session JSON including the relay token; atomically reads/writes client preferences and the friend roster |
 | `crates/orange-client/src/client.rs` | Native notification icon, message-only HWND/thread, events, bounded cleanup, fail-fast ownership policy |
-| `crates/orange-client/src/update.rs` | Beta checks, fixed-host/manifest validation, SHA-256 download verification, jobs, updater handoff |
+| `crates/orange-client/src/update.rs` | Beta checks, fixed-host/manifest validation, SHA-256 download verification, jobs, updater handoff, and noticing a failed install from the updater's `%LOCALAPPDATA%\orange\update-error.txt` |
 | `crates/orange-client/src/update_tests.rs` | The `update.rs` test module, in a sibling file because it outgrew the module |
 
 The client requests automatic zero-copy encoder selection and leaves bitrate selection to the media child after output resolution and frame rate are known. The measured automatic policy anchors at 18 Mbps for 1080p60, scales sublinearly with pixels and linearly with frame rate, and caps at 80 Mbps with a client-visible quality warning. A default `--max-bitrate` of 20 Mbps then lowers it silently, because the stream has no congestion control and one encoder feeds every viewer: 1440p, 4K and 120 fps rates exceeded slower viewers' links and arrived as low FPS. 1080p60 is unaffected. Selection prefers H.265 (Media Foundation, then NVIDIA) and falls back to H.264 (Media Foundation, then NVIDIA). The CLI defaults to explicit Media Foundation H.265; `--bitrate` remains an advanced override.
@@ -169,7 +169,7 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/targets.rs` | Capturable-window enumeration/filtering, HWND-to-PID and executable lookup, late-join redraw request |
 | `crates/orange/src/follow.rs` | Which windows count as one game (League's client and its match window), and when the host moves the stream between them |
 | `crates/orange/src/audio_scope.rs` | Which process tree the host's audio keeps or leaves out, including finding Discord's root process for whole-screen sharing |
-| `crates/orange/src/text.rs` | System font loading (Segoe UI, Bahnschrift, Cascadia Mono) and glyph rasterization for the overlay and connection surface |
+| `crates/orange/src/text.rs` | System font loading (Segoe UI, Bahnschrift, Cascadia Mono), with a fallback font chosen by script for characters those lack, and glyph rasterization for the overlay and connection surface. Fallbacks load on first use, because the CJK ones are 10-20 MB each |
 | `crates/orange/src/connection.rs` | Privacy-safe connection progress stages and failures shared by signalling, WebRTC and playback |
 | `crates/orange/src/troubleshoot.rs` | Diagnostic command: media component availability, signalling, STUN, isolated ICE gathering and Windows firewall inspection |
 | `crates/orange/src/network_diagnostics.rs` | Bounded metadata-only candidate lifecycle events, selected-route stats correlation, native runtime version and isolated ICE gathering probe |
@@ -460,6 +460,10 @@ webrtcbin OPUS pad
   creator threads. Incomplete native cleanup is fail-fast; detaching a thread
   with unprovable HWND/context ownership is not allowed.
 - `SignalClient::close` requests graceful WebSocket close and awaits/reaps tasks; abort handles unfinished work and drop fallback. Other workers are cancelled/disconnected and joined.
+- Host and watch children also belong to a kill-on-close job object held by the
+  client, because an abort or a kill from Task Manager runs no drops and used to
+  leave a host streaming with nothing to stop it. `orange login` is left out: a
+  browser it opens could join the job and be closed with Orange.
 - Requested `webrtcbin` and tee pads are owned by branch guards and released.
   Temporary block/idle and bitrate probes are removed on rollback or teardown.
 - Teardown combines primary and cleanup errors rather than hiding either one.
@@ -471,7 +475,9 @@ listed below. Ordinary Windows location variables (`APPDATA`, `LOCALAPPDATA`,
 `ProgramFiles`, `PATH` and `WINDIR`) and Cargo's standard build variables are
 omitted. Names beginning `ORANGE_TEST_` and not listed here belong to individual
 tests, which use them to mark the child half of a bounded subprocess run; they
-are named in the test that owns them.
+are named in the test that owns them. `orange-client` tests keep their session
+and preferences files in a temporary directory, or in `ORANGE_TEST_DATA_DIR`
+when it is set, never in the real profile.
 
 | Variable | Read by | Meaning |
 | --- | --- | --- |

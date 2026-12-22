@@ -82,6 +82,30 @@ yours:
 cargo test --locked --workspace
 ```
 
+**On revisions before a0bba43 ("Keep client tests out of the real Orange
+profile"), `orange-client` tests write to the real `%APPDATA%\orange`.** On
+2026-12-22 a baseline run deleted the user's `session.json` and replaced their
+`preferences.json` with a test account. Check with `git merge-base --is-ancestor
+a0bba43 HEAD`; if it fails, redirect both folders first, after `dev.ps1`, which
+needs the real one to find GStreamer:
+
+```powershell
+$sandbox = Join-Path $env:TEMP "orange-test-profile"
+New-Item -ItemType Directory -Force "$sandbox\Roaming", "$sandbox\Local" | Out-Null
+$env:APPDATA = "$sandbox\Roaming"; $env:LOCALAPPDATA = "$sandbox\Local"
+```
+
+**Worktrees share one test binary.** Cargo gives a crate the same file name in
+`target\worktree-shared` from every worktree, so another session can replace the
+executable you are about to run, or fail to link because yours is running. For a
+gate whose result matters, such as testing combined branches, set your own
+directory before `dev.ps1`, which keeps one that is already set:
+
+```powershell
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\Temp\opencode\orange-gate-target"
+. .\dev.ps1
+```
+
 ## Releasing
 
 `ship.ps1` bumps the version, commits, pushes `origin main`, builds the
