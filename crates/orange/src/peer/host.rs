@@ -18,14 +18,14 @@ use crate::pipeline::{
 };
 use crate::targets::{self, CaptureTarget};
 use crate::webrtc::audio_rtp_caps;
-use orange_signal::{connect, Signal};
+use orange_signal::Signal;
 
 use super::host_branch::{
     add_viewer, force_key_unit, next_diagnostic_role, ViewerBranch, ViewerTeardown,
 };
 use super::{
-    add_remote_candidate, check_promise_reply, combine_session_and_cleanup, parse_sdp, watch_bus,
-    SIGNALLING_LOST,
+    add_remote_candidate, check_promise_reply, combine_session_and_cleanup, connect_to_relay,
+    overdue, parse_sdp, watch_bus, RELAY_ANSWER_LIMIT, RELAY_SILENT, SIGNALLING_LOST,
 };
 
 const IDLE_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
@@ -107,8 +107,17 @@ pub(crate) async fn run_host(
     url: &str,
     visible_to: Vec<String>,
 ) -> Result<()> {
+    run_host_with_relay_limit(settings, url, visible_to, RELAY_ANSWER_LIMIT).await
+}
+
+async fn run_host_with_relay_limit(
+    settings: &CaptureSettings,
+    url: &str,
+    visible_to: Vec<String>,
+    relay_limit: Duration,
+) -> Result<()> {
     check_elements(settings)?;
-    let mut client = connect(url).await?;
+    let mut client = connect_to_relay(url, relay_limit).await?;
 
     // Identity is optional: without it viewers show up as opaque ids.
     if let Some(session) = crate::auth::load_session()? {
@@ -117,6 +126,7 @@ pub(crate) async fn run_host(
         })?;
     }
     client.outgoing.send(Signal::Host { visible_to })?;
+    let mut room_deadline = Some(tokio::time::Instant::now() + relay_limit);
 
     // --- pipeline ---------------------------------------------------------
     let pipeline = gst::Pipeline::new();
@@ -334,6 +344,12 @@ pub(crate) async fn run_host(
                         continue;
                     }
                     signal = client.incoming.recv() => signal,
+                    // The answer can be waiting already: starting the graph may
+                    // outlast the limit, and select picks among ready branches.
+                    () = overdue(room_deadline) => match client.incoming.try_recv() {
+                        Ok(signal) => Some(signal),
+                        Err(_) => anyhow::bail!(RELAY_SILENT),
+                    },
                 };
                 let Some(signal) = signal else {
                     anyhow::bail!(SIGNALLING_LOST)
@@ -341,6 +357,7 @@ pub(crate) async fn run_host(
                 handle_host_diagnostic_signal(&signal);
                 match signal {
                     Signal::Hosting { code, .. } => {
+                        room_deadline = None;
                         println!("\n  Share this code:  {code}\n");
                         println!("  Viewers run:  orange watch --code {code}\n");
                     }
@@ -629,6 +646,34 @@ mod tests {
         }
         assert_eq!(viewer_in_error_source(&capture.path_string()), None);
         assert_eq!(viewer_in_error_source(""), None);
+    }
+
+    #[test]
+    fn a_relay_that_never_opens_a_room_ends_the_host_with_a_reason() {
+        // The host stayed up without a code to share and without an error.
+        if crate::test_support::run_in_bounded_subprocess(
+            "ORANGE_TEST_HOST_RELAY_SILENT_CHILD",
+            "peer::host::tests::a_relay_that_never_opens_a_room_ends_the_host_with_a_reason",
+        ) {
+            return;
+        }
+        gst::init().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        // This child runs only this test, so nothing else reads the variable.
+        std::env::set_var("APPDATA", profile.path());
+        let (url, _relay) = crate::peer::silent_relay();
+        let limit = Duration::from_millis(500);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = Instant::now();
+        let result = runtime.block_on(run_host_with_relay_limit(
+            &CaptureSettings::default(),
+            &url,
+            Vec::new(),
+            limit,
+        ));
+
+        assert!(result.unwrap_err().to_string().contains(RELAY_SILENT));
+        assert!(started.elapsed() >= limit);
     }
 
     #[test]
