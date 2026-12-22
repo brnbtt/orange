@@ -678,6 +678,10 @@ fn social_error(error: crate::social::Error) -> Response {
             StatusCode::TOO_MANY_REQUESTS,
             "friend or request limit reached",
         ),
+        Error::Busy => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many requests right now; try again shortly",
+        ),
         Error::Storage(error) => {
             eprintln!("[friends] storage operation failed: {error:#}");
             (
