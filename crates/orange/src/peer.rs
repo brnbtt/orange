@@ -24,6 +24,8 @@ use orange_signal::{connect, Signal, SignalClient};
 mod host;
 mod host_branch;
 mod watch;
+#[cfg(test)]
+pub(crate) use watch::enable_incoming_video_nack;
 
 pub(crate) use host::run_host;
 pub(crate) use watch::run_watch;

@@ -154,7 +154,10 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/webrtc/playout/recovery.rs` | When delay added by a stall is no longer needed, and shortening audio without a click to give it back |
 | `crates/orange/src/webrtc/receive_playout_tests.rs`, `crates/orange/src/webrtc/playout_webrtc_tests.rs` | Hardware marker tests comparing D3D presentation with actual process-loopback audio output, through direct RTP and two WebRTC peers |
 | `crates/orange/src/webrtc/workers.rs` | First audio/video pad claims, audio-control and bitrate workers, cancellation, probe removal, joining |
-| `crates/orange/src/webrtc/transport.rs` | RTP payload/caps constants and live jitterbuffer policy |
+| `crates/orange/src/webrtc/transport.rs` | RTP payload/caps constants, live jitterbuffer policy, and asking again for lost video packets |
+| `crates/orange/src/webrtc/received.rs` | Per-stream packet arrival times and jitterbuffer statistics, for diagnostics and the network notice |
+| `crates/orange/src/webrtc/network_trouble.rs` | Deciding when the network holds a stream back and whether it is this viewer's connection |
+| `crates/orange/src/webrtc/link_tests.rs` | Two WebRTC peers over a simulated link with limited rate, queue and loss |
 | `crates/orange/src/window.rs` | Playback owner versus passive handle, dedicated window thread, DPI/refresh helpers, bounded shutdown policy |
 | `crates/orange/src/window_tests.rs` | The `window.rs` test module, in a sibling file because it outgrew the module |
 | `crates/orange/src/window/native.rs` | Win32 class/window/message loop, input, sizing/fullscreen, HWND context installation and destruction |
@@ -433,6 +436,16 @@ webrtcbin OPUS pad
 
 - The receive registry accepts only the first supported video and Opus pads; video consumes the one output target.
 - Dynamic receive construction blocks the pad, links and synchronizes all elements, then removes the probe; failure unlinks, sets Null, removes elements, and removes the probe.
+- The viewer turns retransmission on itself, on the video jitterbuffer.
+  `webrtcbin` does so only for streams whose SSRC the offer names, and ours
+  names none; for the same reason its own loss figures are a constant zero, so
+  diagnostics read the jitterbuffers directly.
+- The network notice needs lost packets, or media arriving at least 60 ms later
+  each second than the second before, in three of the last five seconds. It
+  clears after ten seconds without. The frame rate is never consulted: a slow
+  source still delivers what it makes on time. The viewer's own connection is
+  named only when STUN round trips slowed or failed in most of those seconds.
+  `network-trouble` records each change with its evidence.
 - Live receive latency is 100 ms. Video/RTX jitterbuffers drop at the live edge;
   Opus does not silently drop late packets and uses decoder packet-loss concealment.
 - Live outputs use `sync=true`, `async=false`, and one fixed system clock.

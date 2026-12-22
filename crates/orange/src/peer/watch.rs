@@ -11,10 +11,11 @@ use crate::media_diagnostics::{
     MediaProgress, MediaStage,
 };
 use crate::network_diagnostics::IceEventTracker;
+use crate::overlay::set_network_trouble;
 use crate::webrtc::{
     accept_receive_pad, build_audio_branch, build_receive_branch, configure_receive_transport,
-    encoding_name, watch_incoming_bitrate, AcceptedReceivePad, LivePlayout, Output, ReceiveOutput,
-    ReceiveWorkerRegistry,
+    encoding_name, watch_incoming_bitrate, AcceptedReceivePad, LivePlayout, NetworkTroubleWorker,
+    Output, ReceiveOutput, ReceiveWorkerRegistry,
 };
 use orange_signal::Signal;
 
@@ -22,6 +23,7 @@ use super::{
     add_remote_candidate, check_promise_reply, combine_session_and_cleanup, connect_to_relay,
     enable_nack, forward_ice, make_webrtcbin, overdue, parse_sdp, watch_bus, watch_connection,
     ConnectionFailureHandler, PipelineError, RELAY_ANSWER_LIMIT, RELAY_SILENT, SIGNALLING_LOST,
+    STUN,
 };
 
 /// Printed when a stream we were watching finishes normally.
@@ -87,7 +89,7 @@ impl JoinLimits {
     }
 }
 
-fn enable_incoming_video_nack(bin: &gst::Element) {
+pub(crate) fn enable_incoming_video_nack(bin: &gst::Element) {
     bin.connect("on-new-transceiver", false, move |values| {
         let Ok(transceiver) = values[1].get::<gst_webrtc::WebRTCRTPTransceiver>() else {
             return None;
@@ -246,11 +248,10 @@ async fn run_watch_with_limits(
     let bin = make_webrtcbin("viewer").inspect_err(|_| {
         connection_failed(viewer_playback.as_ref(), ConnectionFailure::Playback);
     })?;
-    configure_receive_transport(&bin, matches!(&output, ReceiveOutput::Window(_))).inspect_err(
-        |_| {
-            connection_failed(viewer_playback.as_ref(), ConnectionFailure::Playback);
-        },
-    )?;
+    let received = configure_receive_transport(&bin, matches!(&output, ReceiveOutput::Window(_)))
+        .inspect_err(|_| {
+        connection_failed(viewer_playback.as_ref(), ConnectionFailure::Playback);
+    })?;
     pipeline.add(&bin).inspect_err(|_| {
         connection_failed(viewer_playback.as_ref(), ConnectionFailure::Playback);
     })?;
@@ -413,7 +414,15 @@ async fn run_watch_with_limits(
         "watch".to_string(),
         media_progress,
         viewer_playback.clone(),
+        Some(received.clone()),
     );
+    let _network_trouble = viewer_overlay.clone().and_then(|overlay| {
+        NetworkTroubleWorker::spawn(received, STUN.to_owned(), move |trouble| {
+            set_network_trouble(&overlay, trouble);
+        })
+        .inspect_err(|error| eprintln!("[watch] network notice disabled: {error}"))
+        .ok()
+    });
 
     let session_result: Result<()> = async {
         // Whether the relay has put us in a room yet. It reports a room closing
