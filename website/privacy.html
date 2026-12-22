@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0d0d10">
-  <meta name="description" content="How Orange processes Discord profile, friend, connection, and optional troubleshooting information.">
+  <meta name="description" content="How Orange processes Discord profile, friend, connection, usage, and optional troubleshooting information.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Privacy Policy — Orange</title>
   <link rel="icon" href="/logo.png" type="image/png">
@@ -23,7 +23,7 @@
     <main class="legal-page" id="main">
       <p class="eyebrow">ORANGE / PRIVACY</p>
       <h1>Privacy Policy</h1>
-      <p class="legal-meta">Effective December 3, 2026</p>
+      <p class="legal-meta">Effective December 22, 2026</p>
       <p class="legal-intro">This Policy describes information processed by the Orange Windows application, its relay, and the Orange download website. Orange is operated by the Orange project. Privacy questions and data requests can be sent to <a href="mailto:brnbtt@icloud.com">brnbtt@icloud.com</a>.</p>
 
       <section class="legal-section" aria-labelledby="information">
@@ -32,6 +32,8 @@
           <li><strong>Discord profile and sign-in.</strong> If you choose Discord sign-in, Orange requests Discord’s <code>identify</code> permission and receives your Discord account ID, display name/username, and avatar information. Orange does not receive your Discord password. The relay creates an Orange session; the desktop stores its session file locally.</li>
           <li><strong>Friends.</strong> The relay stores the profiles needed for friend requests and relationships, including Discord IDs, display names, avatar URLs, and request/relationship state. The desktop also caches friend profiles and account-specific preferences locally. Your custom friend ordering is stored locally and is not synced to other devices.</li>
           <li><strong>Presence and active rooms.</strong> While a host or viewer is connected, the relay processes room codes, connection-signalling messages, and the IDs used for friend visibility and presence. Live room and presence state is held in relay memory while the session is active.</li>
+          <li><strong>App version.</strong> While you are signed in, the relay stores one record with your Discord account ID, the newest Orange version your account has used, and the last day (UTC) it was used. This shows how many people have updated.</li>
+          <li><strong>Usage totals.</strong> For each minute, the relay logs how many rooms and viewers were connected, for how long, and how many rooms opened and viewers joined. These totals include people who are not signed in, but contain no account IDs, names, room codes, or network addresses. A daily report combines them with counts taken from stored account records, such as how many accounts signed in and which Orange versions are in use, and posts the result to a Discord channel. The report contains only totals.</li>
           <li><strong>Streaming and network information.</strong> Audio and video travel directly between peers rather than through Orange’s relay. WebRTC/STUN connection setup necessarily processes network-address information; the configured public STUN service is Google-operated, and a direct peer may learn network information needed to connect.</li>
           <li><strong>Local settings and logs.</strong> Orange stores settings, cached account data, and session/preferences files on your Windows device under your user profile. Orange can write local diagnostic logs during media sessions. They are not automatically uploaded.</li>
           <li><strong>Optional support reports.</strong> If you choose <strong>Send report</strong> in Settings, Orange sends the report summary (including app version/build, time, check results, and troubleshooting details) and may attach up to three recent filtered diagnostic logs. The client exports an allowlist of diagnostic fields and excludes raw IP addresses and ICE candidate strings from attached logs. Reports are stored in a private Azure container. A random report reference is returned to the client; the stored record includes its received time and a one-way hash of the sending account ID.</li>
@@ -41,14 +43,16 @@
 
       <section class="legal-section" aria-labelledby="use-share">
         <h2 id="use-share">How information is used and shared</h2>
-        <p>Orange uses this information to authenticate you, operate friend requests and presence, coordinate direct connections, provide updates, and respond to support reports you choose to send. Information is shared with Discord for sign-in, Microsoft Azure as the hosting/storage provider, Google-operated STUN for connection setup, and the peer you choose to connect to when required for direct streaming.</p>
+        <p>Orange uses this information to authenticate you, operate friend requests and presence, coordinate direct connections, provide updates, and respond to support reports you choose to send. Information is shared with Discord for sign-in, Microsoft Azure as the hosting/storage provider, Google-operated STUN for connection setup, GitHub, which runs the daily report and reads stored account IDs to count them, and the peer you choose to connect to when required for direct streaming.</p>
+        <p>If you are signed in, the host of a stream you join receives your Discord account ID, display name, and avatar, and viewers who join your stream receive yours. Other viewers in the same room can see your display name and avatar unless you choose <strong>Hide from co-viewers</strong>. Accepted friends can see when you are streaming or watching, and can join your stream.</p>
         <p>Orange does not sell personal information or use it for targeted advertising.</p>
       </section>
 
       <section class="legal-section" aria-labelledby="retention">
         <h2 id="retention">Retention and deletion</h2>
         <p>Orange session credentials are valid for up to 30 days. This does not mean all account data is deleted when a session expires. Active room and presence state is temporary and ends with the active connection. Local session and preference files remain on your device until removed; signing out removes the local session file, while preferences can remain.</p>
-        <p>Removing a friend revokes the relationship but may leave a relationship-state record and profile in relay storage. Support reports currently have no automatic expiration configured. To request deletion of server-held profile, relationship, or support-report data, contact <a href="mailto:brnbtt@icloud.com">brnbtt@icloud.com</a> and identify the Discord account involved. We will verify the request before acting.</p>
+        <p>The relay keeps a record of each sign-in with your Discord account ID, display name, avatar URL, and the time you signed in. Signing out does not delete it. Sign-in, profile, and app version records have no automatic expiry. Relay logs, including usage totals, are kept for 30 days.</p>
+        <p>Removing a friend revokes the relationship but may leave a relationship-state record and profile in relay storage. Support reports currently have no automatic expiration configured. To request deletion of server-held profile, sign-in, app version, relationship, or support-report data, contact <a href="mailto:brnbtt@icloud.com">brnbtt@icloud.com</a> and identify the Discord account involved. We will verify the request before acting.</p>
       </section>
 
       <section class="legal-section" aria-labelledby="choices-security">
