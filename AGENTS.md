@@ -35,6 +35,10 @@ if (-not $git) { $git = "$env:ProgramFiles\Git\cmd\git.exe" }
 | GStreamer | `%LOCALAPPDATA%\Programs\gstreamer\1.0\msvc_x86_64` | Dot-source `dev.ps1` first or every `cargo` command fails in `gobject-sys`. |
 | `az`, `gh` | on `PATH` | Both already authenticated. |
 
+Git has no `user.name` or `user.email` configured here, so a plain `git commit`
+fails, and `ship.ps1` refuses to start. Set them, or pass `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` for one run.
+
 `. .\dev.ps1` is required before any `cargo` or `gst-inspect-1.0` invocation. It
 is idempotent and cheap; just run it.
 

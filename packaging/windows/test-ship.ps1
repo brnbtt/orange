@@ -8,6 +8,7 @@ $repo = Join-Path $temp "repo"
 $fake = Join-Path $temp "bin"
 $powershell = Join-Path $PSHOME "powershell.exe"
 $previousPath = $env:Path
+$previousGitConfig = $env:GIT_CONFIG_GLOBAL
 
 function Assert($condition, [string]$message) { if (-not $condition) { throw $message } }
 
@@ -50,6 +51,9 @@ try {
         "if `"%1`"==`"metadata`" echo {`"packages`":[{`"name`":`"orange-client`",`"version`":`"1.2.3`"}]}",
         "exit /b 0") -join "`r`n") -Encoding ASCII
     $env:Path = "$fake;$git;$env:SystemRoot\System32"
+    # This machine's own git identity must not answer for the fixture's.
+    Set-Content "$temp\gitconfig" "" -Encoding ASCII
+    $env:GIT_CONFIG_GLOBAL = "$temp\gitconfig"
 
     & git init --quiet --bare "$temp\origin.git"
     & git init --quiet $repo
@@ -75,10 +79,16 @@ try {
     Invoke-Repo reset --hard $start
     $output = Invoke-Ship "-SkipTests -Notes 'Fixture'"
     Assert ($output -match "does not contain origin/main") "a stale main was not refused: $output"
-    Assert ((Get-Head) -ceq $start) "a refused ship changed the repository"
-    Write-Host "PASS: Bad notes, a topic branch and a stale main are refused before anything changes"
-
     Invoke-Repo merge --ff-only origin/main
+    $ready = Get-Head
+    Invoke-Repo config --unset user.email
+    Invoke-Repo config user.useConfigOnly true
+    $output = Invoke-Ship "-SkipTests -Notes 'Fixture'"
+    Assert ($output -match "no name and email") "a missing git identity was not refused: $output"
+    Invoke-Repo config user.email "test@orange.invalid"
+    Assert ((Get-Head) -ceq $ready -and -not (& git -C $repo status --porcelain)) "a refused ship changed the repository"
+    Write-Host "PASS: Bad notes, a topic branch, a stale main and a missing git identity are refused before anything changes"
+
     $output = Invoke-Ship "-SkipTests -Notes 'Fixture'"
     Assert ($output -match "fixture stops at packaging") "ship did not reach packaging: $output"
     Assert ((Get-CargoCalls) -notmatch "(?m)^test ") "-SkipTests still ran the test suite"
@@ -94,5 +104,6 @@ try {
     Write-Host "RESULT: ship checks passed"
 } finally {
     $env:Path = $previousPath
+    $env:GIT_CONFIG_GLOBAL = $previousGitConfig
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }

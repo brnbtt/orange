@@ -95,6 +95,12 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "main does not contain origin/main. Update it first. Nothing was changed."
     }
+    # Without one the commit fails after Cargo.toml is edited, and the next run
+    # refuses the dirty tree that leaves behind.
+    Invoke-Native { git var GIT_COMMITTER_IDENT 2>&1 } | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "git has no name and email for the version commit. Set user.name and user.email. Nothing was changed."
+    }
     $build = (& git rev-parse HEAD).Trim()
     Assert-Publishable -Version $shipVersion -Build $build -Notes $shipNotes
 
