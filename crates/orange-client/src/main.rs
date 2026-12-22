@@ -1229,7 +1229,10 @@ impl Orange {
             self.leave_finished_session();
         }
 
-        self.poll_watch_lifecycle_with(Supervisor::watch);
+        let locale = self.locale;
+        self.poll_watch_lifecycle_with(|code, server, cascade| {
+            Supervisor::watch(code, server, cascade, locale)
+        });
 
         // Viewers arriving and leaving is the one thing that happens entirely
         // while the user is looking at their game, so it is the moment sound
@@ -1815,7 +1818,7 @@ impl Orange {
             return;
         }
         let cascade = self.free_cascade();
-        match Supervisor::watch(&code, &self.server, cascade) {
+        match Supervisor::watch(&code, &self.server, cascade, self.locale) {
             Ok(stream) => {
                 self.watches.push(WatchSession {
                     code,

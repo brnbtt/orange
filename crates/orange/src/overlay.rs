@@ -189,6 +189,7 @@ pub struct OverlayState {
     fade_in_at: Instant,
     fade_in_from: f32,
     pub(crate) animations_enabled: bool,
+    pub(crate) language: crate::language::Language,
     /// Whether the viewer window is the active window.
     focused: bool,
     transitions: Transitions,
@@ -341,6 +342,7 @@ impl OverlayState {
             fade_in_at: Instant::now(),
             fade_in_from: 0.0,
             animations_enabled: true,
+            language: crate::language::Language::default(),
             // The live monitor is shown without being activated, so no
             // message ever says it is not the active window.
             focused: profile != crate::window::PlaybackProfile::LiveMonitor,
@@ -969,6 +971,7 @@ impl OverlayState {
         ((self.status_alpha(alpha, now) * 64.0) as u32).hash(&mut hasher);
         self.transitions.signature(now, &mut hasher);
         self.notice.signature(now, &mut hasher);
+        self.language.hash(&mut hasher);
         // Cache hits run on every video frame, including hidden controls.
         // Hash borrowed metadata and the displayed numeric buckets rather
         // than allocating the labels just to discover they did not change.

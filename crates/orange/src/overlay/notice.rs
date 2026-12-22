@@ -6,6 +6,7 @@
 //! and how the overlay moves from one state to the next.
 
 use super::SharedOverlay;
+use crate::language::Language;
 use crate::motion::{self, Tween};
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
@@ -31,23 +32,31 @@ pub(super) struct NoticeCopy {
 }
 
 impl NetworkTrouble {
-    /// Every word of the notice, in one place for when the viewer is
-    /// translated.
+    /// Every word of the notice, in every language.
     ///
     /// Says what is measured, never why: a connection that is full of a
     /// download is not "slow", and nobody here knows there is a download.
-    pub(super) const fn copy(self) -> Option<NoticeCopy> {
-        match self {
-            Self::None => None,
-            Self::Unclear => Some(NoticeCopy {
+    pub(super) const fn copy(self, language: Language) -> Option<NoticeCopy> {
+        let copy = match (self, language) {
+            (Self::None, _) => return None,
+            (Self::Unclear, Language::En) => NoticeCopy {
                 full: "The network can't keep up with this stream.",
                 short: "The network can't keep up.",
-            }),
-            Self::Viewer => Some(NoticeCopy {
+            },
+            (Self::Viewer, Language::En) => NoticeCopy {
                 full: "Your connection can't keep up. Pausing downloads may help.",
                 short: "Your connection can't keep up.",
-            }),
-        }
+            },
+            (Self::Unclear, Language::PtBr) => NoticeCopy {
+                full: "A rede não está dando conta desta transmissão.",
+                short: "A rede não está dando conta.",
+            },
+            (Self::Viewer, Language::PtBr) => NoticeCopy {
+                full: "Sua conexão não está dando conta. Pausar downloads pode ajudar.",
+                short: "Sua conexão não está dando conta.",
+            },
+        };
+        Some(copy)
     }
 }
 

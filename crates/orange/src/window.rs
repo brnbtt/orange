@@ -335,6 +335,7 @@ impl PlaybackWindow {
         let connection = Arc::new(ConnectionTracker::default());
         let mut state = crate::overlay::OverlayState::with_connection(profile, connection.clone());
         state.animations_enabled = native::animations_enabled();
+        state.language = crate::language::Language::detect();
         let overlay = Arc::new(Mutex::new(state));
         let native = Arc::new(NativeWindowState::new());
         let window = native::spawn_window(
@@ -439,6 +440,13 @@ impl PlaybackWindowHandle {
 
     pub fn overlay(&self) -> &crate::overlay::SharedOverlay {
         &self.overlay
+    }
+
+    /// Speak `language` instead of the Windows one the window opened with.
+    pub(crate) fn set_language(&self, language: crate::language::Language) {
+        if let Ok(mut overlay) = self.overlay.lock() {
+            overlay.language = language;
+        }
     }
 
     pub(crate) fn keep_overlay_refresh(&self, refresh: crate::overlay::OverlayRefresh) {

@@ -63,7 +63,7 @@ fn wrap(text: &'static str, size: f32, room: f32) -> Option<Vec<&'static str>> {
 /// for either is also too short to open the list, which leaves the chip with
 /// nothing to do, so there the notice takes its row.
 fn place_message(state: &OverlayState, trouble: NetworkTrouble, layout: Layout) -> Option<Message> {
-    let copy = trouble.copy()?;
+    let copy = trouble.copy(state.language)?;
     let ps = layout.raster_scale;
     let across = layout.logical_width() - MARGIN * 2.0;
     let floor = layout.frame.1 / layout.render_scale - (MARGIN + BUTTON + 8.0);
@@ -209,6 +209,7 @@ fn bars(pixmap: &mut Pixmap, x: f32, mid: f32, ps: f32, alpha: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::Language;
     use crate::overlay::{set_network_trouble, SharedOverlay};
     use orange_signal::{WatchProfile, WatchRoster};
     use std::sync::{Arc, Mutex};
@@ -288,11 +289,19 @@ mod tests {
                     (client.1 as f32 * dpi) as u32,
                 );
                 for co_viewers in [0, 1, 4] {
-                    for trouble in [NetworkTrouble::Unclear, NetworkTrouble::Viewer] {
-                        let case = format!("{client:?} {dpi}x, {co_viewers} others, {trouble:?}");
+                    for (trouble, language) in [
+                        (NetworkTrouble::Unclear, Language::En),
+                        (NetworkTrouble::Viewer, Language::En),
+                        (NetworkTrouble::Unclear, Language::PtBr),
+                        (NetworkTrouble::Viewer, Language::PtBr),
+                    ] {
+                        let case = format!(
+                            "{client:?} {dpi}x, {co_viewers} others, {trouble:?} {language:?}"
+                        );
                         let shared = overlay(client, dpi, co_viewers);
                         set_network_trouble(&shared, trouble);
                         let mut state = shared.lock().unwrap();
+                        state.language = language;
                         let scale = state.scale();
                         let hidden = placed(&mut state).unwrap_or_else(|| panic!("{case}: absent"));
                         state.pinned = true;
@@ -334,6 +343,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_notice_speaks_the_viewers_language_with_every_letter_drawn() {
+        let words = |language: Language| {
+            [NetworkTrouble::Unclear, NetworkTrouble::Viewer]
+                .into_iter()
+                .filter_map(move |trouble| trouble.copy(language))
+                .flat_map(|copy| [copy.full, copy.short])
+                .collect::<Vec<_>>()
+        };
+        let (english, portuguese) = (words(Language::En), words(Language::PtBr));
+        for (en, pt) in english.iter().zip(&portuguese) {
+            assert_ne!(en, pt);
+        }
+        for line in english.iter().chain(&portuguese) {
+            // No accent may fall back to a box or to another typeface.
+            assert!(text::covers(line, Weight::Regular), "{line}");
+        }
+        // Changing it redraws a notice that is already up.
+        let shared = overlay((1280, 720), 1.0, 0);
+        set_network_trouble(&shared, NetworkTrouble::Viewer);
+        let mut state = shared.lock().unwrap();
+        let english = render_controls(&mut state).unwrap();
+        state.language = Language::PtBr;
+        assert_ne!(
+            render_controls(&mut state).unwrap().seqnum(),
+            english.seqnum()
+        );
     }
 
     #[test]

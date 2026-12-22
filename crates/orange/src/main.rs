@@ -7,6 +7,7 @@ mod connection;
 mod encoder_characterization;
 mod firewall;
 mod follow;
+mod language;
 mod media_diagnostics;
 mod motion;
 mod network_diagnostics;
@@ -129,6 +130,10 @@ enum Command {
         /// Playback behavior for an ordinary viewer or the local live monitor.
         #[arg(long, value_enum, default_value_t = PlaybackKind::Friend)]
         profile: PlaybackKind,
+        /// Language of the viewer window, such as en or pt-BR. Follows
+        /// Windows when missing or not one Orange has.
+        #[arg(long)]
+        language: Option<String>,
     },
     /// Run local troubleshooting checks without joining a room.
     Troubleshoot {
@@ -483,6 +488,7 @@ fn run(cli: Cli) -> Result<()> {
             out,
             cascade,
             profile,
+            language,
         } => {
             let output = match out {
                 Some(path) => webrtc::Output::File(path),
@@ -497,6 +503,9 @@ fn run(cli: Cli) -> Result<()> {
                         watch_window_title(),
                         playback_profile,
                     )?;
+                    playback
+                        .handle()
+                        .set_language(language::Language::choose(language.as_deref()));
                     webrtc::Output::Window(playback)
                 }
             };
@@ -1169,6 +1178,24 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("worker cleanup failed"));
+    }
+
+    #[test]
+    fn watch_accepts_any_language_the_client_or_a_person_passes() {
+        // A tag this build does not know must open the viewer in another
+        // language, not refuse to start it.
+        for (args, expected) in [
+            (vec![], None),
+            (vec!["--language", "pt-BR"], Some("pt-BR")),
+            (vec!["--language", "fr-FR"], Some("fr-FR")),
+        ] {
+            let mut full = vec!["orange", "watch", "--code", "ABC-234"];
+            full.extend(args);
+            let Command::Watch { language, .. } = Cli::try_parse_from(full).unwrap().command else {
+                panic!("not a watch command");
+            };
+            assert_eq!(language.as_deref(), expected);
+        }
     }
 
     #[test]
