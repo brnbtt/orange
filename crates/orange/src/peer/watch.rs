@@ -20,7 +20,7 @@ use orange_signal::{connect, Signal};
 use super::{
     add_remote_candidate, check_promise_reply, combine_session_and_cleanup, enable_nack,
     forward_ice, make_webrtcbin, parse_sdp, watch_bus, watch_connection, ConnectionFailureHandler,
-    PipelineError,
+    PipelineError, SIGNALLING_LOST,
 };
 
 /// Printed when a stream we were watching finishes normally.
@@ -47,12 +47,13 @@ fn enable_incoming_video_nack(bin: &gst::Element) {
         if kind == gst_webrtc::WebRTCKind::Video {
             enable_nack(&transceiver);
         }
-        let transceiver_for_kind = transceiver.clone();
-        transceiver.connect_notify(Some("kind"), move |transceiver, _| {
+        // Use the handler's argument: a clone captured here would be owned by
+        // the transceiver's own signal and keep the transceiver alive forever.
+        transceiver.connect_notify(Some("kind"), |transceiver, _| {
             if transceiver.property::<gst_webrtc::WebRTCKind>("kind")
                 == gst_webrtc::WebRTCKind::Video
             {
-                enable_nack(&transceiver_for_kind);
+                enable_nack(transceiver);
             }
         });
         None
@@ -96,7 +97,6 @@ fn connection_failed(
     }
 }
 
-/// Viewer: join a stream by code.
 async fn stop_watch_receive_pipeline(
     bin: &gst::Element,
     pad_added: gst::glib::SignalHandlerId,
@@ -119,6 +119,7 @@ async fn stop_watch_receive_pipeline(
     .map_err(|error| anyhow::anyhow!("watch receive teardown task failed: {error}"))?
 }
 
+/// Viewer: join a stream by code.
 pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<()> {
     // Keep the unique owner outside every callback and declare it before the
     // pipeline so explicit Null teardown precedes HWND destruction.
@@ -393,11 +394,12 @@ pub(crate) async fn run_watch(code: &str, url: &str, output: Output) -> Result<(
             let Some(signal) = signal else {
                 if viewer_playback
                     .as_ref()
-                    .is_some_and(crate::window::PlaybackWindowHandle::is_alive)
+                    .is_some_and(|playback| !playback.is_alive())
                 {
-                    connection_failed(viewer_playback.as_ref(), ConnectionFailure::Signaling);
+                    break;
                 }
-                break;
+                connection_failed(viewer_playback.as_ref(), ConnectionFailure::Signaling);
+                anyhow::bail!(SIGNALLING_LOST)
             };
             handle_watch_diagnostic_signal(&signal);
             match signal {
@@ -636,6 +638,72 @@ mod tests {
         let message = result.unwrap_err().to_string();
         assert!(message.contains("playing failed"));
         assert!(message.contains("cleanup failed"));
+    }
+
+    #[test]
+    fn a_lost_relay_is_reported_to_the_viewer_instead_of_ending_quietly() {
+        // This exited with code 0, which the client reads as the person closing
+        // the window, so the picture vanished without a reason.
+        if crate::test_support::run_in_bounded_subprocess(
+            "ORANGE_TEST_WATCH_RELAY_LOST_CHILD",
+            "peer::watch::tests::a_lost_relay_is_reported_to_the_viewer_instead_of_ending_quietly",
+        ) {
+            return;
+        }
+        gst::init().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        // This child runs only this test, so nothing else reads the variable.
+        std::env::set_var("APPDATA", profile.path());
+        let (url, relay) = crate::peer::test_relay();
+        let output = profile.path().join("watch.mkv").display().to_string();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(async {
+            let mut host = connect(&url).await.unwrap();
+            host.outgoing
+                .send(Signal::Host {
+                    visible_to: Vec::new(),
+                })
+                .unwrap();
+            let Some(Signal::Hosting { code, .. }) = host.incoming.recv().await else {
+                panic!("the relay did not open a room");
+            };
+            let session = run_watch(&code, &url, Output::File(output));
+            tokio::pin!(session);
+            tokio::select! {
+                result = &mut session => panic!("the viewer ended early: {result:?}"),
+                joined = host.incoming.recv() => {
+                    assert!(matches!(joined, Some(Signal::ViewerJoined { .. })));
+                }
+            }
+            relay.shutdown_background();
+            session.await
+        });
+
+        assert!(result.unwrap_err().to_string().contains(SIGNALLING_LOST));
+    }
+
+    #[test]
+    fn watching_for_video_does_not_keep_a_transceiver_alive() {
+        // The kind handler owned a clone of the transceiver it was attached
+        // to, so every viewer session leaked its transceivers.
+        gst::init().unwrap();
+        let bin = make_webrtcbin("transceiver-lifetime").unwrap();
+        enable_incoming_video_nack(&bin);
+        let transceiver = bin.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>(
+            "add-transceiver",
+            &[
+                &gst_webrtc::WebRTCRTPTransceiverDirection::Recvonly,
+                &Some(crate::webrtc::rtp_caps(crate::pipeline::Codec::H265, 60)),
+            ],
+        );
+        assert!(
+            transceiver.property::<bool>("do-nack"),
+            "the handler did not run"
+        );
+        let weak = transceiver.downgrade();
+        drop(transceiver);
+        drop(bin);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

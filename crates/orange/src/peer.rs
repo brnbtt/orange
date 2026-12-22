@@ -31,6 +31,12 @@ pub(crate) use watch::run_watch;
 /// machines behind different routers will never find each other.
 pub(crate) const STUN: &str = "stun://stun.l.google.com:19302";
 
+/// The relay closing the socket is never how a session normally ends: a host
+/// that stops is announced to its viewers first. Ending without an error made
+/// the client treat it as the person stopping, so sharing or watching simply
+/// disappeared with no explanation.
+const SIGNALLING_LOST: &str = "lost the connection to the Orange service, so the stream ended";
+
 struct PipelineError {
     source: String,
     message: String,
@@ -134,12 +140,6 @@ fn watch_bus(
     Ok((errors, receiver))
 }
 
-/// Log ICE and DTLS state transitions.
-///
-/// Without this, a failed connection is indistinguishable from a working one:
-/// `pad-added` fires when the transceiver is created, which happens whether or
-/// not any media ever arrives. The states below are the difference between
-/// "negotiated" and "actually connected".
 type ConnectionFailureHandler = Arc<dyn Fn(String) + Send + Sync>;
 type ConnectionReadyHandler = Arc<dyn Fn() + Send + Sync>;
 
@@ -183,6 +183,12 @@ fn peer_connection_event(state: gst_webrtc::WebRTCPeerConnectionState) -> Option
     }
 }
 
+/// Log ICE and DTLS state transitions.
+///
+/// Without this, a failed connection is indistinguishable from a working one:
+/// `pad-added` fires when the transceiver is created, which happens whether or
+/// not any media ever arrives. These states are the difference between
+/// "negotiated" and "actually connected".
 fn watch_connection(
     bin: &gst::Element,
     label: String,
@@ -362,6 +368,25 @@ fn parse_sdp(kind: &str, sdp: &str) -> Result<gst_webrtc::WebRTCSessionDescripti
         other => anyhow::bail!("unknown SDP type '{other}'"),
     };
     Ok(gst_webrtc::WebRTCSessionDescription::new(sdp_type, msg))
+}
+
+/// A local relay on its own runtime, so a test can take it away mid-session.
+#[cfg(test)]
+fn test_relay() -> (String, tokio::runtime::Runtime) {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let relay = tokio::runtime::Runtime::new().unwrap();
+    relay.spawn(async move { orange_signal::serve(&address.to_string()).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::net::TcpStream::connect(address).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the test relay never listened"
+        );
+    }
+    (format!("ws://{address}/ws"), relay)
 }
 
 #[cfg(test)]

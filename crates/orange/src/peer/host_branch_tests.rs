@@ -289,6 +289,43 @@ fn startup_keyframe_worker_sends_nothing_after_stop() {
 }
 
 #[test]
+fn elements_feeding_a_viewer_carry_its_name() {
+    // They live in the host pipeline, not inside the viewer's bin. Unnamed, an
+    // error in one viewer's payloader looked like a failure of the shared
+    // capture and ended the stream for everyone.
+    gst::init().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let tee = gst::ElementFactory::make("tee").build().unwrap();
+    let bin = super::make_webrtcbin("viewer-00c0ffee").unwrap();
+    pipeline.add_many([&tee, &bin]).unwrap();
+    let caps = gst::ElementFactory::make("capsfilter").build().unwrap();
+    let branch = super::link_tee_branch(
+        &pipeline,
+        &tee,
+        &bin,
+        AUDIO_BRANCH_MAX_PACKETS,
+        false,
+        None,
+        vec![caps],
+    )
+    .unwrap();
+    let names: Vec<_> = branch
+        .elements
+        .iter()
+        .map(|element| element.name().to_string())
+        .collect();
+    super::remove_tee_branch(&pipeline, &bin, branch);
+
+    assert_eq!(names.len(), 2);
+    assert!(
+        names
+            .iter()
+            .all(|name| name.starts_with("viewer-00c0ffee-")),
+        "{names:?}"
+    );
+}
+
+#[test]
 fn audio_sender_uses_high_network_priority() {
     gst::init().unwrap();
     let pipeline = gst::Pipeline::new();
