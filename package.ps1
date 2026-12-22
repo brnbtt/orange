@@ -35,7 +35,7 @@ try {
 
         $BuildId = Assert-PackageProvenance -Root $root -BuildId $BuildId
         if (-not $SkipTests) {
-            cargo test --locked --workspace
+            Invoke-Native { cargo test --locked --workspace }
             if ($LASTEXITCODE -ne 0) {
                 throw "Workspace tests failed."
             }
@@ -46,7 +46,7 @@ try {
         # .cargo/config.toml selects rust-lld to keep local iteration fast. Release
         # artifacts stay on link.exe, which is what every shipped beta used.
         $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "link.exe"
-        cargo build --locked --release -p orange -p orange-client -p orange-updater
+        Invoke-Native { cargo build --locked --release -p orange -p orange-client -p orange-updater }
         if ($LASTEXITCODE -ne 0) {
             throw "Release build failed."
         }
@@ -81,7 +81,7 @@ try {
         Write-Host ("GStreamer: {0} plugins, {1} files, {2:N1} MB, {3} elements verified" -f
             $staged.Plugins, $staged.Files, ($staged.Bytes / 1MB), $staged.Elements) -ForegroundColor DarkGray
 
-        $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+        $metadata = Invoke-Native { cargo metadata --no-deps --format-version 1 } | ConvertFrom-Json
         $version = ($metadata.packages | Where-Object name -eq "orange-client").version
         Assert-PackageProvenance -Root $root -BuildId $BuildId | Out-Null
         & $iscc "/DAppVersion=$version" ".\packaging\windows\orange.iss"

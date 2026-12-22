@@ -1,3 +1,15 @@
+# Runs a native command whose exit code, not its stderr, says whether it worked.
+#
+# Windows PowerShell turns redirected native stderr into error records, and
+# ErrorActionPreference=Stop makes the first one fatal. Cargo reports ordinary
+# progress there, so a caller piping a script through `2>&1` killed it mid-run.
+# Read $LASTEXITCODE afterwards.
+function Invoke-Native {
+    param([Parameter(Mandatory = $true)][scriptblock]$Command)
+    $ErrorActionPreference = "Continue"
+    & $Command
+}
+
 function Set-OrangeDevelopmentCargoTarget {
     param([Parameter(Mandatory = $true)][string]$Root)
 

@@ -35,8 +35,16 @@ $root = Split-Path $PSScriptRoot -Parent
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+# az prints warnings on stderr even when it succeeds; `containerapp up` does on
+# every run. With that stream redirected, ErrorActionPreference=Stop turned the
+# first warning into a failed deploy, so only the exit code decides here.
+function Invoke-Az {
+    $ErrorActionPreference = "Continue"
+    & az @args
+}
+
 # --- preflight ---------------------------------------------------------------
-$account = az account show 2>$null | ConvertFrom-Json
+$account = Invoke-Az account show | ConvertFrom-Json
 if (-not $account) { throw "Not logged in. Run: az login" }
 Write-Host "Subscription: $($account.name)" -ForegroundColor DarkGray
 
@@ -54,16 +62,17 @@ if ($DiagnosticsContainer -in @('releases', '$web')) {
 }
 
 Step "Ensuring the containerapp extension is present"
-az extension add --name containerapp --upgrade --only-show-errors 2>$null | Out-Null
-az provider register --namespace Microsoft.App --only-show-errors 2>$null | Out-Null
-az provider register --namespace Microsoft.OperationalInsights --only-show-errors 2>$null | Out-Null
-az provider register --namespace Microsoft.Storage --only-show-errors 2>$null | Out-Null
+Invoke-Az extension add --name containerapp --upgrade --only-show-errors | Out-Null
+Invoke-Az provider register --namespace Microsoft.App --only-show-errors | Out-Null
+Invoke-Az provider register --namespace Microsoft.OperationalInsights --only-show-errors | Out-Null
+Invoke-Az provider register --namespace Microsoft.Storage --only-show-errors | Out-Null
 
 Step "Resource group $ResourceGroup in $Location"
-az group create --name $ResourceGroup --location $Location --only-show-errors | Out-Null
+Invoke-Az group create --name $ResourceGroup --location $Location --only-show-errors | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "resource group provisioning failed" }
 
 Step "Public release storage $ReleaseStorageAccount"
-az storage account create `
+Invoke-Az storage account create `
     --name $ReleaseStorageAccount `
     --resource-group $ResourceGroup `
     --location $Location `
@@ -75,7 +84,7 @@ az storage account create `
     --only-show-errors | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "release storage account provisioning failed" }
 
-az storage container create `
+Invoke-Az storage container create `
     --name releases `
     --account-name $ReleaseStorageAccount `
     --auth-mode key `
@@ -89,7 +98,7 @@ if ($LASTEXITCODE -ne 0) { throw "release container provisioning failed" }
 # signed everyone out. Table Storage in the account that already exists: no new
 # resource, no idle charge, and billed per operation on a few writes a day.
 Step "Session table $SessionTable"
-az storage table create `
+Invoke-Az storage table create `
     --name $SessionTable `
     --account-name $ReleaseStorageAccount `
     --auth-mode key `
@@ -97,14 +106,14 @@ az storage table create `
 if ($LASTEXITCODE -ne 0) { throw "session table provisioning failed" }
 
 Step "Diagnostics container $DiagnosticsContainer (private)"
-az storage container create `
+Invoke-Az storage container create `
     --name $DiagnosticsContainer `
     --account-name $ReleaseStorageAccount `
     --auth-mode key `
     --public-access off `
     --only-show-errors | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "diagnostics container provisioning failed" }
-az storage container set-permission `
+Invoke-Az storage container set-permission `
     --name $DiagnosticsContainer `
     --account-name $ReleaseStorageAccount `
     --auth-mode key `
@@ -112,7 +121,7 @@ az storage container set-permission `
     --only-show-errors | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "diagnostics container permissions update failed" }
 
-$storageKey = az storage account keys list `
+$storageKey = Invoke-Az storage account keys list `
     --account-name $ReleaseStorageAccount `
     --resource-group $ResourceGroup `
     --query "[0].value" -o tsv
@@ -124,7 +133,7 @@ Step "Building and deploying (this takes a few minutes the first time)"
 Push-Location $root
 try {
     # Note: `containerapp up` rejects --only-show-errors, unlike most az commands.
-    az containerapp up `
+    Invoke-Az containerapp up `
         --name $AppName `
         --resource-group $ResourceGroup `
         --location $Location `
@@ -139,14 +148,14 @@ finally { Pop-Location }
 Step "Session storage configuration"
 # The key is a secret reference rather than a plain env var, so it does not
 # appear in `az containerapp show` output or the portal's environment listing.
-az containerapp secret set `
+Invoke-Az containerapp secret set `
     --name $AppName `
     --resource-group $ResourceGroup `
     --secrets "table-key=$storageKey" `
     --only-show-errors | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "storing the table key failed" }
 
-az containerapp update `
+Invoke-Az containerapp update `
     --name $AppName `
     --resource-group $ResourceGroup `
     --set-env-vars `
@@ -162,7 +171,7 @@ Step "Pinning to a single always-on replica"
 # replicas behind the same ingress could put host and viewer on different
 # instances and they would never find each other. Sessions are durable now,
 # but rooms are not, so this constraint is unchanged.
-az containerapp update `
+Invoke-Az containerapp update `
     --name $AppName `
     --resource-group $ResourceGroup `
     --min-replicas 1 `
@@ -171,7 +180,7 @@ az containerapp update `
 if ($LASTEXITCODE -ne 0) { throw "replica pinning failed" }
 
 # --- report ------------------------------------------------------------------
-$fqdn = az containerapp show --name $AppName --resource-group $ResourceGroup `
+$fqdn = Invoke-Az containerapp show --name $AppName --resource-group $ResourceGroup `
     --query "properties.configuration.ingress.fqdn" -o tsv
 if ($LASTEXITCODE -ne 0 -or -not $fqdn) { throw "could not read the relay hostname" }
 

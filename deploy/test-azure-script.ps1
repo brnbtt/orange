@@ -65,6 +65,35 @@ if ($negative -notmatch "DiagnosticsContainer cannot be a reserved or public con
     $failures.Add("reserved diagnostics container rejection message missing")
 }
 
+# `az containerapp up` prints a warning on every successful run. Piping the
+# script turned that warning into a fatal error before anything was built, and
+# a signed-out az hid the login hint the same way. The fake az below is first
+# on a PATH that contains no other az, so nothing here can reach Azure.
+$fake = Join-Path $env:TEMP ("orange-azure-test-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $fake | Out-Null
+$previousPath = $env:Path
+$powershell = Join-Path $PSHOME "powershell.exe"
+try {
+    $env:Path = "$fake;$env:SystemRoot\System32"
+    foreach ($case in @(
+        @{ name = "piped deploy with warnings"; exit = 0; expect = "Relay deployed\." },
+        @{ name = "signed-out az"; exit = 1; expect = "Not logged in\. Run: az login" }
+    )) {
+        $json = if ($case.exit -eq 0) { "echo {`"name`":`"fixture`"}" } else { "rem signed out" }
+        Set-Content -LiteralPath (Join-Path $fake "az.cmd") -Encoding ASCII -Value @(
+            "@echo off", "echo WARNING: fixture 1>&2", "echo %* >> `"%~dp0calls.txt`"", $json, "exit /b $($case.exit)")
+        $ErrorActionPreference = "Continue"
+        $output = & $powershell -NoProfile -ExecutionPolicy Bypass -Command "& '$scriptPath' 2>&1 | Out-String" 2>&1 | Out-String
+        $ErrorActionPreference = "Stop"
+        if ($output -notmatch $case.expect) { $failures.Add("$($case.name): $output") }
+    }
+    if ((Get-Content -LiteralPath (Join-Path $fake "calls.txt") -Raw) -notmatch 'containerapp up ') {
+        $failures.Add("piped deploy never reached containerapp up")
+    }
+} finally {
+    $env:Path = $previousPath
+    Remove-Item -LiteralPath $fake -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($failures.Count -ne 0) {
     throw "Azure deployment checks failed: $($failures -join ', ')"
 }
