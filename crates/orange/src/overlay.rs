@@ -41,9 +41,12 @@ use std::time::{Duration, Instant};
 use crate::connection::ConnectionStage;
 
 mod gst;
+mod notice;
 mod raster;
 
 pub(crate) use gst::{attach, is_local_redraw, watch_presents, OverlayRefresh};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use notice::{set_network_trouble, NetworkTrouble};
 pub(crate) use raster::Vignette;
 
 #[cfg(test)]
@@ -189,6 +192,7 @@ pub struct OverlayState {
     /// Whether the viewer window is the active window.
     focused: bool,
     transitions: Transitions,
+    notice: notice::Notice,
     /// Fixed for the life of the overlay, so the live dot's breath is
     /// continuous rather than restarting whenever the controls wake.
     born: Instant,
@@ -341,6 +345,7 @@ impl OverlayState {
             // message ever says it is not the active window.
             focused: profile != crate::window::PlaybackProfile::LiveMonitor,
             transitions: Transitions::new(),
+            notice: notice::Notice::new(),
             born: Instant::now(),
             hot: None,
             hits: Vec::new(),
@@ -512,6 +517,7 @@ impl OverlayState {
         );
         let viewers = self.viewers;
         let animate = self.animations_enabled;
+        self.notice.sync(now, animate);
         let t = &mut self.transitions;
         let ease = |tween: &mut crate::motion::Tween, on: bool, enter, exit| {
             let target = f32::from(u8::from(on));
@@ -962,6 +968,7 @@ impl OverlayState {
         let now = Instant::now();
         ((self.status_alpha(alpha, now) * 64.0) as u32).hash(&mut hasher);
         self.transitions.signature(now, &mut hasher);
+        self.notice.signature(now, &mut hasher);
         // Cache hits run on every video frame, including hidden controls.
         // Hash borrowed metadata and the displayed numeric buckets rather
         // than allocating the labels just to discover they did not change.
