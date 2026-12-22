@@ -15,6 +15,7 @@ mod friend_order;
 mod friends;
 mod i18n;
 mod presence;
+mod problems;
 mod session;
 mod sound;
 mod supervisor;
@@ -142,7 +143,10 @@ fn poll_login(
     Some(match load() {
         Ok(Some(session)) => Ok(session),
         Ok(None) => Err(reason),
-        Err(error) => Err(i18n::fill(copy.notice.load_session, error)),
+        Err(error) => {
+            problems::note("load session", format_args!("{error:#}"));
+            Err(copy.notice.load_session.into())
+        }
     })
 }
 
@@ -763,8 +767,17 @@ impl Orange {
                     self.reject_session();
                 } else if mutation {
                     if let Some(error) = &self.friend_sync.error {
-                        self.show_error(i18n::fill(self.copy().notice.friend_change_failed, error));
+                        problems::note("friend change", error);
+                        let copy = &self.copy().notice;
+                        self.show_error(match error {
+                            presence::PresenceError::Refused(404, _) => copy.friend_not_found,
+                            presence::PresenceError::Refused(409, _) => copy.friend_changed,
+                            presence::PresenceError::Refused(429, _) => copy.friend_limit,
+                            _ => copy.friend_change_failed,
+                        });
                     }
+                } else if let Some(error) = &self.friend_sync.error {
+                    problems::note("friends", error);
                 }
             }
             None => {}
@@ -912,6 +925,7 @@ impl Orange {
                     return;
                 }
                 Some(Err(error)) => {
+                    problems::note("presence", &error);
                     self.presence_error = Some(error);
                     self.presence_due = completed_at + presence::INTERVAL;
                 }
@@ -1041,17 +1055,17 @@ impl Orange {
         sound::set_interface_sounds(preferences.audio_haptics);
         sound::prepare();
         let copy = locale.catalog();
+        if let Some(error) = &session_error {
+            problems::note("load session", format_args!("{error:#}"));
+        }
+        if let Some(error) = &preference_error {
+            problems::note("load preferences", format_args!("{error:#}"));
+        }
         let startup_error = match (session_error, preference_error) {
-            (Some(session_error), Some(preference_error)) => Some(i18n::fill2(
-                copy.notice.load_both,
-                session_error,
-                preference_error,
-            )),
-            (Some(error), None) => Some(i18n::fill(copy.notice.load_session, error)),
-            (None, Some(error)) => Some(i18n::fill(copy.notice.load_preferences, error)),
-            (None, None) => {
-                update::take_recent_failure().then(|| copy.notice.update_not_applied.to_string())
-            }
+            (Some(_), Some(_)) => Some(copy.notice.load_both),
+            (Some(_), None) => Some(copy.notice.load_session),
+            (None, Some(_)) => Some(copy.notice.load_preferences),
+            (None, None) => update::take_recent_failure().then_some(copy.notice.update_not_applied),
         };
         let mut avatar_job = AvatarJobs::default();
         avatar_job.request(session.as_ref().and_then(|s| s.avatar_url.clone()));
@@ -1084,7 +1098,7 @@ impl Orange {
             watches: Vec::new(),
             logging_in: None,
             notice: startup_error.map(|text| Notice {
-                text,
+                text: text.into(),
                 kind: NoticeKind::Failure,
                 expires_at: Instant::now() + Duration::from_secs(4),
             }),
@@ -1206,7 +1220,8 @@ impl Orange {
                 .and_then(|host| host.status.lock().ok())
                 .and_then(|status| status.error.clone());
             if let Some(error) = host_error {
-                self.show_error(copy.child_error(&error));
+                problems::note("host", &error);
+                self.show_error(copy.child_error(&error, copy.notice.stopped_unexpectedly));
             }
             self.host = None;
             self.active_target = None;
@@ -1315,10 +1330,8 @@ impl Orange {
             return;
         };
         if let Err(error) = supervisor::open_directory(&directory) {
-            self.show_error(i18n::fill(
-                self.copy().notice.diagnostics_open_failed,
-                error,
-            ));
+            problems::note("open diagnostics", format_args!("{error:#}"));
+            self.show_error(self.copy().notice.diagnostics_open_failed);
         }
     }
 
@@ -1497,7 +1510,8 @@ impl Orange {
             locale: Some(self.locale),
         };
         if let Err(error) = session::save_preferences(&preferences) {
-            self.show_error(i18n::fill(self.copy().notice.save_preferences, error));
+            problems::note("save preferences", format_args!("{error:#}"));
+            self.show_error(self.copy().notice.save_preferences);
             return false;
         }
         true
@@ -1505,7 +1519,8 @@ impl Orange {
 
     fn sign_out(&mut self, destination: Option<Screen>) {
         if let Err(error) = session::clear() {
-            self.show_error(i18n::fill(self.copy().notice.sign_out_failed, error));
+            problems::note("sign out", format_args!("{error:#}"));
+            self.show_error(self.copy().notice.sign_out_failed);
             return;
         }
         // Children authenticate once at startup. Keeping them across signout
@@ -1581,7 +1596,8 @@ impl Orange {
                     }
                 }
                 PickerEvent::Failed(error) => {
-                    self.show_error(i18n::fill(self.copy().notice.picker_failed, error));
+                    problems::note("list windows", error);
+                    self.show_error(self.copy().notice.picker_failed);
                     changed = true;
                 }
             }
@@ -1598,7 +1614,10 @@ impl Orange {
         self.clear_error();
         match supervisor::start_login(&self.server) {
             Ok(attempt) => self.logging_in = Some(attempt),
-            Err(err) => self.show_error(i18n::fill(self.copy().notice.login_failed, err)),
+            Err(error) => {
+                problems::note("start login", format_args!("{error:#}"));
+                self.show_error(self.copy().notice.login_failed);
+            }
         }
     }
 
@@ -1664,7 +1683,10 @@ impl Orange {
                 self.cursor_choices.clear();
                 self.clear_error();
             }
-            Err(err) => self.show_error(i18n::fill(self.copy().notice.stream_start_failed, err)),
+            Err(error) => {
+                problems::note("start host", format_args!("{error:#}"));
+                self.show_error(self.copy().notice.stream_start_failed);
+            }
         }
     }
 
@@ -1729,14 +1751,16 @@ impl Orange {
                 watch_ended = true;
                 continue;
             }
-            if status.error.is_some() {
+            if let Some(error) = &status.error {
+                problems::note("watch", error);
                 let error = if watch.retried_after_initial_ice_failure
                     && Self::initial_ice_failure_retry_eligible(&status)
                 {
                     self.copy().notice.watch_retry_failed.to_string()
                 } else {
-                    self.copy()
-                        .child_error(status.error.as_deref().unwrap_or_default())
+                    let copy = self.copy();
+                    copy.child_error(error, copy.notice.stopped_unexpectedly)
+                        .to_string()
                 };
                 watch_error = Some(error);
             }
@@ -1815,7 +1839,10 @@ impl Orange {
                 // media path actually connects.
                 sound::interact(sound::UiCue::Confirm);
             }
-            Err(err) => self.show_error(i18n::fill(self.copy().notice.watch_start_failed, err)),
+            Err(error) => {
+                problems::note("start watch", format_args!("{error:#}"));
+                self.show_error(self.copy().notice.watch_start_failed);
+            }
         }
     }
 

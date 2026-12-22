@@ -276,8 +276,18 @@ pub(crate) enum PresenceError {
     SignedOut,
     /// The relay predates what was asked of it.
     Outdated,
+    /// The relay answered and would not do it: its status and its own words.
+    Refused(u16, String),
     /// Anything else: no route, TLS, timeout, a 500, malformed JSON.
     Unreachable(String),
+}
+
+impl PresenceError {
+    /// A failed request, for the log: every cause, without the URL. "error
+    /// sending request" alone says nothing, and the URL lists friend ids.
+    pub(crate) fn transport(error: reqwest::Error) -> Self {
+        Self::Unreachable(format!("{:#}", anyhow::Error::from(error.without_url())))
+    }
 }
 
 impl std::fmt::Display for PresenceError {
@@ -285,6 +295,7 @@ impl std::fmt::Display for PresenceError {
         match self {
             PresenceError::SignedOut => write!(f, "the relay no longer knows this session"),
             PresenceError::Outdated => write!(f, "the relay needs an update"),
+            PresenceError::Refused(status, detail) => write!(f, "{status}: {detail}"),
             PresenceError::Unreachable(detail) => write!(f, "{detail}"),
         }
     }
@@ -308,7 +319,7 @@ async fn fetch(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
+        .map_err(PresenceError::transport)?;
 
     // Checked before `error_for_status`, which flattens every HTTP failure into
     // one message and loses the only distinction the user can act on.
@@ -317,14 +328,10 @@ async fn fetch(
     }
     let mut response = response
         .error_for_status()
-        .map_err(|error| PresenceError::Unreachable(error.to_string()))?;
+        .map_err(PresenceError::transport)?;
 
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| PresenceError::Unreachable(error.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(PresenceError::transport)? {
         if chunk.len() > RESPONSE_MAX_BYTES - body.len() {
             return Err(PresenceError::Unreachable(
                 "presence response is too large".into(),
@@ -554,7 +561,12 @@ mod tests {
             client.poll(&url, "secret", &[], None, cancelled)
         };
         assert_eq!(request(), Err(PresenceError::SignedOut));
-        assert!(matches!(request(), Err(PresenceError::Unreachable(_))));
+        // The URL is left out: this text is logged, and it lists friend ids.
+        assert!(matches!(
+            request(),
+            Err(PresenceError::Unreachable(detail))
+                if detail.contains("503") && !detail.contains("127.0.0.1")
+        ));
         assert_eq!(
             request(),
             Err(PresenceError::Unreachable(

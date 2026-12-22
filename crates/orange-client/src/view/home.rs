@@ -829,10 +829,10 @@ impl Orange {
                                             this.copy().home.friend_code_copied,
                                         );
                                     }
-                                    Some(Err(error)) => this.show_error(crate::i18n::fill(
-                                        this.copy().notice.copy_code_failed,
-                                        error,
-                                    )),
+                                    Some(Err(error)) => {
+                                        crate::problems::note("friend code", error);
+                                        this.show_error(this.copy().notice.copy_code_failed);
+                                    }
                                     None => this.show_error(this.copy().notice.sign_in_share_code),
                                 }
                                 cx.notify();
@@ -1003,43 +1003,48 @@ impl Orange {
                         .into_any_element(),
                 )
             })
-            .children(self.friend_sync.error.clone().map(|error| {
-                let (title, detail) = match error {
+            .children(self.friend_sync.error.as_ref().and_then(|error| {
+                let (title, advice) = match error {
                     PresenceError::SignedOut => (copy.home.sign_in_again_sync, None),
                     PresenceError::Outdated => (copy.home.relay_outdated, None),
-                    PresenceError::Unreachable(detail) => {
-                        (copy.home.could_not_reach_relay, Some(detail))
-                    }
+                    PresenceError::Unreachable(_) => (
+                        copy.home.could_not_reach_relay,
+                        Some(copy.home.relay_retrying),
+                    ),
+                    // The relay answered, so there is nothing to retry. The
+                    // notice about the change says what was wrong with it.
+                    PresenceError::Refused(..) => return None,
                 };
-                card()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .py_2()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w(px(0.0))
-                            .child(label(title, DANGER).text_xs())
-                            .children(
-                                detail.map(|detail| label(detail, FAINT).text_xs().one_line()),
-                            ),
-                    )
-                    .child(row_action("retry-friends", copy.home.retry).on_activate(
-                        cx,
-                        None,
-                        |this, _, _, cx| {
-                            if matches!(this.friend_sync.error, Some(PresenceError::SignedOut)) {
-                                this.begin_sign_in();
-                            } else {
-                                this.friend_sync.refresh();
-                            }
-                            cx.notify();
-                        },
-                    ))
+                Some(
+                    card()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .py_2()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w(px(0.0))
+                                .child(label(title, DANGER).text_xs())
+                                .children(advice.map(|advice| label(advice, MUTED).text_xs())),
+                        )
+                        .child(row_action("retry-friends", copy.home.retry).on_activate(
+                            cx,
+                            None,
+                            |this, _, _, cx| {
+                                if matches!(this.friend_sync.error, Some(PresenceError::SignedOut))
+                                {
+                                    this.begin_sign_in();
+                                } else {
+                                    this.friend_sync.refresh();
+                                }
+                                cx.notify();
+                            },
+                        )),
+                )
             }))
             .children(if self.requests_open { None } else { offer })
             .child(if self.requests_open {
@@ -1086,7 +1091,7 @@ impl Orange {
                     // The card above already says so, and can retry.
                     .children(
                         self.presence_error
-                            .clone()
+                            .as_ref()
                             .filter(|_| self.friend_sync.error.is_none())
                             .map(|error| match error {
                                 // The relay answered; it simply does not know this
@@ -1126,12 +1131,12 @@ impl Orange {
                                             },
                                         ),
                                     ),
-                                error => card()
+                                _ => card()
                                     .py_2()
                                     .gap_0()
                                     .flex_shrink_0()
                                     .child(label(copy.home.could_not_reach_relay, DANGER).text_xs())
-                                    .child(label(error.to_string(), FAINT).text_xs().one_line()),
+                                    .child(label(copy.home.relay_retrying, MUTED).text_xs()),
                             }),
                     )
                     .child(

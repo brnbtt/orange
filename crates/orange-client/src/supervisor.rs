@@ -9,7 +9,8 @@
 //! Communication is one-way and line-based: we read the child's stdout and
 //! look for the handful of things the UI needs to know.
 
-use crate::i18n::{fill, Catalog};
+use crate::i18n::Catalog;
+use crate::problems;
 use crate::session::Friend;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -454,16 +455,19 @@ impl LoginAttempt {
                     .lock()
                     .map(|reason| reason.clone())
                     .unwrap_or_default();
-                Some(if !reason.is_empty() {
-                    copy.child_error(&reason)
-                } else if status.success() {
-                    copy.notice.login_cancelled.to_string()
+                let text = if reason.is_empty() && status.success() {
+                    copy.notice.login_cancelled
                 } else {
-                    fill(copy.notice.login_failed, status)
-                })
+                    problems::note("login", format_args!("{status}: {reason}"));
+                    copy.child_error(&reason, copy.notice.login_failed)
+                };
+                Some(text.into())
             }
             Ok(None) => None,
-            Err(error) => Some(fill(copy.notice.login_failed, error)),
+            Err(error) => {
+                problems::note("login", error);
+                Some(copy.notice.login_failed.into())
+            }
         }
     }
 

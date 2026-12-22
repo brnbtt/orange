@@ -161,6 +161,7 @@ pub struct Home {
     pub signed_out: &'static str,
     pub relay_restarted: &'static str,
     pub could_not_reach_relay: &'static str,
+    pub relay_retrying: &'static str,
     pub relay_outdated: &'static str,
     pub of_streaming: &'static str,
     pub open_watcher: &'static str,
@@ -375,6 +376,10 @@ pub struct Notice {
     pub request_cancelled: &'static str,
     pub friend_removed: &'static str,
     pub friend_change_failed: &'static str,
+    pub friend_not_found: &'static str,
+    pub friend_changed: &'static str,
+    pub friend_limit: &'static str,
+    pub relay_unreachable: &'static str,
     pub load_session: &'static str,
     pub load_preferences: &'static str,
     pub load_both: &'static str,
@@ -503,25 +508,24 @@ impl Catalog {
     /// Say what a host, watch or login child reported, in the UI's language.
     ///
     /// The child prints anyhow's `Error: ...` in English, and that line used to
-    /// be the toast. The outcomes an ordinary session can reach are translated;
-    /// anything else keeps its text, which is the only clue there is.
-    pub fn child_error(&self, message: &str) -> String {
+    /// be the toast. The outcomes an ordinary session can reach have their own
+    /// words; anything else gets `otherwise`, and its text goes to the log.
+    pub fn child_error(&self, message: &str, otherwise: &'static str) -> &'static str {
         let message = message.trim();
         let message = message.strip_prefix("Error: ").unwrap_or(message);
         if message.starts_with("no stream with code") {
-            self.notice.stream_not_found.into()
-        } else if message == "could not reach the relay" {
-            self.home.could_not_reach_relay.into()
+            self.notice.stream_not_found
+        } else if message == "could not reach the relay" || message.starts_with("IO error") {
+            // The second is how the signalling socket words the same thing.
+            self.notice.relay_unreachable
         } else if message == "stream is full" {
-            self.notice.stream_full.into()
+            self.notice.stream_full
         } else if message == "the shared window was closed" {
-            self.notice.source_closed.into()
+            self.notice.source_closed
         } else if message == "login timed out" || message == "login attempt expired" {
-            self.notice.login_timed_out.into()
-        } else if message.starts_with("Orange exited with") {
-            self.notice.stopped_unexpectedly.into()
+            self.notice.login_timed_out
         } else {
-            message.into()
+            otherwise
         }
     }
 
@@ -643,9 +647,39 @@ mod tests {
                     copy.notice.source_closed,
                 ),
                 ("Error: login timed out", copy.notice.login_timed_out),
-                ("Error: something new", "something new"),
+                (
+                    "Error: IO error: No such host is known. (os error 11001)",
+                    copy.notice.relay_unreachable,
+                ),
+                // Never the text itself: it is English and may name a file.
+                ("Error: read session C:\\Users\\me", "fallback"),
             ] {
-                assert_eq!(copy.child_error(line), expected, "{locale:?}");
+                assert_eq!(copy.child_error(line, "fallback"), expected, "{locale:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn failure_notices_have_nowhere_to_splice_a_raw_error() {
+        // "Could not save preferences: {}" put an English system message, a
+        // path or a URL carrying friend ids in front of the user.
+        for locale in Locale::ALL {
+            let notice = &locale.catalog().notice;
+            for text in [
+                notice.friend_change_failed,
+                notice.load_session,
+                notice.load_preferences,
+                notice.load_both,
+                notice.diagnostics_open_failed,
+                notice.copy_code_failed,
+                notice.save_preferences,
+                notice.sign_out_failed,
+                notice.login_failed,
+                notice.picker_failed,
+                notice.stream_start_failed,
+                notice.watch_start_failed,
+            ] {
+                assert!(!text.contains("{}"), "{locale:?}: {text}");
             }
         }
     }
