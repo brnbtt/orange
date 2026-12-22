@@ -2,6 +2,7 @@
 
 mod audio_scope;
 mod auth;
+mod capture_interval;
 mod connection;
 mod encoder_characterization;
 mod firewall;

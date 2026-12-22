@@ -141,6 +141,7 @@ animation gate as the grid and logo aura.
 | --- | --- |
 | `crates/orange/src/main.rs` | CLI schema and dispatch for list, record, loopback, serve, login/logout, host/watch, preview; timed pipeline shutdown |
 | `crates/orange/src/pipeline.rs` | Codec mapping, zero-copy encoder compatibility selection, capture/audio chains, encoded size following the captured shape, encoder settings, record pipeline |
+| `crates/orange/src/capture_interval.rs` | Lifts Windows 11 24H2's default limit of about 60 captured frames a second by setting `MinUpdateInterval` on GStreamer's capture session, which does not expose it |
 | `crates/orange/src/peer.rs` | Peer facade and shared signalling/WebRTC helpers, STUN setting, bus and connection-state reporting |
 | `crates/orange/src/peer/host.rs` | Host session, shared capture/audio tees, viewer map, idle redraw, keyframe cadence, signal loop, final teardown |
 | `crates/orange/src/peer/host_branch.rs` | Per-viewer WebRTC branches, request-pad ownership, offer creation, startup keyframes, blocked branch removal worker |

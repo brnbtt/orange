@@ -438,6 +438,14 @@ pub(crate) fn build_encode_chain(settings: &CaptureSettings) -> String {
 /// Build the capture chain with its encoder configured and its encoded size
 /// following the captured source. Returns the bin and its encoder.
 pub fn build_capture_bin(settings: &CaptureSettings) -> Result<(gst::Bin, gst::Element)> {
+    if let Err(reason) = crate::capture_interval::request(settings.hwnd, settings.fps) {
+        // Windows before 11 24H2 has no interval to set and no cap to lift.
+        crate::media_diagnostics::emit_diagnostic(
+            "capture-interval",
+            "host",
+            serde_json::json!({ "unavailable": reason }),
+        );
+    }
     let capture = gst::parse::bin_from_description(&build_capture_chain(settings), true)
         .context("failed to build capture chain")?;
     let encoder = configure_capture_bin(&capture, settings)?;
