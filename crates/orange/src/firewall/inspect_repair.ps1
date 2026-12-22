@@ -102,6 +102,16 @@ function Get-OrangeProfileNames {
     return $names
 }
 
+function Get-OrangeCimProfileNames {
+    param([int]$Profile)
+    # NetSecurity reports a rule that applies to every profile as Any = 0,
+    # while COM reports the same rule with every bit set. Reading 0 as a mask
+    # made such a rule look like it applied nowhere: the scan offered a repair
+    # that then skipped the rule, and a Group Policy block went unnoticed.
+    if ($Profile -eq 0) { return @($Script:OrangeProfileBits.Keys) }
+    return Get-OrangeProfileNames -Bitmask $Profile
+}
+
 function Get-OrangeActiveProfiles {
     param($Fw)
     # `CurrentProfileTypes` is the same value the Firewall control panel and
@@ -241,7 +251,7 @@ function Test-OrangeAnyManagedOrigin {
         foreach ($r in $rules) {
             if (([string]$r.Direction) -ne 'Inbound' -or ([string]$r.Action) -ne 'Block') { continue }
             if ($r.Enabled -ne 'True' -and $r.Enabled -ne $true) { continue }
-            $ruleProfiles = @(Get-OrangeProfileNames -Bitmask ([int]$r.Profile))
+            $ruleProfiles = @(Get-OrangeCimProfileNames -Profile ([int]$r.Profile))
             if (-not ($ruleProfiles | Where-Object { $_ -in $ActiveProfiles })) { continue }
             if (([string]$r.PolicyStoreSourceType) -ne 'Local') { return $true }
         }
@@ -451,7 +461,7 @@ function Repair-OrangeAppBlocks {
         }
         if (-not $eligible) { continue }
 
-        $ruleProfiles = @(Get-OrangeProfileNames -Bitmask ([int]$rule.Profile))
+        $ruleProfiles = @(Get-OrangeCimProfileNames -Profile ([int]$rule.Profile))
         if (-not ($ruleProfiles | Where-Object { $_ -in $ActiveProfiles })) { continue }
         $remainder = @($ruleProfiles | Where-Object { $_ -notin $ActiveProfiles })
         if (-not (Test-OrangeRequesterAlive -RequesterPid $RequesterPid)) { return $true }
@@ -485,7 +495,7 @@ function Add-OrangeAppAllow {
         }
 
         $wasEnabled = ($existing.Enabled -eq 'True' -or $existing.Enabled -eq $true)
-        $existingProfiles = @(Get-OrangeProfileNames -Bitmask ([int]$existing.Profile))
+        $existingProfiles = @(Get-OrangeCimProfileNames -Profile ([int]$existing.Profile))
         # A disabled rule's old profile scope was never active-verified by
         # this run: reactivating it must not silently resurrect scope beyond
         # what is active right now. An already-enabled rule only ever widens.

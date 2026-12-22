@@ -13,12 +13,13 @@ use gstreamer as gst;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::connection::{ConnectionEvent, ConnectionFailure as ViewerConnectionFailure};
 use crate::media_diagnostics::emit_diagnostic;
 use crate::network_diagnostics::{classify_candidate, IceAction, IceDirection, IceEventTracker};
-use orange_signal::Signal;
+use orange_signal::{connect, Signal, SignalClient};
 
 mod host;
 mod host_branch;
@@ -30,6 +31,40 @@ pub(crate) use watch::run_watch;
 /// Public STUN lets peers discover their external address. Without it, two
 /// machines behind different routers will never find each other.
 pub(crate) const STUN: &str = "stun://stun.l.google.com:19302";
+
+/// The relay closing the socket is never how a session normally ends: a host
+/// that stops is announced to its viewers first. Ending without an error made
+/// the client treat it as the person stopping, so sharing or watching simply
+/// disappeared with no explanation.
+const SIGNALLING_LOST: &str = "lost the connection to the Orange service, so the stream ended";
+
+/// How long the relay may take over each step before it owes an answer:
+/// completing the connection, then opening or joining a room.
+///
+/// A relay that accepted the connection and said nothing left a viewer on
+/// "Joining room" and a host without a code for good. The slow part of a real
+/// answer is the sign-in it checks first: the session read may take 15 seconds
+/// against its storage, and removing an expired session another 15, before the
+/// request behind it is handled. Forty-five seconds leaves room on top of that
+/// for a poor link, so storage trouble alone cannot end a working request.
+const RELAY_ANSWER_LIMIT: Duration = Duration::from_secs(45);
+const RELAY_SILENT: &str =
+    "the Orange service did not answer in time; check your connection and try again";
+
+async fn connect_to_relay(url: &str, limit: Duration) -> Result<SignalClient> {
+    match tokio::time::timeout(limit, connect(url)).await {
+        Ok(connected) => connected,
+        Err(_) => anyhow::bail!(RELAY_SILENT),
+    }
+}
+
+/// Resolves at `deadline`, or never without one.
+async fn overdue(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
 
 struct PipelineError {
     source: String,
@@ -134,12 +169,6 @@ fn watch_bus(
     Ok((errors, receiver))
 }
 
-/// Log ICE and DTLS state transitions.
-///
-/// Without this, a failed connection is indistinguishable from a working one:
-/// `pad-added` fires when the transceiver is created, which happens whether or
-/// not any media ever arrives. The states below are the difference between
-/// "negotiated" and "actually connected".
 type ConnectionFailureHandler = Arc<dyn Fn(String) + Send + Sync>;
 type ConnectionReadyHandler = Arc<dyn Fn() + Send + Sync>;
 
@@ -183,6 +212,12 @@ fn peer_connection_event(state: gst_webrtc::WebRTCPeerConnectionState) -> Option
     }
 }
 
+/// Log ICE and DTLS state transitions.
+///
+/// Without this, a failed connection is indistinguishable from a working one:
+/// `pad-added` fires when the transceiver is created, which happens whether or
+/// not any media ever arrives. These states are the difference between
+/// "negotiated" and "actually connected".
 fn watch_connection(
     bin: &gst::Element,
     label: String,
@@ -364,9 +399,83 @@ fn parse_sdp(kind: &str, sdp: &str) -> Result<gst_webrtc::WebRTCSessionDescripti
     Ok(gst_webrtc::WebRTCSessionDescription::new(sdp_type, msg))
 }
 
+/// A local relay on its own runtime, so a test can take it away mid-session.
+#[cfg(test)]
+fn test_relay() -> (String, tokio::runtime::Runtime) {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let relay = tokio::runtime::Runtime::new().unwrap();
+    relay.spawn(async move { orange_signal::serve(&address.to_string()).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::net::TcpStream::connect(address).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the test relay never listened"
+        );
+    }
+    (format!("ws://{address}/ws"), relay)
+}
+
+/// A relay that completes the WebSocket handshake and then never hears the
+/// client, so nothing it asks for is ever answered.
+#[cfg(test)]
+fn silent_relay() -> (String, tokio::runtime::Runtime) {
+    use tokio::io::{copy, sink, AsyncReadExt, AsyncWriteExt};
+
+    let (url, runtime) = test_relay();
+    let relay = url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/ws")
+        .to_string();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = client.into_split();
+                let upstream = tokio::net::TcpStream::connect(relay).await.unwrap();
+                let (mut from_relay, mut to_relay) = upstream.into_split();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(from_client.read_u8().await.unwrap());
+                }
+                to_relay.write_all(&request).await.unwrap();
+                let mut discarded = sink();
+                let _ = tokio::join!(
+                    copy(&mut from_relay, &mut to_client),
+                    copy(&mut from_client, &mut discarded),
+                );
+            });
+        }
+    });
+    (format!("ws://{address}/ws"), runtime)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_relay_that_never_finishes_connecting_is_given_up_on() {
+        // The connection was accepted, so no operating system timeout applied
+        // and both the host and the viewer waited on the handshake for good.
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", relay.local_addr().unwrap());
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_to_relay(&url, Duration::from_millis(200)),
+        )
+        .await
+        .expect("the handshake was not bounded");
+
+        assert!(result.err().unwrap().to_string().contains(RELAY_SILENT));
+    }
     use crate::connection::{ConnectionEvent, ConnectionFailure as ViewerConnectionFailure};
 
     #[test]

@@ -18,13 +18,14 @@ use crate::pipeline::{
 };
 use crate::targets::{self, CaptureTarget};
 use crate::webrtc::audio_rtp_caps;
-use orange_signal::{connect, Signal};
+use orange_signal::Signal;
 
 use super::host_branch::{
     add_viewer, force_key_unit, next_diagnostic_role, ViewerBranch, ViewerTeardown,
 };
 use super::{
-    add_remote_candidate, check_promise_reply, combine_session_and_cleanup, parse_sdp, watch_bus,
+    add_remote_candidate, check_promise_reply, combine_session_and_cleanup, connect_to_relay,
+    overdue, parse_sdp, watch_bus, RELAY_ANSWER_LIMIT, RELAY_SILENT, SIGNALLING_LOST,
 };
 
 const IDLE_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
@@ -70,6 +71,18 @@ fn handle_host_diagnostic_signal(signal: &Signal) {
     );
 }
 
+/// The viewer whose elements posted a pipeline error, from its source path.
+///
+/// `add_viewer` names the branch `viewer-<peer>` and the elements feeding it
+/// `viewer-<peer>-...`; relay peer ids are hexadecimal, so the first dash ends
+/// the id.
+fn viewer_in_error_source(source: &str) -> Option<&str> {
+    source.split('/').find_map(|segment| {
+        let name = segment.split_once(':')?.1.strip_prefix("viewer-")?;
+        Some(name.split_once('-').map_or(name, |(peer, _)| peer))
+    })
+}
+
 async fn wait_for_last_viewer_teardown(
     teardown: &ViewerTeardown,
     remaining_viewers: usize,
@@ -94,8 +107,17 @@ pub(crate) async fn run_host(
     url: &str,
     visible_to: Vec<String>,
 ) -> Result<()> {
+    run_host_with_relay_limit(settings, url, visible_to, RELAY_ANSWER_LIMIT).await
+}
+
+async fn run_host_with_relay_limit(
+    settings: &CaptureSettings,
+    url: &str,
+    visible_to: Vec<String>,
+    relay_limit: Duration,
+) -> Result<()> {
     check_elements(settings)?;
-    let mut client = connect(url).await?;
+    let mut client = connect_to_relay(url, relay_limit).await?;
 
     // Identity is optional: without it viewers show up as opaque ids.
     if let Some(session) = crate::auth::load_session()? {
@@ -104,6 +126,7 @@ pub(crate) async fn run_host(
         })?;
     }
     client.outgoing.send(Signal::Host { visible_to })?;
+    let mut room_deadline = Some(tokio::time::Instant::now() + relay_limit);
 
     // --- pipeline ---------------------------------------------------------
     let pipeline = gst::Pipeline::new();
@@ -201,12 +224,14 @@ pub(crate) async fn run_host(
             loop {
                 let signal = tokio::select! {
                     Some(error) = bus_errors.recv() => {
-                        if let Some(peer) = viewers
-                            .keys()
-                            .find(|peer| error.source.contains(&format!("viewer-{peer}")))
-                            .cloned()
-                        {
-                            let _ = viewer_failures.send((peer, error.message));
+                        if let Some(peer) = viewer_in_error_source(&error.source) {
+                            // A viewer can leave between posting an error and
+                            // the host reading it. That error still belongs to
+                            // the viewer; treating it as the host's own ended
+                            // the stream for everyone else.
+                            if viewers.contains_key(peer) {
+                                let _ = viewer_failures.send((peer.to_string(), error.message));
+                            }
                             continue;
                         }
                         if error.source.contains("stream-capture") {
@@ -231,10 +256,20 @@ pub(crate) async fn run_host(
                             match follower.poll(&windows, alive, Instant::now()) {
                                 Follow::Stay => {}
                                 Follow::Switch(window) => {
-                                    follow_window(&pipeline, &window, &mut audio_scope)?;
                                     shared_hwnd = window.hwnd;
                                     retargeted_at = Some(Instant::now());
-                                    if !viewers.is_empty() {
+                                    if let Err(error) =
+                                        follow_window(&pipeline, &window, &mut audio_scope)
+                                    {
+                                        // The window can close between being
+                                        // listed and being captured. That is
+                                        // the same loss the follower already
+                                        // waits out, not a broken capture.
+                                        if targets::window_exists(window.hwnd) {
+                                            return Err(error);
+                                        }
+                                        eprintln!("[host] the next window closed before it could be shared: {error:#}");
+                                    } else if !viewers.is_empty() {
                                         targets::request_redraw(shared_hwnd);
                                     }
                                 }
@@ -304,16 +339,25 @@ pub(crate) async fn run_host(
                                 "[host] {label} left ({} remaining)",
                                 viewers.len()
                             );
+                            eprintln!("[host] viewer {peer} negotiation failed: {error}");
                         }
-                        eprintln!("[host] viewer {peer} negotiation failed: {error}");
                         continue;
                     }
                     signal = client.incoming.recv() => signal,
+                    // The answer can be waiting already: starting the graph may
+                    // outlast the limit, and select picks among ready branches.
+                    () = overdue(room_deadline) => match client.incoming.try_recv() {
+                        Ok(signal) => Some(signal),
+                        Err(_) => anyhow::bail!(RELAY_SILENT),
+                    },
                 };
-                let Some(signal) = signal else { break };
+                let Some(signal) = signal else {
+                    anyhow::bail!(SIGNALLING_LOST)
+                };
                 handle_host_diagnostic_signal(&signal);
                 match signal {
                     Signal::Hosting { code, .. } => {
+                        room_deadline = None;
                         println!("\n  Share this code:  {code}\n");
                         println!("  Viewers run:  orange watch --code {code}\n");
                     }
@@ -421,7 +465,6 @@ pub(crate) async fn run_host(
                     _ => {}
                 }
             }
-            Ok(())
         }
         .await;
 
@@ -485,7 +528,6 @@ fn follow_window(
     Ok(())
 }
 
-/// Attach a new viewer branch to the running pipeline and start negotiating.
 /// Build the audio capture chain and return its tee, so each viewer can take
 /// a branch from it.
 fn build_audio_tee(pipeline: &gst::Pipeline, scope: AudioScope) -> Result<gst::Element> {
@@ -566,6 +608,103 @@ mod tests {
 
         assert_eq!(survivor_state, gst::State::Playing);
         assert_eq!(idle_state, gst::State::Playing);
+    }
+
+    #[test]
+    fn an_error_from_a_viewer_is_attributed_even_after_that_viewer_left() {
+        // Attribution used to search the current viewers, so an error read just
+        // after its viewer left matched nobody and ended the host's session.
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let viewer = gst::ElementFactory::make("bin")
+            .name("viewer-00c0ffee")
+            .build()
+            .unwrap();
+        let inner = gst::ElementFactory::make("identity").build().unwrap();
+        viewer
+            .dynamic_cast_ref::<gst::Bin>()
+            .unwrap()
+            .add(&inner)
+            .unwrap();
+        let queue = gst::ElementFactory::make("queue")
+            .name("viewer-00c0ffee-queue0")
+            .build()
+            .unwrap();
+        let capture = gst::ElementFactory::make("identity")
+            .name("stream-capture")
+            .build()
+            .unwrap();
+        pipeline.add_many([&viewer, &queue, &capture]).unwrap();
+
+        for element in [&viewer, &inner, &queue] {
+            assert_eq!(
+                viewer_in_error_source(&element.path_string()),
+                Some("00c0ffee"),
+                "{}",
+                element.path_string()
+            );
+        }
+        assert_eq!(viewer_in_error_source(&capture.path_string()), None);
+        assert_eq!(viewer_in_error_source(""), None);
+    }
+
+    #[test]
+    fn a_relay_that_never_opens_a_room_ends_the_host_with_a_reason() {
+        // The host stayed up without a code to share and without an error.
+        if crate::test_support::run_in_bounded_subprocess(
+            "ORANGE_TEST_HOST_RELAY_SILENT_CHILD",
+            "peer::host::tests::a_relay_that_never_opens_a_room_ends_the_host_with_a_reason",
+        ) {
+            return;
+        }
+        gst::init().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        // This child runs only this test, so nothing else reads the variable.
+        std::env::set_var("APPDATA", profile.path());
+        let (url, _relay) = crate::peer::silent_relay();
+        let limit = Duration::from_millis(500);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = Instant::now();
+        let result = runtime.block_on(run_host_with_relay_limit(
+            &CaptureSettings::default(),
+            &url,
+            Vec::new(),
+            limit,
+        ));
+
+        assert!(result.unwrap_err().to_string().contains(RELAY_SILENT));
+        assert!(started.elapsed() >= limit);
+    }
+
+    #[test]
+    fn a_lost_relay_is_reported_to_the_host_instead_of_ending_quietly() {
+        // A relay restart ended the host with exit code 0 and no message, so
+        // sharing stopped without the client having anything to show.
+        if crate::test_support::run_in_bounded_subprocess(
+            "ORANGE_TEST_HOST_RELAY_LOST_CHILD",
+            "peer::host::tests::a_lost_relay_is_reported_to_the_host_instead_of_ending_quietly",
+        ) {
+            return;
+        }
+        gst::init().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        // This child runs only this test, so nothing else reads the variable.
+        std::env::set_var("APPDATA", profile.path());
+        let (url, relay) = crate::peer::test_relay();
+        let settings = CaptureSettings::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(async {
+            let session = run_host(&settings, &url, Vec::new());
+            tokio::pin!(session);
+            tokio::select! {
+                result = &mut session => panic!("the host ended early: {result:?}"),
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            relay.shutdown_background();
+            session.await
+        });
+
+        assert!(result.unwrap_err().to_string().contains(SIGNALLING_LOST));
     }
 
     #[test]

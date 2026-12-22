@@ -549,7 +549,39 @@ function Test-RepairDoesNotWriteToAnEntirelyInactiveRule {
     Assert-True ($Script:MockCallLog.Count -eq 0) 'an entirely inactive rule must not receive even a no-op write'
 }
 
+function Test-RepairUnblocksTheActiveProfileOfAnAllProfilesRule {
+    # NetSecurity calls "every profile" 0. The repair read that as "no
+    # profile", skipped the rule the scan had just flagged, and failed.
+    Reset-OrangeMockState
+    $exe = 'C:\apps\orange.exe'
+    $fw = New-OrangeMockFwPolicy
+    Register-OrangeMockCimRuleForExe -Exe $exe -Rule (New-OrangeMockCimRule -Name 'any-profile-block' -Program $exe -Profile 0)
+    Repair-OrangeAppBlocks -Fw $fw -Exe $exe -ActiveProfiles @('Public') -RequesterPid $PID | Out-Null
+    $narrowed = $Script:MockCallLog | Where-Object { $_ -like 'Set:any-profile-block:Profile=Domain,Private:*' }
+    Assert-True ([bool]$narrowed) 'expected the block to be kept only on the inactive profiles'
+}
+
+function Test-ManagedOriginIsDetectedForAnAllProfilesBlockRule {
+    Reset-OrangeMockState
+    $exe = 'C:\apps\orange.exe'
+    Register-OrangeMockCimRuleForExe -Exe $exe -Rule (New-OrangeMockCimRule -Name 'gpo-any' -Program $exe -Profile 0 -PolicyStoreSourceType 'Gpo')
+    Assert-True (Test-OrangeAnyManagedOrigin -Exe $exe -ActiveProfiles @('Public')) 'an all-profiles gpo block must be managed'
+}
+
+function Test-AddAllowDoesNotNarrowAnAllProfilesAllowRule {
+    Reset-OrangeMockState
+    $exe = 'C:\apps\orange.exe'
+    $fw = New-OrangeMockFwPolicy
+    $name = New-OrangeRuleName -Exe $exe -Transport 'TCP'
+    New-OrangeMockCimRule -Name $name -Program $exe -Action 'Allow' -Profile 0 -Protocol 'TCP' | Out-Null
+    Add-OrangeAppAllow -Fw $fw -Exe $exe -ActiveProfiles @('Public') -RequesterPid $PID | Out-Null
+    Assert-True ((@($Script:MockCallLog | Where-Object { $_ -like "Set:$name*" })).Count -eq 0) 'an enabled all-profiles allow already covers the active one'
+}
+
 $scenarios = @(
+    'Test-RepairUnblocksTheActiveProfileOfAnAllProfilesRule',
+    'Test-ManagedOriginIsDetectedForAnAllProfilesBlockRule',
+    'Test-AddAllowDoesNotNarrowAnAllProfilesAllowRule',
     'Test-RepairDoesNotWriteToAnEntirelyInactiveRule',
     'Test-RuleWithoutCimProtocolPropertyDoesNotCrash',
     'Test-NoActiveProfileFailsClosedRatherThanAssumingPublic',

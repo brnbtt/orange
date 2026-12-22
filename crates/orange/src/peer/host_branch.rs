@@ -298,6 +298,11 @@ fn link_tee_branch(
     }
     let mut elements = vec![queue];
     elements.append(&mut payload);
+    // These sit beside the viewer's bin, not inside it. Carry its name so the
+    // host can tell an error in them from one in the shared capture.
+    for element in &elements {
+        element.set_property("name", format!("{}-{}", bin.name(), element.name()));
+    }
 
     let sink_pad = bin
         .request_pad_simple("sink_%u")

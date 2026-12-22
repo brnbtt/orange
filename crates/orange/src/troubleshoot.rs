@@ -335,7 +335,9 @@ fn decoder_result(probe: DecoderProbe) -> CheckResult {
         probe.presentation_ready(),
     ) {
         (true, true, true) => CheckStatus::Pass,
-        (false, false, _) => CheckStatus::Fail,
+        // Every codec is drawn through the same elements, so without them no
+        // stream can be shown whichever decoders are present.
+        (_, _, false) | (false, false, _) => CheckStatus::Fail,
         _ => CheckStatus::Inconclusive,
     };
 
@@ -1011,6 +1013,15 @@ mod tests {
         assert!(result.detail.contains("d3d11videosink"));
         assert!(result.detail.contains("Repair/update Orange"));
         assert!(result.detail.len() <= 240);
+    }
+
+    #[test]
+    fn a_missing_renderer_fails_even_when_every_decoder_is_present() {
+        // Both decoders were ready, so this was reported as inconclusive
+        // although no viewer window could have shown a picture.
+        let result = decoder_result(decoder_probe_with(&|factory| factory != "d3d11videosink"));
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert!(result.detail.contains("Render:missing"));
     }
 
     #[tokio::test]

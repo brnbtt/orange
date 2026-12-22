@@ -1393,6 +1393,11 @@ mod tests {
             "end-of-stream reached the viewer"
         );
 
+        // A window can also close between being listed and being captured. The
+        // host then waits for the next one, so the failed move must be reported
+        // and must leave the source able to start again.
+        assert!(retarget_capture(pipeline.upcast_ref(), game).is_err());
+
         retarget_capture(pipeline.upcast_ref(), client).unwrap();
         shows(client);
         drop(client_owner);
