@@ -23,7 +23,7 @@
   <div class="page-shell">
     <header class="site-header">
       <a class="brand" href="/" data-i18n-aria="nav.home" aria-label="Orange home"><img src="/logo.png" alt="" width="36" height="36"><span>ORANGE</span></a>
-      <nav aria-label="Main navigation">
+      <nav class="main-nav" data-i18n-aria="nav.main" aria-label="Main navigation">
         <div class="lang-switch" role="group" data-i18n-aria="nav.language" aria-label="Language">
           <button type="button" data-set-lang="en" aria-pressed="true">EN</button>
           <button type="button" data-set-lang="pt-BR" aria-pressed="false">PT</button>
@@ -130,7 +130,7 @@
 
       <section class="media-section" aria-labelledby="media-title">
         <div class="section-heading"><div><p class="eyebrow" data-i18n-html="media.eyebrow"><span>05</span> / Under the hood</p><h2 id="media-title" data-i18n-html="media.title">Your PC does<br>the streaming.</h2></div><p data-i18n="media.intro">The relay helps the PCs connect. Video and audio travel directly between them.</p></div>
-        <div class="signal-path" data-i18n-aria="media.pathLabel" aria-label="Media flow: capture, hardware encode, direct connection, native player">
+        <div class="signal-path" role="group" data-i18n-aria="media.pathLabel" aria-label="Media flow: capture, hardware encode, direct connection, native player">
           <div><span data-i18n="media.p1Label">01 / YOUR PC</span><strong data-i18n="media.p1Title">Capture</strong><p data-i18n="media.p1Body">Game, window, or display</p></div><span class="path-arrow" aria-hidden="true">→</span>
           <div><span data-i18n="media.p2Label">02 / YOUR GPU</span><strong data-i18n="media.p2Title">Encode once</strong><p data-i18n="media.p2Body">H.265 or H.264</p></div><span class="path-arrow" aria-hidden="true">→</span>
           <div><span data-i18n="media.p3Label">03 / WEBRTC</span><strong data-i18n="media.p3Title">Send directly</strong><p data-i18n="media.p3Body">One stream per viewer</p></div><span class="path-arrow" aria-hidden="true">→</span>
@@ -155,7 +155,7 @@
         <div class="download-action">
           <a class="button" data-download href="https://orangealpha0d8d5893e69a3.blob.core.windows.net/releases/orange-setup-1.0.0.exe" data-i18n="download.button">Download for Windows</a>
           <p id="release-status" class="fine-print" role="status" data-i18n="download.platforms">Windows 10 / 11 · 64-bit</p>
-          <p id="release-notes" class="release-notes"></p>
+          <p id="release-notes" class="release-notes" lang="en"></p>
           <noscript><p class="fine-print" data-i18n-html="download.noscript">JavaScript is off. These buttons download version <span data-fallback-version>1.0.0</span>, current when this page was published.</p></noscript>
         </div>
       </section>

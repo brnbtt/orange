@@ -10,6 +10,7 @@
       nav: {
         skip: 'Skip to content',
         home: 'Orange home',
+        main: 'Main navigation',
         language: 'Language',
         app: 'The app',
         watch: 'Watch',
@@ -158,6 +159,7 @@
       nav: {
         skip: 'Pular para o conteúdo',
         home: 'Página inicial do Orange',
+        main: 'Navegação principal',
         language: 'Idioma',
         app: 'O app',
         watch: 'Assistir',
@@ -221,7 +223,7 @@
         title: 'Adicione o time.<br>Sem precisar transmitir.',
         intro: 'Os dois entram com Discord. Use um código de amigo para enviar um pedido, ou um código de sala para entrar numa transmissão.',
         step1Title: 'Envie um pedido',
-        step1Body: 'Peça ao amigo o código pessoal e envie para você. Copie, clique em <strong>Adicionar amigo</strong>, confira o perfil e escolha <strong>Enviar pedido</strong>.',
+        step1Body: 'Peça ao amigo que copie o código pessoal dele e envie para você. Copie, clique em <strong>Adicionar amigo</strong>, confira o perfil e escolha <strong>Enviar pedido</strong>.',
         step1Open: 'Abrir a captura da confirmação de pedido em tamanho real',
         step1Alt: 'Orange mostrando o perfil de um jogador de demonstração após Adicionar amigo, com Enviar pedido e Dispensar.',
         step1Note: 'Adicionar amigo lê a área de transferência.',
@@ -351,6 +353,7 @@
     });
     window.orangeCopy = copy;
     window.orangeLocale = locale;
+    window.orangeReleaseStatus?.();
   }
 
   function set(locale) {
