@@ -354,6 +354,13 @@ d3d11screencapturesrc
 ```
 
 - The shared tee is after the parser: capture and hardware encode happen once.
+- Windows 11 24H2 and later deliver at most about 60 captured frames a second
+  unless the session asks for more, rounded up to a display refresh.
+  `capture_interval.rs` asks for half the stream's frame interval before the
+  source starts. Older Windows has no such limit and is left alone. The
+  `capture-interval` diagnostic records what was applied, and `encoder-gop`
+  records captured, encoded and requested frames, so a source that produced
+  fewer frames can be told from frames Orange dropped.
 - `--scale` is a ceiling, and the client passes the quality tier itself. The
   encoded size is the captured size fitted inside it with square pixels, even
   dimensions and no upscaling, and it follows the window when it is resized.
@@ -417,7 +424,7 @@ webrtcbin RTP pad
   -> overlaycomposition -> clocked d3d11videosink -> owned HWND
 
 webrtcbin OPUS pad
-  -> rtpopusdepay -> opusdec -> audioconvert -> audioresample
+  -> rtpopusdepay -> bounded compressed queue -> opusdec -> audioconvert -> audioresample
   -> volume -> wasapi2sink (fallback: wasapisink)
 ```
 
@@ -626,6 +633,11 @@ cargo build --locked --release --workspace --all-features
 # D3D presentation, 60/120 fps, and two WebRTC peers including high-bitrate H.265.
 cargo test --locked -p orange delayed_audio_is_audible -- --ignored --nocapture --test-threads=1
 cargo test --locked -p orange webrtc_audio_is_audible -- --ignored --nocapture --test-threads=1
+
+# Viewer delay given back after a stall (a quiet 40 second tone), and capture at the
+# requested rate (needs a display above 120 Hz and Windows 11 24H2).
+cargo test --locked -p orange delay_from_a_stall -- --ignored --nocapture --test-threads=1
+cargo test --locked -p orange capture_reaches_the_requested_rate -- --ignored --nocapture --test-threads=1
 
 # Overlay acceptance: screen-captured D3D11 hover pixels and native hit testing
 # with non-square source pixels, letterboxing and 100-200% overlay scaling.

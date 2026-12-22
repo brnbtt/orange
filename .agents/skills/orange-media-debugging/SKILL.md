@@ -120,6 +120,7 @@ Test same LAN, then different NATs. If host candidates work but WAN fails, inves
 Use the earliest divergent observation:
 
 - No encoded file data: source redraw, WGC, caps placement, D3D11 conversion, encoder availability, or mux finalization.
+- Low frame rate with nothing lost: compare the host's `encoder-gop` fields. `captured_frames` below `requested_fps` means the source or Windows delivered fewer (check `capture-interval`); `sampled_frames` below `captured_frames` means Orange dropped them before or in the encoder.
 - ICE never connects: candidate forwarding, m-line mismatch, NAT/firewall, STUN reachability, or missing TURN.
 - Connected with zero RTP bytes: transceiver direction, requested sink pad, payload mapping, SSRC routing, or sender branch state.
 - RTP bytes increase but no parsed frames: depayloader caps, payload type, AV1/H264/H265 packetization, packet loss, RTX mapping, or missing keyframe.
