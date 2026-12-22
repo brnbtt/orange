@@ -24,7 +24,7 @@ export function summarizeStreamUsage(rows, start, end) {
     const from = integer(row?.start_ms);
     const until = integer(row?.end_ms);
     if (from === null || until === null || from < start || until > end ||
-        until <= from || until - from > MINUTE_MS || until % MINUTE_MS !== 0 ||
+        until <= from || Math.floor(from / MINUTE_MS) !== Math.floor((until - 1) / MINUTE_MS) ||
         typeof row.instance !== 'string' || !row.instance) continue;
 
     const counters = Object.fromEntries(Object.entries(COUNTERS).map(([field, key]) => [field, integer(row[key])]));
@@ -47,7 +47,7 @@ export function summarizeStreamUsage(rows, start, end) {
     for (const [field, value] of Object.entries(counters)) {
       total[field] = field.startsWith('peak') ? Math.max(total[field], value) : total[field] + value;
     }
-    // Samples end at minute boundaries, so each falls within one report hour.
+    // Samples stay inside one clock minute, so each falls within one report hour.
     const hour = Math.floor((from - start) / HOUR_MS);
     viewerMsByHour.set(hour, (viewerMsByHour.get(hour) ?? 0) + counters.viewerMs);
   }

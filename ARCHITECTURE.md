@@ -189,7 +189,7 @@ animation gate as the grid and logo aura.
 | `crates/orange-signal/src/client.rs` | WebSocket tasks/channels, heartbeat, graceful-close request, task await/reap, abort fallback |
 | `crates/orange-signal/src/relay.rs` | Room codes, in-memory rooms, role rules, routing, viewer cap, queues and rate limit |
 | `crates/orange-signal/src/relay/roster.rs`, `relay/avatar.rs` | Co-viewer snapshots and profile visibility; bounded Discord avatar download and normalization |
-| `crates/orange-signal/src/usage.rs` | Anonymous room and viewer occupancy, logged per completed minute for the daily report |
+| `crates/orange-signal/src/usage.rs` | Anonymous room and viewer occupancy, logged per minute and on shutdown for the daily report |
 | `crates/orange-signal/src/relay_tests.rs` | The `relay.rs` test module, in a sibling file because it outgrew the module |
 | `crates/orange-signal/src/server.rs` | Axum routes, 512-connection semaphore, OAuth HTTP endpoints, `/ws` |
 | `crates/orange-signal/src/auth.rs` | Discord OAuth exchange, pending attempts, opaque sessions cached in memory over a durable store, expiration and capacities |
@@ -197,7 +197,7 @@ animation gate as the grid and logo aura.
 | `crates/orange-signal/src/diagnostics.rs`, `crates/orange-signal/src/store/diagnostics.rs` | Support upload validation/admission and private Azure Blob persistence using server-only account credentials |
 | `crates/orange-signal/src/social.rs` | Canonical mutual relationships, request transitions, revisions and account admission bounds |
 | `crates/orange-signal/src/store/social.rs` | Profile and friendship entities in the existing table, ETag conditional writes and paginated queries |
-| `crates/orange-relay/src/main.rs` | Production relay entry, `PORT`, Ctrl-C shutdown selection |
+| `crates/orange-relay/src/main.rs` | Production relay entry, `PORT`, Ctrl-C and SIGTERM shutdown |
 | `crates/orange-updater/src/main.rs` | Updater argument parser, parent wait, checksum, silent installer, restart/failure record |
 
 ## Friends And Presence

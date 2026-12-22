@@ -67,7 +67,10 @@ pub async fn serve(addr: &str) -> Result<()> {
         router(state),
         std::env::var("ORANGE_GOOGLE_SITE_VERIFICATION").ok(),
     );
-    let app = if let Some(usage) = crate::usage::Meter::from_env() {
+    let usage = crate::usage::Meter::from_env();
+    // Held for as long as this future is, so stopping the server flushes it.
+    let _flush = usage.clone().map(crate::usage::FlushOnDrop);
+    let app = if let Some(usage) = usage {
         tokio::spawn(usage.clone().flush_completed_minutes());
         app.layer(axum::Extension(usage))
     } else {
