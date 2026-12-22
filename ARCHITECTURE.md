@@ -160,6 +160,9 @@ animation gate as the grid and logo aura.
 | `crates/orange/src/window/native.rs` | Win32 class/window/message loop, input, sizing/fullscreen, HWND context installation and destruction |
 | `crates/orange/src/overlay.rs` | Shared overlay state, visibility, hit testing, volume/fullscreen/close state, scale and cache identity; eased transitions for every state change, hover-opened co-viewer list, focus-aware persistent status opacity |
 | `crates/orange/src/overlay/raster.rs` | Tiny-skia layout and rasterization of overlay clusters, including the always-visible LIVE/viewer-count status cluster; fixed icon artwork cached independently of animation alpha, bounded to 32 rasters / 1 MiB per drawing thread; `raster/vignette.rs` is the neutral edge shade behind the controls |
+| `crates/orange/src/overlay/notice.rs` | The notice that the network is holding the stream back: its wording in each language, what is wanted against what is shown, and `set_network_trouble`, which the media code calls |
+| `crates/orange/src/overlay/raster/notice.rs` | Drawing that notice as a pill under LIVE, shortened or wrapped to fit the window |
+| `crates/orange/src/language.rs` | The viewer window's language: the one the client passes, otherwise the Windows one, otherwise English. Only the network notice is translated so far |
 | `crates/orange/src/overlay/gst.rs` | `overlaycomposition` callbacks, caps-to-overlay state, source aspect notification, composition draw callback |
 | `crates/orange/src/media_diagnostics.rs` | Facade for diagnostic writer, operation timing, progress probes, WebRTC monitor |
 | `crates/orange/src/media_diagnostics/writer.rs` | Bounded JSONL queue/file writer, metadata, size cap, process-global sink, joined shutdown |
@@ -521,7 +524,7 @@ when it is set, never in the real profile.
 | Signal JSON tags, fields, defaults, and peer stamping | `crates/orange-signal/src/protocol.rs` |
 | `WatchRoster` and `ShareViewerProfile`: authenticated roster identities default visible, names/avatars are relay-verified, `watch_roster=false` is an older/headless client that receives no snapshot and has no hide control | `crates/orange-signal/src/protocol.rs`, `crates/orange-signal/src/relay/roster.rs` |
 | Client window discovery JSON from `orange list --json` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
-| Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --show-cursor --visible-to`; `watch --code --server --cascade --profile` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
+| Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --show-cursor --visible-to`; `watch --code --server --cascade --profile --language` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
 | `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; `wait`/`since` opt into bounded waiting and a response `revision`, `watching=true` opts into the `watching` state | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |
 | `User-Agent: orange/<version>` on signed-in `/friends` and `/presence` requests, and the `client` table rows made from it | producer: `crates/orange-client/src/presence.rs`; consumers: `crates/orange-signal/src/versions.rs`, `automation/daily-usage-report.mjs` |
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
