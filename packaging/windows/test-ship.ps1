@@ -98,9 +98,10 @@ try {
 
     Invoke-Repo reset --hard HEAD~1
     Invoke-Repo push --force origin main
-    $output = Invoke-Ship "-Notes 'Fixture'"
+    $output = Invoke-Ship "-Major -Notes 'Fixture'"
     Assert ((Get-CargoCalls) -match "(?m)^test --locked --workspace") "the suite did not run by default: $output"
-    Write-Host "PASS: The suite runs unless it is skipped"
+    Assert ((Get-Content "$repo\Cargo.toml" -Raw) -match 'version = "2\.0\.0"') "-Major did not ship 2.0.0: $output"
+    Write-Host "PASS: The suite runs unless it is skipped, and -Major resets the minor and patch numbers"
     Write-Host "RESULT: ship checks passed"
 } finally {
     $env:Path = $previousPath
