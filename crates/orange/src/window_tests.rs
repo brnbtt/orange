@@ -13,7 +13,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetDC, GetPixel, MonitorFromRect, ReleaseDC, MONITOR_DEFAULTTONULL,
+    ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+    GetPixel, MonitorFromRect, ReleaseDC, SelectObject, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11};
@@ -22,8 +23,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetWindowPos, GUITHREADINFO,
     GUI_INMOVESIZE, GWL_EXSTYLE, HTCLIENT, SC_MOVE, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOZORDER,
     WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_NCHITTEST, WM_SYSCOMMAND, WS_EX_TOPMOST,
+    WM_NCHITTEST, WM_PRINT, WM_SYSCOMMAND, WS_EX_TOPMOST,
 };
+
+const PRF_NONCLIENT: u32 = 0x02;
+const PRF_CLIENT: u32 = 0x04;
+const PRF_ERASEBKGND: u32 = 0x08;
+const PRF_CHILDREN: u32 = 0x10;
 
 fn hidden_window(title: &str) -> PlaybackWindow {
     PlaybackWindow::spawn(title, PlaybackProfile::FriendViewer { cascade: 0 }).unwrap()
@@ -912,6 +918,53 @@ fn resizing_the_joining_window_does_not_blank_it_between_frames() {
         ((pixel >> 8) & 0xff) as u8,
         ((pixel >> 16) & 0xff) as u8,
     ));
+    shutdown_hidden(owner);
+}
+
+#[test]
+fn the_opening_fade_is_given_the_joining_screen_to_fade_in() {
+    // AnimateWindow fades a picture it asks for with WM_PRINT, not what
+    // WM_PAINT draws. In 1.6.0 that picture was empty: the window opened as a
+    // bare frame for an instant and then the whole screen snapped in.
+    let owner = hidden_window("orange opening fade test");
+    let handle = owner.handle();
+    let hwnd = HWND(handle.hwnd().unwrap() as *mut _);
+    handle.begin_connection();
+    let rect = window_rect(hwnd);
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+    let (x, y) = super::connection_surface::accent_probe(width as u32, height as u32, dpi);
+    let everything = PRF_CHILDREN | PRF_CLIENT | PRF_ERASEBKGND | PRF_NONCLIENT;
+    let (corners, ring) = unsafe {
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let previous = SelectObject(memory, bitmap.into());
+        send(hwnd, WM_PRINT, memory.0 as usize, everything as isize);
+        let corners = [
+            (0, 0),
+            (width - 1, 0),
+            (0, height - 1),
+            (width - 1, height - 1),
+        ]
+        .map(|(x, y)| GetPixel(memory, x, y).0);
+        let ring = GetPixel(memory, x, y).0;
+        SelectObject(memory, previous);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        (corners, ring)
+    };
+    // No window frame around it, and the ring is there from the first frame.
+    assert_eq!(corners, [0x0008_0707; 4], "{corners:06x?}");
+    assert!(
+        super::connection_surface::is_lit(
+            (ring & 0xff) as u8,
+            ((ring >> 8) & 0xff) as u8,
+            ((ring >> 16) & 0xff) as u8,
+        ),
+        "{ring:06x}"
+    );
     shutdown_hidden(owner);
 }
 
