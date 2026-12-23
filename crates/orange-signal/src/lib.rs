@@ -14,6 +14,7 @@ mod client;
 mod diagnostics;
 mod protocol;
 mod relay;
+mod releases;
 mod server;
 mod social;
 mod store;

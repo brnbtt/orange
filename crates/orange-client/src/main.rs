@@ -1297,7 +1297,10 @@ impl Orange {
                 Err(_) => self.updates.updater_launch_failed(),
             }
         }
-        self.updates.schedule_periodic();
+        if let Some(version) = self.friend_sync.take_advertised() {
+            self.updates.hint(version);
+        }
+        self.updates.schedule_background();
     }
 
     fn quality(&self) -> Quality {

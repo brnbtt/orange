@@ -25,7 +25,15 @@ const BETA_ASSET_HOST: &str = "orangealpha0d8d5893e69a3.blob.core.windows.net";
 const MAX_INSTALLER_BYTES: u64 = 250 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// The relay tells signed-in apps about a release within a minute or two.
+/// This is how everyone else hears of it.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Apps wait a random part of this before acting on a hint, so a release does
+/// not bring all of them to the manifest at once.
+const HINT_SPREAD: Duration = Duration::from_secs(30);
+/// Versions one run of the app acts on. No honest relay gets near it; past it,
+/// hints are ignored and the hourly check carries on alone.
+const MAX_HINTS: usize = 16;
 const UPDATE_JOIN_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,10 +117,31 @@ pub(crate) struct UpdateController {
     job: Option<UpdateJob>,
     next_update_check: Instant,
     last_checked: Option<Instant>,
-    /// The update on offer when a periodic re-check began, put back if that
-    /// check fails. Going offline used to replace a working "Update now" with
-    /// "Could not check for updates".
-    offered: Option<UpdateInfo>,
+    /// What to go back to if the check in progress fails. Going offline used to
+    /// replace a working "Update now" with "Could not check for updates". Set for
+    /// every check nobody asked for: hourly, a laptop waking before its Wi-Fi
+    /// would otherwise greet its owner with that error most mornings.
+    fallback: Option<UpdateStatus>,
+    hint: Option<Hint>,
+    /// Versions already checked for because the relay named them. Each gets one
+    /// check however often it is repeated, so a relay that is wrong, stale or
+    /// hostile cannot make the app check in a loop.
+    hinted: Vec<Version>,
+}
+
+/// A version the relay named that is newer than this one.
+struct Hint {
+    version: Version,
+    due: Instant,
+}
+
+fn hint_delay() -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    // The standard library's per-process random seed; no more is needed here.
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    Duration::from_millis(random % HINT_SPREAD.as_millis() as u64)
 }
 
 struct UpdateJob {
@@ -166,7 +195,9 @@ impl UpdateController {
             job,
             next_update_check: Instant::now() + UPDATE_CHECK_INTERVAL,
             last_checked: None,
-            offered: None,
+            fallback: None,
+            hint: None,
+            hinted: Vec::new(),
         }
     }
 
@@ -191,7 +222,10 @@ impl UpdateController {
                 job.join();
             }
         }
-        let offered = event.is_some().then(|| self.offered.take()).flatten();
+        let fallback = event.is_some().then(|| self.fallback.take()).flatten();
+        if let Some(Ok(UpdateEvent::Checked(Err(error)))) = &event {
+            crate::problems::note("update check", error);
+        }
         match event {
             Some(Ok(UpdateEvent::Checked(Ok(Some(info))))) => {
                 self.last_checked = Some(Instant::now());
@@ -201,8 +235,8 @@ impl UpdateController {
                 self.last_checked = Some(Instant::now());
                 self.status = UpdateStatus::Current;
             }
-            Some(Ok(UpdateEvent::Checked(Err(_)))) | Some(Err(())) if offered.is_some() => {
-                self.status = offered.map_or(UpdateStatus::Current, UpdateStatus::Available);
+            Some(Ok(UpdateEvent::Checked(Err(_)))) | Some(Err(())) if fallback.is_some() => {
+                self.status = fallback.unwrap_or(UpdateStatus::Current);
             }
             Some(Ok(UpdateEvent::Checked(Err(_)))) | Some(Err(())) => {
                 let copy = i18n::Locale::En.catalog();
@@ -234,14 +268,71 @@ impl UpdateController {
         };
     }
 
-    pub(crate) fn schedule_periodic(&mut self) {
-        if periodic_check_due(
+    /// Note a version the relay says is out. It only decides when to look: what
+    /// is offered still comes from the manifest, verified as in any other check.
+    pub(crate) fn hint(&mut self, version: Version) {
+        self.accept_hint(
             enabled(),
-            self.job.is_none(),
-            Instant::now() >= self.next_update_check,
+            current_version(),
+            version,
+            Instant::now() + hint_delay(),
+        );
+    }
+
+    fn accept_hint(&mut self, enabled: bool, current: &str, version: Version, due: Instant) {
+        let newer = Version::parse(current).is_ok_and(|current| version > current);
+        if !enabled
+            || !newer
+            || self.hinted.len() >= MAX_HINTS
+            || self.hinted.contains(&version)
+            || self.offers(&version)
+        {
+            return;
+        }
+        match &mut self.hint {
+            // Repeated on every poll, so the first one's delay has to stand.
+            Some(hint) => hint.version = version,
+            None => self.hint = Some(Hint { version, due }),
+        }
+    }
+
+    /// Whether that version, or a later one, is already on offer or on its way.
+    fn offers(&self, version: &Version) -> bool {
+        matches!(
             &self.status,
-        ) {
-            self.begin_check();
+            UpdateStatus::Available(info) | UpdateStatus::Downloading(info)
+                if info.version >= *version
+        )
+    }
+
+    /// Take the waiting hint if it calls for a check now. One that arrives while
+    /// a check or download is running waits to see what that finds.
+    fn take_due_hint(&mut self, now: Instant) -> bool {
+        if self.job.is_some() || !check_startable(&self.status) {
+            return false;
+        }
+        let Some(hint) = self.hint.take_if(|hint| now >= hint.due) else {
+            return false;
+        };
+        if self.offers(&hint.version) {
+            return false;
+        }
+        self.hinted.push(hint.version);
+        true
+    }
+
+    /// Start a check nobody asked for, if the relay or the clock calls for one.
+    pub(crate) fn schedule_background(&mut self) {
+        let now = Instant::now();
+        if self.take_due_hint(now)
+            || periodic_check_due(
+                enabled(),
+                self.job.is_none(),
+                now >= self.next_update_check,
+                &self.status,
+            )
+        {
+            self.begin_check(true);
         }
     }
 
@@ -256,15 +347,14 @@ impl UpdateController {
     /// start, but the controller stays correct if that is ever called anyway.
     pub(crate) fn check_now(&mut self) {
         if self.can_check_now() {
-            self.begin_check();
+            self.begin_check(false);
         }
     }
 
-    fn begin_check(&mut self) {
-        self.offered = match std::mem::replace(&mut self.status, UpdateStatus::Checking) {
-            UpdateStatus::Available(info) => Some(info),
-            _ => None,
-        };
+    fn begin_check(&mut self, background: bool) {
+        let previous = std::mem::replace(&mut self.status, UpdateStatus::Checking);
+        self.fallback =
+            (background || matches!(previous, UpdateStatus::Available(_))).then_some(previous);
         self.stop_job();
         self.job = start_check();
         self.next_update_check = Instant::now() + UPDATE_CHECK_INTERVAL;

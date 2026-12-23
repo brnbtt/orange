@@ -122,7 +122,7 @@ reopen the older one, which would find the same update waiting and loop.
 | `crates/orange-client/src/i18n/en.rs`, `i18n/pt_br.rs` | The two catalogs. Adding a field to `Catalog` is a compile error until both files fill it |
 | `crates/orange-client/src/session.rs` | Reads CLI session JSON including the relay token; atomically reads/writes client preferences and the friend roster |
 | `crates/orange-client/src/client.rs` | Native notification icon, message-only HWND/thread, events, bounded cleanup, fail-fast ownership policy |
-| `crates/orange-client/src/update.rs` | Beta checks, fixed-host/manifest validation, SHA-256 download verification, jobs, updater handoff, and noticing a failed install from the updater's `%LOCALAPPDATA%\orange\update-error.txt` |
+| `crates/orange-client/src/update.rs` | Beta checks (at startup, hourly, and when the relay names a newer version), fixed-host/manifest validation, SHA-256 download verification, jobs, updater handoff, and noticing a failed install from the updater's `%LOCALAPPDATA%\orange\update-error.txt` |
 | `crates/orange-client/src/update_tests.rs` | The `update.rs` test module, in a sibling file because it outgrew the module |
 
 The client requests automatic zero-copy encoder selection and leaves bitrate selection to the media child after output resolution and frame rate are known. The measured automatic policy anchors at 18 Mbps for 1080p60, scales sublinearly with pixels and linearly with frame rate, and caps at 80 Mbps with a client-visible quality warning. A default `--max-bitrate` of 20 Mbps then lowers it silently, because the stream has no congestion control and one encoder feeds every viewer: 1440p, 4K and 120 fps rates exceeded slower viewers' links and arrived as low FPS. 1080p60 is unaffected. Selection prefers H.265 (Media Foundation, then NVIDIA) and falls back to H.264 (Media Foundation, then NVIDIA). The CLI defaults to explicit Media Foundation H.265; `--bitrate` remains an advanced override.
@@ -200,6 +200,7 @@ animation gate as the grid and logo aura.
 | `crates/orange-signal/src/relay/roster.rs`, `relay/avatar.rs` | Co-viewer snapshots and profile visibility; bounded Discord avatar download and normalization |
 | `crates/orange-signal/src/usage.rs` | Anonymous room and viewer occupancy, logged per minute and on shutdown for the daily report |
 | `crates/orange-signal/src/versions.rs`, `crates/orange-signal/src/store/versions.rs` | Newest client version and last-seen day per account, for the daily report; written in the background only when one changes |
+| `crates/orange-signal/src/releases.rs` | Reads the public update manifest every minute on the deployed relay and names its version on `GET /friends`, so an open app checks for the update soon after a release |
 | `crates/orange-signal/src/relay_tests.rs` | The `relay.rs` test module, in a sibling file because it outgrew the module |
 | `crates/orange-signal/src/server.rs` | Axum routes, 512-connection semaphore, OAuth HTTP endpoints, `/ws` |
 | `crates/orange-signal/src/auth.rs` | Discord OAuth exchange, pending attempts, opaque sessions cached in memory over a durable store, expiration and capacities |
@@ -244,6 +245,14 @@ host client            relay                       viewer client
   resets discard cancelled results. `preferences.json` caches roster and
   suggestions by Discord account; legacy device-wide friends migrate once as
   suggestions, never as accepted cloud friendships.
+- `GET /friends` is also how an open app hears of a release: every signed-in
+  client polls it, with or without friends, so a header there arrives within 15
+  seconds and no held presence request has to be woken. The relay reads the
+  manifest on its own task and keeps the last valid version, so a slow or broken
+  manifest never affects a reply. The client waits a random 0 to 30 seconds and
+  then runs its ordinary check. Each advertised version gets one such check per
+  run of the app, for at most 16 versions, whatever the manifest answers. Checks
+  the user did not ask for fail silently and leave any existing offer in place.
 - A manually rearranged friends list is saved locally per Discord account.
   The relay remains authoritative for membership and profiles; snapshots
   preserve the saved order for existing friends and append new ones. The order
@@ -528,6 +537,7 @@ when it is set, never in the real profile.
 | `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI` | `crates/orange-signal/src/auth.rs` | Discord OAuth. Absent leaves identity off and peers anonymous |
 | `ORANGE_GOOGLE_SITE_VERIFICATION` | `crates/orange-signal/src/server.rs` | Optional Google Search Console verification filename, served at its exact root-level path |
 | `ORANGE_USAGE_LOGS` | `crates/orange-signal/src/usage.rs` | `1` logs anonymous occupancy per minute. Set in the `Dockerfile`; absent elsewhere |
+| `ORANGE_RELEASE_MANIFEST` | `crates/orange-signal/src/releases.rs` | URL of the public update manifest to watch. Set in the `Dockerfile`; absent elsewhere, so the relay the desktop runs locally never polls it |
 | `PORT` | `crates/orange-relay/src/main.rs` | Listen port, injected by Container Apps. Defaults to 9000 |
 
 ## Compatibility Contracts
@@ -540,6 +550,7 @@ when it is set, never in the real profile.
 | Client child commands/flags: `list --json`; `login --server`; `host --hwnd --server --codec --scale --fps --show-cursor --visible-to`; `watch --code --server --cascade --profile --language` | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/main.rs` |
 | `GET /presence?ids=` request, bearer auth, and `{friends:[{id,name,avatar_url,state,code}]}` reply; `wait`/`since` opt into bounded waiting and a response `revision`, `watching=true` opts into the `watching` state | producer: `crates/orange-signal/src/server.rs`; consumer: `crates/orange-client/src/presence.rs` |
 | `User-Agent: orange/<version>` on signed-in `/friends` and `/presence` requests, and the `client` table rows made from it | producer: `crates/orange-client/src/presence.rs`; consumers: `crates/orange-signal/src/versions.rs`, `automation/daily-usage-report.mjs` |
+| `orange-latest-version: MAJOR.MINOR.PATCH` on every `GET /friends` reply, error replies included. Absent until the relay has read a valid manifest; apps before 1.6.1 ignore it. A hint only: it can start a check, never choose what is offered | producer: `crates/orange-signal/src/releases.rs`; consumer: `crates/orange-client/src/friends.rs`, `update.rs` |
 | Host stdout markers `Share this code:` and `[host-status] <json>`, whose `joined` event carries `id` and `avatar_url` | producer: `crates/orange/src/peer/host.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
 | Final stderr line `Error: <cause: cause: ...>` with exit code 1 from host, watch and login children. The client recognises known ones by how they start; a test in `i18n.rs` reads the producers' source so a reworded message is noticed | producer: `crates/orange/src/main.rs` (`format_error_chain`), `peer.rs`, `peer/`, `auth.rs`, and relay errors; consumer: `crates/orange-client/src/i18n.rs` (`child_error`) |
 | Automatic bitrate cap marker `[quality-status] <json>` | producer: `crates/orange/src/main.rs`; consumer: `crates/orange-client/src/supervisor.rs` |
@@ -548,7 +559,7 @@ when it is set, never in the real profile.
 | `ORANGE_UI_PID`, so whole-screen capture can exclude the client's own cues when Discord is not running | producer: `crates/orange-client/src/supervisor.rs`; consumer: `crates/orange/src/peer/host.rs` |
 | Session file `%APPDATA%\orange\session.json` | writer: `crates/orange/src/auth.rs`; reader: `crates/orange-client/src/session.rs` |
 | Preferences `%APPDATA%\orange\preferences.json` | `crates/orange-client/src/session.rs` |
-| Beta manifest schema/host/name/hash | producer: `publish-beta.ps1`; consumer: `crates/orange-client/src/update.rs` |
+| Beta manifest schema/host/name/hash | producer: `publish-beta.ps1`; consumers: `crates/orange-client/src/update.rs`, `crates/orange-signal/src/releases.rs` (version only) |
 | Updater flags `--installer --sha256 --parent --install-dir` | producer: `crates/orange-client/src/update.rs`; consumer: `crates/orange-updater/src/main.rs` |
 | RTP video payload 96, RTX 97, Opus 111, clocks and 100 ms receive latency | `crates/orange/src/webrtc/transport.rs` |
 | Local diagnostic JSONL fields and `ORANGE_*` metadata | producer: `crates/orange/src/media_diagnostics/writer.rs`; consumer: a human, via Settings -> Diagnostics -> Open folder |

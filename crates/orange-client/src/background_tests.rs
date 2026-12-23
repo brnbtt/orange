@@ -285,6 +285,11 @@ pub(crate) struct HttpServer {
 
 impl HttpServer {
     pub(crate) fn new(responses: Vec<(u16, Vec<u8>)>) -> Self {
+        Self::with_headers(responses.into_iter().map(|(s, b)| (s, "", b)).collect())
+    }
+
+    /// As `new`, with extra header lines, each ending in CRLF.
+    pub(crate) fn with_headers(responses: Vec<(u16, &'static str, Vec<u8>)>) -> Self {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -294,7 +299,7 @@ impl HttpServer {
             let deadline = Instant::now() + WAIT;
             let mut connection: Option<std::io::BufReader<std::net::TcpStream>> = None;
             let mut requests = Vec::new();
-            for (status, body) in responses {
+            for (status, headers, body) in responses {
                 let request = loop {
                     assert!(Instant::now() < deadline, "HTTP requests did not arrive");
                     if connection.is_none() {
@@ -361,7 +366,7 @@ impl HttpServer {
                 };
                 let stream = connection.as_mut().unwrap().get_mut();
                 requests.push((stream.peer_addr().unwrap(), request));
-                write!(stream, "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", body.len()).unwrap();
+                write!(stream, "HTTP/1.1 {status} Result\r\nContent-Length: {}\r\nConnection: keep-alive\r\n{headers}\r\n", body.len()).unwrap();
                 if let Err(error) = stream.write_all(&body) {
                     // Size-limited clients legitimately close before consuming
                     // an oversized body. Still report the observed request.

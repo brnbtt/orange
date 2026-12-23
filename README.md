@@ -245,8 +245,9 @@ element the pipelines need, walks the import tables to collect their dependent
 DLLs, and refuses to build unless every element resolves from the staged tree
 alone. The result installs offline from a single 17 MB file.
 
-Installed beta builds check the public update channel at startup and every six
-hours. `Update now` downloads from the fixed release host, enforces size and
+Installed beta builds check the public update channel at startup and every hour.
+While signed in, they also check within a minute or two of a release, when the
+relay reports a newer version. `Update now` downloads from the fixed release host, enforces size and
 manifest rules, verifies SHA-256, hands off to `orange-updater.exe`, closes the
 client and media children, applies the installer silently, and reopens the client.
 Failed checks and downloads do not stop streaming.
