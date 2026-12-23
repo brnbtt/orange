@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
     MonitorFromRect, MonitorFromWindow, ScreenToClient, SetDIBitsToDevice, UpdateWindow,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ, MONITORINFO,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -948,14 +948,21 @@ unsafe fn set_surface_hover(hwnd: HWND, hover: connection_surface::Hover) {
 unsafe fn paint_connection_surface(hwnd: HWND) {
     let mut paint = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut paint);
+    draw_connection_surface(hwnd, dc, paint.rcPaint);
+    let _ = EndPaint(hwnd, &paint);
+}
+
+/// Draw the part of the surface inside `area` onto `dc`: the window's own, or
+/// the picture AnimateWindow asks for to fade in.
+unsafe fn draw_connection_surface(hwnd: HWND, dc: HDC, area: RECT) {
     let scene = with_context(hwnd, |ctx| ctx.surface.borrow().scene(Instant::now())).flatten();
     if let (Some((width, height, dpi)), Some(scene)) = (client_size(hwnd), scene) {
         // Only the invalid region is rendered: steady motion repaints the
         // composition, not a whole 4K client, sixty times a second.
-        let left = paint.rcPaint.left.clamp(0, width as i32);
-        let top = paint.rcPaint.top.clamp(0, height as i32);
-        let right = paint.rcPaint.right.clamp(left, width as i32);
-        let bottom = paint.rcPaint.bottom.clamp(top, height as i32);
+        let left = area.left.clamp(0, width as i32);
+        let top = area.top.clamp(0, height as i32);
+        let right = area.right.clamp(left, width as i32);
+        let bottom = area.bottom.clamp(top, height as i32);
         let (region_w, region_h) = ((right - left) as u32, (bottom - top) as u32);
         if let Some(mut pixmap) = tiny_skia::Pixmap::new(region_w, region_h) {
             let geometry = connection_surface::Geometry::new(width, height, dpi);
@@ -1021,7 +1028,6 @@ unsafe fn paint_connection_surface(hwnd: HWND) {
             }
         }
     }
-    let _ = EndPaint(hwnd, &paint);
 }
 
 /// Whether the pointer is inside this window's client area.
@@ -1385,6 +1391,17 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // The surface paints every pixel itself. Letting Windows erase
             // first showed the bare background between resize steps.
             WM_ERASEBKGND if connecting_stage(hwnd).is_some() => LRESULT(1),
+            // AnimateWindow fades in a picture it asks for here, before any
+            // WM_PAINT. Unanswered, the window opened as an empty frame and
+            // the finished screen snapped in after it.
+            WM_PRINTCLIENT if connecting_stage(hwnd).is_some() => {
+                observe_connection(hwnd);
+                let mut area = RECT::default();
+                if GetClientRect(hwnd, &mut area).is_ok() {
+                    draw_connection_surface(hwnd, HDC(wparam.0 as *mut _), area);
+                }
+                LRESULT(0)
+            }
             WM_GETMINMAXINFO => {
                 let result = DefWindowProcW(hwnd, msg, wparam, lparam);
                 if let Some(source) = with_context(hwnd, |ctx| ctx.source.get()) {
