@@ -146,6 +146,6 @@ try {
 
     Write-Host ""
     Write-Host "Shipped $shipVersion." -ForegroundColor Green
-    Write-Host "Clients pick it up at next launch, or within 6 hours if already running." -ForegroundColor DarkGray
+    Write-Host "Everyone gets it at next launch. Apps already open, from 2.0.0 on, offer it within about two minutes when signed in and within an hour otherwise; older ones check less often." -ForegroundColor DarkGray
 }
 finally { Pop-Location }
