@@ -21,6 +21,8 @@ COPY --from=build /app/target/release/orange-relay /usr/local/bin/orange-relay
 # Container Apps injects PORT; the default matches local runs.
 ENV PORT=9000
 ENV ORANGE_USAGE_LOGS=1
+# The manifest the desktop updates from. Only the deployed relay reads it.
+ENV ORANGE_RELEASE_MANIFEST=https://orangealpha0d8d5893e69a3.blob.core.windows.net/releases/orange-beta.json
 EXPOSE 9000
 
 # Unprivileged: the relay needs nothing from the host.

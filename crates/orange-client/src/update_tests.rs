@@ -44,7 +44,9 @@ fn controller(status: UpdateStatus, job: Option<UpdateJob>) -> UpdateController 
         job,
         next_update_check: Instant::now() + UPDATE_CHECK_INTERVAL,
         last_checked: None,
-        offered: None,
+        fallback: None,
+        hint: None,
+        hinted: Vec::new(),
     }
 }
 
@@ -136,24 +138,24 @@ fn controller_failures_use_exact_messages() {
 
 #[test]
 fn a_failed_recheck_keeps_offering_the_update_already_found() {
-    // A laptop that was offline at the six-hour re-check lost its "Update now"
+    // A laptop that was offline at the periodic re-check lost its "Update now"
     // banner to an error about checking, though the update was still there.
     let info = update_info();
     let mut controller = controller_with_event(
         UpdateStatus::Checking,
         UpdateEvent::Checked(Err("offline".into())),
     );
-    controller.offered = Some(info.clone());
+    controller.fallback = Some(UpdateStatus::Available(info.clone()));
     assert!(controller.poll_event().is_none());
     assert!(matches!(controller.status(), UpdateStatus::Available(known) if *known == info));
 
     // A check that succeeds is believed, even when it withdraws the update.
     let mut controller =
         controller_with_event(UpdateStatus::Checking, UpdateEvent::Checked(Ok(None)));
-    controller.offered = Some(info);
+    controller.fallback = Some(UpdateStatus::Available(info));
     controller.poll_event();
     assert!(matches!(controller.status(), UpdateStatus::Current));
-    assert!(controller.offered.is_none());
+    assert!(controller.fallback.is_none());
 }
 
 #[test]
@@ -567,6 +569,165 @@ fn controller_launch_failure_is_available_to_periodic_scheduling() {
         UpdateStatus::Failed { message } if message == "Could not start the updater"
     ));
     assert!(periodic_check_due(true, true, true, controller.status()));
+}
+
+/// A controller that has just finished a check, as an app left open has.
+fn settled(status: UpdateStatus) -> UpdateController {
+    controller(status, None)
+}
+
+fn version(text: &str) -> Version {
+    Version::parse(text).unwrap()
+}
+
+/// Hear `text` from the relay, then let the random delay pass.
+fn hear(controller: &mut UpdateController, text: &str) -> bool {
+    let now = Instant::now();
+    controller.accept_hint(true, "1.6.1", version(text), now + HINT_SPREAD);
+    assert!(!controller.take_due_hint(now), "ignored its random delay");
+    controller.take_due_hint(now + HINT_SPREAD)
+}
+
+/// Run the check a hint called for, ending in `result`.
+fn finish_check(controller: &mut UpdateController, result: Result<Option<UpdateInfo>, String>) {
+    controller.begin_check(true);
+    assert!(matches!(controller.status(), UpdateStatus::Checking));
+    controller.job = controller_with_event(UpdateStatus::Checking, UpdateEvent::Checked(result))
+        .job
+        .take();
+    assert!(controller.poll_event().is_none());
+}
+
+fn offer(text: &str) -> UpdateInfo {
+    UpdateInfo {
+        version: version(text),
+        ..update_info()
+    }
+}
+
+#[test]
+fn a_newer_version_from_the_relay_starts_one_check() {
+    let mut controller = settled(UpdateStatus::Current);
+    assert!(hear(&mut controller, "1.6.2"));
+    finish_check(&mut controller, Ok(Some(offer("1.6.2"))));
+    assert!(matches!(controller.status(), UpdateStatus::Available(info)
+        if info.version == version("1.6.2")));
+    // Every later poll repeats it. The offer must not blink away for a check.
+    assert!(!hear(&mut controller, "1.6.2"));
+    assert!(controller.hint.is_none());
+
+    // A release that supersedes the one on offer is worth another look.
+    assert!(hear(&mut controller, "1.6.3"));
+}
+
+#[test]
+fn the_same_or_an_older_version_and_a_build_without_updates_do_nothing() {
+    let mut controller = settled(UpdateStatus::Current);
+    for text in ["1.6.1", "1.6.0", "0.9.9"] {
+        assert!(!hear(&mut controller, text), "{text}");
+    }
+    controller.accept_hint(false, "1.6.1", version("9.0.0"), Instant::now());
+    assert!(controller.hint.is_none());
+
+    // The public entry point has the same guard: tests build without updates.
+    controller.hint(version("9999.0.0"));
+    controller.schedule_background();
+    assert!(matches!(controller.status(), UpdateStatus::Current));
+}
+
+#[test]
+fn a_version_the_manifest_does_not_confirm_is_checked_once_not_in_a_loop() {
+    // The relay repeats itself every 15 seconds. Whatever the manifest says,
+    // that must not become a check every 15 seconds.
+    for result in [Ok(None), Err("offline".to_string())] {
+        let mut controller = settled(UpdateStatus::Current);
+        assert!(hear(&mut controller, "1.6.2"));
+        finish_check(&mut controller, result);
+        // Silent: no banner about a check the user never asked for.
+        assert!(matches!(controller.status(), UpdateStatus::Current));
+        for _ in 0..100 {
+            assert!(!hear(&mut controller, "1.6.2"));
+        }
+        // The hourly check is still there to pick it up.
+        assert!(periodic_check_due(true, true, true, controller.status()));
+    }
+}
+
+#[test]
+fn a_relay_naming_endless_versions_runs_out_of_checks() {
+    let mut controller = settled(UpdateStatus::Current);
+    let mut checks = 0;
+    for minor in 7..500 {
+        if hear(&mut controller, &format!("1.{minor}.0")) {
+            checks += 1;
+            finish_check(&mut controller, Ok(None));
+        }
+    }
+    assert_eq!(checks, MAX_HINTS);
+
+    // Changing its mind before the delay is up does not restart the delay.
+    let mut controller = settled(UpdateStatus::Current);
+    let now = Instant::now();
+    controller.accept_hint(true, "1.6.1", version("1.6.2"), now + HINT_SPREAD);
+    controller.accept_hint(true, "1.6.1", version("1.6.3"), now + HINT_SPREAD * 9);
+    assert!(controller.take_due_hint(now + HINT_SPREAD));
+    assert_eq!(controller.hinted, [version("1.6.3")]);
+}
+
+#[test]
+fn a_hint_never_interrupts_or_hides_an_update_already_found() {
+    // Failing to look for 1.6.3 must leave the offer of 1.6.2 in place.
+    let mut controller = settled(UpdateStatus::Available(offer("1.6.2")));
+    assert!(hear(&mut controller, "1.6.3"));
+    finish_check(&mut controller, Err("offline".into()));
+    assert!(matches!(controller.status(), UpdateStatus::Available(info)
+        if info.version == version("1.6.2")));
+
+    // Nor may it take away a download that failed and can be tried again.
+    let mut controller = settled(UpdateStatus::Failed {
+        message: "Update download failed".into(),
+    });
+    assert!(hear(&mut controller, "1.6.2"));
+    finish_check(&mut controller, Err("offline".into()));
+    assert!(
+        matches!(controller.status(), UpdateStatus::Failed { message }
+        if message == "Update download failed")
+    );
+
+    // A check or download already running is left to finish first.
+    for busy in [
+        UpdateStatus::Checking,
+        UpdateStatus::Downloading(offer("1.6.2")),
+    ] {
+        let mut controller = settled(busy);
+        assert!(!hear(&mut controller, "1.6.3"));
+        controller.status = UpdateStatus::Available(offer("1.6.3"));
+        assert!(!controller.take_due_hint(Instant::now() + HINT_SPREAD));
+        assert!(controller.hint.is_none(), "it was answered meanwhile");
+        assert!(controller.hinted.is_empty());
+    }
+}
+
+#[test]
+fn a_check_the_user_asked_for_still_reports_its_failure() {
+    let mut controller = settled(UpdateStatus::Current);
+    controller.begin_check(false);
+    assert!(controller.fallback.is_none());
+    controller.job = controller_with_event(
+        UpdateStatus::Checking,
+        UpdateEvent::Checked(Err("offline".into())),
+    )
+    .job
+    .take();
+    controller.poll_event();
+    assert!(matches!(controller.status(), UpdateStatus::Failed { .. }));
+}
+
+#[test]
+fn checks_after_a_release_are_spread_out() {
+    let delays: std::collections::HashSet<_> = (0..64).map(|_| hint_delay()).collect();
+    assert!(delays.len() > 32, "{delays:?}");
+    assert!(delays.iter().all(|delay| *delay < HINT_SPREAD));
 }
 
 fn manifest(version: &str, hash: &str, url: &str) -> String {

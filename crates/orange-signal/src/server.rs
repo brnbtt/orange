@@ -76,6 +76,13 @@ pub async fn serve(addr: &str) -> Result<()> {
     } else {
         app
     };
+    let app = if let Some(releases) = crate::releases::Watcher::from_env() {
+        let app = app.layer(axum::Extension(releases.latest()));
+        tokio::spawn(releases.run());
+        app
+    } else {
+        app
+    };
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -627,7 +634,19 @@ fn revision_for_presence(entries: &[PresenceEntry]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-async fn friends(State(app): State<AppState>, headers: HeaderMap) -> Response {
+async fn friends(
+    State(app): State<AppState>,
+    latest: Option<axum::Extension<crate::releases::Latest>>,
+    headers: HeaderMap,
+) -> Response {
+    let mut response = friends_snapshot(app, headers).await;
+    if let Some(axum::Extension(latest)) = latest {
+        latest.advertise(&mut response);
+    }
+    response
+}
+
+async fn friends_snapshot(app: AppState, headers: HeaderMap) -> Response {
     let _permit = match app.social.admit() {
         Ok(permit) => permit,
         Err(error) => return social_error(error),

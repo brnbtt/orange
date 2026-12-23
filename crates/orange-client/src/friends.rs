@@ -5,8 +5,13 @@ use crate::{
     presence::{self, PresenceClient, PresenceError, PresenceJob},
     session::Friend,
 };
+use semver::Version;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The version the relay says is on offer. Sent with every reply to a poll.
+const LATEST_VERSION: &str = "orange-latest-version";
 
 #[derive(Debug, Clone, PartialEq, Hash, Deserialize)]
 pub(crate) struct Contact {
@@ -47,6 +52,7 @@ pub(crate) struct Sync {
     pending: Option<Change>,
     active: Option<Change>,
     due: Instant,
+    advertised: Arc<Mutex<Option<Version>>>,
 }
 
 impl Default for Sync {
@@ -59,8 +65,16 @@ impl Default for Sync {
             pending: None,
             active: None,
             due: Instant::now(),
+            advertised: Arc::default(),
         }
     }
+}
+
+/// Only a plain release version. Anything else is not a version we publish.
+fn plain_version(header: &reqwest::header::HeaderValue) -> Option<Version> {
+    let text = header.to_str().ok().filter(|text| text.len() <= 32)?;
+    let version = Version::parse(text).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
 }
 
 pub(crate) enum Event {
@@ -92,6 +106,12 @@ impl Sync {
         self.error = None;
         self.synced = false;
         self.due = Instant::now();
+    }
+
+    /// The version named by the newest reply, once. Untrusted: see
+    /// [`crate::update::UpdateController::hint`].
+    pub fn take_advertised(&self) -> Option<Version> {
+        self.advertised.lock().ok()?.take()
     }
 
     pub fn refresh(&mut self) {
@@ -147,12 +167,23 @@ impl Sync {
         self.active = self.pending.take();
         let change = self.active.clone();
         self.due = Instant::now() + Duration::from_secs(15);
+        let advertised = Arc::clone(&self.advertised);
         self.job = Some(presence::start_job(client, move |client| {
             let response = match change {
                 Some(ref change) => client.post(&url).bearer_auth(&token).json(change).send(),
                 None => client.get(&url).bearer_auth(&token).send(),
             }
             .map_err(PresenceError::transport)?;
+            // Before the status: a refused poll still names the version.
+            if let Some(version) = response
+                .headers()
+                .get(LATEST_VERSION)
+                .and_then(plain_version)
+            {
+                if let Ok(mut advertised) = advertised.lock() {
+                    *advertised = Some(version);
+                }
+            }
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(PresenceError::SignedOut);
             }
@@ -302,6 +333,40 @@ mod tests {
             ))
         );
         server.finish();
+    }
+
+    #[test]
+    fn every_poll_reports_the_version_the_relay_names_and_nothing_else() {
+        // This is how an open app hears of a release. The value comes from the
+        // network, so anything but a plain version is dropped, and a relay that
+        // does not send it changes nothing.
+        let roster = || br#"{"friends":[],"incoming":[],"outgoing":[]}"#.to_vec();
+        for (status, header, expected) in [
+            (200, "Orange-Latest-Version: 1.6.1\r\n", Some("1.6.1")),
+            (503, "orange-latest-version: 1.6.1\r\n", Some("1.6.1")),
+            (200, "", None),
+            (200, "orange-latest-version: \r\n", None),
+            (200, "orange-latest-version: latest\r\n", None),
+            (200, "orange-latest-version: 1.6\r\n", None),
+            (200, "orange-latest-version: 1.6.1-rc.1\r\n", None),
+            (200, "orange-latest-version: 1.6.1+x\r\n", None),
+            (200, "orange-latest-version: 1.6.1\u{e9}\r\n", None),
+            (
+                200,
+                "orange-latest-version: 1.6.10000000000000000000000000000\r\n",
+                None,
+            ),
+        ] {
+            let server = HttpServer::with_headers(vec![(status, header, roster())]);
+            let url = server.url("/ws").replacen("http://", "ws://", 1);
+            let mut sync = Sync::default();
+            finish(&mut sync, &PresenceClient::default(), &url);
+            assert_eq!(sync.synced, status == 200, "{header:?}");
+            let version = sync.take_advertised().map(|version| version.to_string());
+            assert_eq!(version.as_deref(), expected, "{header:?}");
+            assert!(sync.take_advertised().is_none(), "reported twice");
+            server.finish();
+        }
     }
 
     #[test]
